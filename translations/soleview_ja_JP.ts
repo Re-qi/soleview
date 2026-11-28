@@ -620,7 +620,7 @@
             <source>帧进度：帧数未知</source>
             <translation>フレーム進行：フレーム数不明</translation>
         </message>
-    </context>
+    <message><source>无损保存</source><translation>ロスレス保存</translation></message><message><source>无损保存：把当前旋转 / 翻转写回原文件（不改压缩数据）</source><translation>ロスレス保存：現在の回転・反転を元ファイルへ書き戻します（圧縮データは変更しません）</translation></message></context>
         <context>
         <name>DirectoryLoader</name>
         <message>
@@ -1696,18 +1696,6 @@
             <translation>画像ファイルをコピー</translation>
         </message>
         <message>
-            <source>该格式不支持自动保存</source>
-            <translation>この形式は自動保存に対応していません</translation>
-        </message>
-        <message>
-            <source>已自动保存回原文件</source>
-            <translation>元のファイルに自動保存しました</translation>
-        </message>
-        <message>
-            <source>自动保存失败：%1</source>
-            <translation>自動保存に失敗しました: %1</translation>
-        </message>
-        <message>
             <source>锁定窗口大小</source>
             <translation>ウィンドウサイズを固定</translation>
         </message>
@@ -2063,6 +2051,7 @@
             <source>图片过大，超出可解码尺寸（单边上限 30000 像素、总量上限 1 亿像素），请先用其他工具缩小后再打开</source>
             <translation>画像が大きすぎます。デコード可能なサイズ（1 辺 30000 ピクセル、合計 1 億ピクセルまで）を超えています。ほかのツールで縮小してから開いてください。</translation>
         </message>
+    <message><source>当前格式不支持无损旋转保存，仅保留预览</source><translation>この形式はロスレス回転保存に対応していません。プレビューのみ保持します</translation></message><message><source>已无损保存回原文件</source><translation>元のファイルにロスレスで保存しました</translation></message><message><source>无损保存失败：%1</source><translation>ロスレス保存に失敗しました：%1</translation></message>
     </context>
         <context>
         <name>MetadataPanel</name>
@@ -2807,8 +2796,8 @@
             <translation>ブックマーク</translation>
         </message>
         <message>
-            <source>自动保存开关与书签数量上限。</source>
-            <translation>自動保存の切り替えとブックマークの上限数。</translation>
+            <source>旋转保存方式与书签数量上限。</source>
+            <translation>回転保存の方式とブックマーク上限。</translation>
         </message>
         <message>
             <source>上下文菜单</source>
@@ -4057,18 +4046,6 @@ https://github.com/xdsT2/soleview</translation>
             <translation>このオプションはまだ実装されていません。今後のバージョンで提供されます。</translation>
         </message>
         <message>
-            <source>自动保存</source>
-            <translation>自動保存</translation>
-        </message>
-        <message>
-            <source>旋转后自动保存</source>
-            <translation>回転後に自動保存</translation>
-        </message>
-        <message>
-            <source>旋转/翻转立即写回原文件；RAW 与动图不受影响</source>
-            <translation>回転/反転は元のファイルへ即時書き戻します。RAW とアニメーション画像は対象外です</translation>
-        </message>
-        <message>
             <source>双线性 (快)</source>
             <translation>双線形 (高速)</translation>
         </message>
@@ -4602,7 +4579,7 @@ https://github.com/xdsT2/soleview</translation>
 「不保存」只放弃这些草稿；浏览页与图像处理/外观页的即时项（缩放记忆 / 文件名浮层 / 动画帧号 / 悬浮提示 / 强锐化 / 缓存下一张 / 缓存大小 / 大图顶部对齐 / 插值 / 快帧策略 / 翻页效果 / GIF 底色 / 画布背景）会回到进入设置时的状态，其余即时设置保留。</source>
             <translation>保存待ち：%1\n\n「保存しない」はこれらの下書きだけを破棄します。表示ページと画像処理／外観ページの即時項目（ズーム記憶 / ファイル名オーバーレイ / アニメーションのフレーム番号 / ホバーヒント / 強シャープ / 次の画像のキャッシュ / キャッシュサイズ / 大きな画像を上揃え / 補間 / 速いフレーム戦略 / ページ送り効果 / GIF 下地色 / キャンバス背景）は設定を開いたときの状態に戻り、その他の即時設定は保持されます。</translation>
         </message>
-    </context>
+    <message><source>旋转保存</source><translation>回転保存</translation></message><message><source>图片旋转保存方式</source><translation>回転保存の方式</translation></message><message><source>仅改预览角度，或把旋转 / 翻转无损写回原文件（不改动压缩数据）</source><translation>角度のプレビューのみ、または回転・反転を元ファイルへロスレスで書き戻します（圧縮データは変更しません）</translation></message><message><source>仅预览</source><translation>プレビューのみ</translation></message><message><source>手动保存</source><translation>手動で保存</translation></message><message><source>自动保存</source><translation>自動で保存</translation></message></context>
         <context>
         <name>ThumbnailBrowser</name>
         <message>
@@ -4800,37 +4777,6 @@ https://github.com/xdsT2/soleview</translation>
         </message>
     </context>
         <context>
-        <name>RotateAutoSave</name>
-        <message>
-            <source>文件不存在或图像为空</source>
-            <translation>ファイルが存在しないか画像が空です</translation>
-        </message>
-        <message>
-            <source>只读或无写权限</source>
-            <translation>読み取り専用または書き込み権限がありません</translation>
-        </message>
-        <message>
-            <source>临时文件编码失败</source>
-            <translation>一時ファイルのエンコードに失敗しました</translation>
-        </message>
-        <message>
-            <source>临时文件落盘失败</source>
-            <translation>一時ファイルのディスク書き込みに失敗しました</translation>
-        </message>
-        <message>
-            <source>EXIF 方向标记改写失败</source>
-            <translation>EXIF 方向タグの書き換えに失敗しました</translation>
-        </message>
-        <message>
-            <source>替换原文件失败</source>
-            <translation>元のファイルの置き換えに失敗しました</translation>
-        </message>
-        <message>
-            <source>读取原文件失败</source>
-            <translation>元のファイルを読み取れませんでした</translation>
-        </message>
-    </context>
-    <context>
         <name>OverviewPanel</name>
         <message>
             <source>按日期</source>
