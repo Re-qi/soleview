@@ -382,6 +382,7 @@ MainWindow::MainWindow(QWidget *parent)
     // —— 引擎 ——
     m_canvas = new ImageCanvas(this);
     m_cache = new ImageCache(this);
+    m_cache->setHdrExposureEv(Config::instance().hdrExposureEv());
     m_dir = new DirectoryLoader(this);
     connect(m_dir, &DirectoryLoader::directoryChangedDebounced, this,
             &MainWindow::onWatchedDirectoryChanged);
@@ -4373,6 +4374,7 @@ void MainWindow::jumpTo(const QString &path)
 
 void MainWindow::loadAsync(const QString &path, bool preempt)
 {
+    m_hdrRefreshPath.clear();
     m_currentPath = path;
     m_frames->clear();
     // 切换目标即收起旧播放栏、清零旧帧状态；新图 showImage 时再按新图重置。
@@ -5111,6 +5113,10 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
     // 的图原样直通，普通截图的像素不受影响。
     // 成功上屏即清空上一次的失败记录，loadreport 才不会被旧错误污染。
     m_lastLoadError.clear();
+    const bool hdrRefresh = path == m_hdrRefreshPath && path == m_displayedPath;
+    if (path == m_hdrRefreshPath) {
+        m_hdrRefreshPath.clear();
+    }
     // P0-a：image 已是后台解码链路产出的显示就绪帧（ICC→sRGB / HDR tone map 已在
     // worker 线程完成，顺序与旧路径一致）；主线程这里只剩双页合成与上屏，不再整图转换。
     QImage base = image;
@@ -5203,7 +5209,9 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
     PerfProbe::markImageShown();
     PerfProbe::mark(PerfProbe::currentSeq(), "show-full", "");
     // 减少动效：切图直接完成，只保留选中描边等颜色/文字状态反馈。
-    if (pageTurn && pageFx > 0 && !m_zoomLocked && !Chrome::reducedMotion()) {
+    if (hdrRefresh) {
+        m_canvas->replacePixmapInPlace(QPixmap::fromImage(display));
+    } else if (pageTurn && pageFx > 0 && !m_zoomLocked && !Chrome::reducedMotion()) {
         m_canvas->setPixmapAnimated(QPixmap::fromImage(display), pageFx, /*fitAfter=*/false);
         m_lastPageTurnFxUsed = pageFx;   // 验收：这一次换页真的用了哪一档
     } else {
@@ -5215,10 +5223,12 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
     // 按记录恢复（fit / width / 具体比例）；没有记录才回落到 default_zoom。
     // 锁定缩放优先级更高——它的语义就是「翻页一律沿用上一张比例」。
     QString savedState;
-    if (Config::instance().saveZoomState() && !m_zoomLocked) {
+    if (!hdrRefresh && Config::instance().saveZoomState() && !m_zoomLocked) {
         savedState = Config::instance().savedViewState(path);
     }
-    if (m_pictureBorderless) {
+    if (hdrRefresh) {
+        // 原地换帧已保留倍率和视口中心。
+    } else if (m_pictureBorderless) {
         m_canvas->setZoom(prevZoom);
         QRect target(QPoint(), m_canvas->imageViewportRect().size());
         target.moveCenter(geometry().center());
@@ -8868,30 +8878,6 @@ void MainWindow::runSmokeCommand(const QString &cmd)
     else if (c == QLatin1String("hdrpanel")) {
         toggleHdrPanel();
     }
-    // hdrevprobe:<out.txt> —— 直接用当前 EV 同步解码当前图并写均值（隔离“解码 vs 上屏”）。
-    else if (c.startsWith(QLatin1String("hdrevprobe:"))) {
-        QString err;
-        LoadErrorCategory cat = LoadErrorCategory::None;
-        const QImage im = ExtraImageLoader::load(m_currentPath, QSize(), &err, &cat, false,
-                                                 float(Config::instance().hdrExposureEv()));
-        QFile f(c.mid(11));
-        if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
-            QTextStream ts(&f);
-            double sum = 0; int n = 0;
-            if (!im.isNull()) {
-                for (int y = 0; y < im.height(); y += 4) {
-                    const uchar *line = im.constScanLine(y);
-                    for (int x = 0; x < im.width(); x += 4) {
-                        sum += line[x * 3] + line[x * 3 + 1] + line[x * 3 + 2];
-                        n += 3;
-                    }
-                }
-            }
-            ts << "ev=" << Config::instance().hdrExposureEv()
-               << " null=" << (im.isNull() ? 1 : 0)
-               << " mean=" << (n ? sum / n : 0) << "\n";
-        }
-    }
     else if (c.startsWith(QLatin1String("hdrev:"))) {
         applyHdrExposure(c.mid(6).toDouble());
     }
@@ -11214,15 +11200,16 @@ void MainWindow::applyHdrMode(int mode)
 
 void MainWindow::applyHdrExposure(double ev)
 {
-    Config::instance().setHdrExposureEv(float(ev));
-    if (!m_cache) {
+    const float exposure = qBound(-3.0f, float(ev), 3.0f);
+    if (!m_cache || !currentIsHdrImage() || m_cache->hdrExposureEv() == exposure) {
         return;
     }
-    m_cache->setHdrExposureEv(float(ev));
-    if (!m_currentPath.isEmpty()) {
-        // 换代重解：旧 EV 的在飞结果作废，当前图按新曝光重新上屏。
-        loadAsync(m_currentPath, true);
-    }
+    Config::instance().setHdrExposureEv(exposure);
+    m_cache->setHdrExposureEv(exposure);
+    // 曝光刷新同一张图，不发可能带默认曝光的通用预览帧。
+    m_hdrRefreshPath = m_currentPath;
+    m_cache->requestFull(m_currentPath, QSize(), true);
+    m_preloadTimer->start();
 }
 
 void MainWindow::onCopyCurrentFrame()

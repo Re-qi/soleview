@@ -715,6 +715,7 @@ private:
     QImage m_sourceImage;      // 文件原始像素，不做任何旋转/翻转/效果（「不旋转」的基准）
     QImage m_currentImage;
     class HdrPanel *m_hdrPanel = nullptr;
+    QString m_hdrRefreshPath;
     QImage m_originalImage;
     int m_effect = 0;
     int m_netRotation = 0;     // 净旋转角：0 / 90 / 180 / 270

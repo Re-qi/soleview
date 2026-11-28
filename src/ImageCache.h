@@ -184,6 +184,7 @@ private:
     // std::atomic：解码 worker 线程在 loader 调用前后轮询代次，旧代次任务跳过后续
     // 重活与后处理（D1-5）；主线程自增，worker 只读。
     float m_hdrEv = 0.0f;       // HDR/EXR 曝光补偿（档），0 = 自动预览
+    quint64 m_hdrExposureGeneration = 0;
     std::atomic<quint64> m_generation{0};
     // D2-2 在飞取消令牌：换代时把旧令牌置 true，worker 在下一个检查点直接放弃，
     // 不再继续做预览/后处理（QtConcurrent 本身不可中断，这是「能停就停」的落点）。

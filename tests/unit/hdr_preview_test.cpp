@@ -87,6 +87,17 @@ int main()
         CHECK(c(4.0f) >= 250);
     }
 
+    // 5. 曝光 EV：+1 档线性值 ×2，画面必须更亮；0 档与自动预览一致。
+    {
+        const HdrPreview::Curve base(4.0f, 0.0f);
+        const HdrPreview::Curve plus(4.0f, 1.0f);
+        const HdrPreview::Curve minus(4.0f, -1.0f);
+        CHECK(plus(0.5f) > base(0.5f));
+        CHECK(minus(0.5f) < base(0.5f));
+        CHECK(plus(0.5f) == base(1.0f));      // +1EV 等价于输入翻倍
+        CHECK(minus(1.0f) == base(0.5f));
+    }
+
     if (g_failures == 0) {
         std::printf("hdrpreview.pure: PASS\n");
         return 0;
