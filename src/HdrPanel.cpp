@@ -6,12 +6,13 @@
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPushButton>
 #include <QSlider>
 
 namespace {
 
 constexpr int kPanelW = 300;
-constexpr int kPanelH = 198;
+constexpr int kPanelH = 232;
 constexpr int kPad = 16;
 constexpr int kRowH = 30;
 constexpr int kRowsTop = 12;
@@ -60,6 +61,14 @@ HdrPanel::HdrPanel(QWidget *parent)
         update();
         emit evPicked(m_ev);
     });
+
+    m_resetButton = new QPushButton(tr("重置 EV"), this);
+    m_resetButton->setFont(panelFont(12));
+    m_resetButton->setGeometry(kPad, 166, 100, 26);
+    m_resetButton->setEnabled(false);
+    connect(m_resetButton, &QPushButton::clicked, this, [this]() {
+        m_slider->setValue(0);
+    });
 }
 
 void HdrPanel::setState(int mode, double ev, bool hdrImage)
@@ -72,6 +81,19 @@ void HdrPanel::setState(int mode, double ev, bool hdrImage)
         m_slider->setValue(int(qRound(m_ev * 2.0)));
         m_slider->setEnabled(m_hdrImage);
     }
+    m_resetButton->setStyleSheet(QStringLiteral(
+        "QPushButton { min-height:0; padding:0 6px; color:%1; background:%2; "
+        "border:1px solid %3; border-radius:6px; }"
+        "QPushButton:hover { background:%4; }"
+        "QPushButton:focus { border-color:%5; }"
+        "QPushButton:disabled { color:%6; background:transparent; }")
+        .arg(QString::fromLatin1(UiStyle::pick("#2a2c30", "#d9dadd")),
+             QString::fromLatin1(UiStyle::pick("#eeeeef", "#2b2d31")),
+             QString::fromLatin1(UiStyle::pick("#d5d7da", "#45484e")),
+             QString::fromLatin1(UiStyle::pick("#e1e3e6", "#34373c")),
+             UiStyle::accent().name(),
+             QString::fromLatin1(UiStyle::pick("#777b80", "#8e9297"))));
+    m_resetButton->setEnabled(m_hdrImage);
     update();
 }
 
@@ -154,7 +176,7 @@ void HdrPanel::paintEvent(QPaintEvent *)
     // 状态说明
     p.setFont(panelFont(10));
     p.setPen(muted);
-    p.drawText(QRect(kPad, 166, width() - 2 * kPad, 26),
+    p.drawText(QRect(kPad, 198, width() - 2 * kPad, height() - 204),
                Qt::TextWordWrap | Qt::AlignLeft | Qt::AlignTop, statusText());
 }
 

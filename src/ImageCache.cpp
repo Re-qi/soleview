@@ -395,7 +395,9 @@ void ImageCache::startNextPreload()
     probeLog(QStringLiteral("preload_start file=%1 starts=%2")
                  .arg(QFileInfo(path).fileName())
                  .arg(m_preloadStarts));
-    QtConcurrent::run(&m_decodePool, [this, path]() {
+    const float hdrEv = m_hdrEv;
+    const quint64 exposureGeneration = m_hdrExposureGeneration;
+    QtConcurrent::run(&m_decodePool, [this, path, hdrEv, exposureGeneration]() {
         QImage img;
         if (ArchiveStore::isEntryPath(path)) {
             // 包内条目：解压到内存再解码，解完即弃
@@ -410,7 +412,7 @@ void ImageCache::startNextPreload()
             // 省这点时间不值。这里不解，走「空结果」让预读队列自然跳过这张。
         } else if (ExtraImageLoader::isExtraPath(path)) {
             if (!ExtraImageLoader::isVectorExtraPath(path)) {
-                img = ExtraImageLoader::load(path);
+                img = ExtraImageLoader::load(path, QSize(), nullptr, nullptr, false, hdrEv);
             }
         } else {
             QImageReader reader(path);
@@ -421,8 +423,8 @@ void ImageCache::startNextPreload()
                 img = reader.read();
             }
         }
-        QMetaObject::invokeMethod(this, [this, path, img]() {
-            if (m_preloadPath != path) {
+        QMetaObject::invokeMethod(this, [this, path, img, exposureGeneration]() {
+            if (m_preloadPath != path || exposureGeneration != m_hdrExposureGeneration) {
                 return;   // clearFull() 已作废这轮预读
             }
             m_preloadPath.clear();
@@ -492,7 +494,9 @@ void ImageCache::startDragDecode()
     const QSize size = m_dragSize;
     m_dragPending.clear();
     m_dragInFlight = path;
-    QtConcurrent::run(&m_dragPool, [this, path, size]() {
+    const float hdrEv = m_hdrEv;
+    const quint64 exposureGeneration = m_hdrExposureGeneration;
+    QtConcurrent::run(&m_dragPool, [this, path, size, hdrEv, exposureGeneration]() {
         QImage img;
         if (ArchiveStore::isEntryPath(path)) {
             QString ignored;
@@ -503,7 +507,7 @@ void ImageCache::startDragDecode()
             img = SvgLoader::render(path, size, false, &ignored);
         } else if (ExtraImageLoader::isExtraPath(path)) {
             QString ignored;
-            img = ExtraImageLoader::load(path, size, &ignored);
+            img = ExtraImageLoader::load(path, size, &ignored, nullptr, false, hdrEv);
             if (!img.isNull() && size.isValid()
                 && (img.width() > size.width() || img.height() > size.height())) {
                 img = img.scaled(size, Qt::KeepAspectRatio, Qt::SmoothTransformation);
@@ -527,8 +531,8 @@ void ImageCache::startDragDecode()
                 img = reader.read();
             }
         }
-        QMetaObject::invokeMethod(this, [this, path, img]() {
-            if (m_dragInFlight != path) {
+        QMetaObject::invokeMethod(this, [this, path, img, exposureGeneration]() {
+            if (m_dragInFlight != path || exposureGeneration != m_hdrExposureGeneration) {
                 return;   // clearFull() 已作废这轮
             }
             m_dragInFlight.clear();
@@ -563,7 +567,7 @@ void ImageCache::startNext()
             emit fullReady(path, *m_fullCache.object(path), false);
             continue;
         }
-        PerfProbe::mark(PerfProbe::currentSeq(), "decode-start", qPrintable(QStringLiteral("ev=%1").arg(m_hdrEv)));
+        PerfProbe::mark(PerfProbe::currentSeq(), "decode-start", "");
         startFullDecode(path, m_previewSize, m_generation.load());
         return;
     }
@@ -674,9 +678,10 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
     // P0-a：ICC→sRGB / HDR tone map 随解码在后台线程完成，产出显示就绪帧。
     // 选项在提交任务的 GUI 线程取一次快照带入 worker，worker 不读 QSettings。
     const bool imageIcc = Config::instance().imageIcc();
+    const float hdrEv = m_hdrEv;
     m_fullInFlight.insert(path, generation);
     QtConcurrent::run(&m_decodePool, [this, path, previewSize, generation, noRaw,
-                                      hdrTonemap, imageIcc, cancel]() {
+                                      hdrTonemap, imageIcc, hdrEv, cancel]() {
         // 后台帧准备：与基线主线程旧路径同一操作、同一顺序（先 toneMap 再 ICC→sRGB）。
         const DisplayFrame::PrepareOptions frameOpt{imageIcc, hdrTonemap};
         auto prepareFrame = [&frameOpt](const QImage &im) {
@@ -753,7 +758,7 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
             }
             QString extraErr;
             LoadErrorCategory extraCat = LoadErrorCategory::None;
-            const QImage img = prepareFrame(ExtraImageLoader::load(path, previewSize, &extraErr, &extraCat, hdrTonemap, m_hdrEv));
+            const QImage img = prepareFrame(ExtraImageLoader::load(path, previewSize, &extraErr, &extraCat, hdrTonemap, hdrEv));
             QMetaObject::invokeMethod(this, [this, path, img, extraErr, extraCat, generation]() {
                 finishFullDecode(path, img, generation, extraErr, extraCat);
             }, Qt::QueuedConnection);
@@ -825,7 +830,7 @@ void ImageCache::finishFullDecode(const QString &path, const QImage &img,
                                        LoadErrorCategory category)
 {
     // clearFull() 会在开关 HDR 时清空在飞集合：被清任务的结果到这里静默丢弃
-    if (!m_fullInFlight.contains(path)) {
+    if (generation < m_hdrExposureGeneration || !m_fullInFlight.contains(path)) {
         return;
     }
     // forgetPath 立过代次门限：早于门限的结果属于被替换掉的旧文件内容，
@@ -903,8 +908,9 @@ void ImageCache::setHdrExposureEv(float ev)
         return;
     }
     m_hdrEv = ev;
-    // 曝光是解码期参数：缓存里的 HDR/EXR 全部作废（缩略图同一套曲线，一并清），
-    // 在飞任务由调用方的换代请求作废。8bit 图重解一次代价可接受（EV 调整不频繁）。
+    // 作废旧曝光的所有帧，含仍可在普通翻页换代后写回缓存的结果。
+    clearFull();
+    m_hdrExposureGeneration = m_generation.load();
     clear();
 }
 
@@ -1038,6 +1044,7 @@ void ImageCache::startThumbJobs()
 
         // D1-1：缩略图投递到独立小池，不与全图/拖动解码抢线程。
         const float hdrEv = m_hdrEv;
+        const quint64 exposureGeneration = m_hdrExposureGeneration;
         auto future = QtConcurrent::run(&m_thumbPool, [path, size, hdrEv]() {
             if (ArchiveStore::isEntryPath(path)) {
                 // 包内缩略图：解压入口字节 → 按缩略图尺寸解码（ArchiveStore 负责最终缩比）
@@ -1096,9 +1103,14 @@ void ImageCache::startThumbJobs()
 
         auto *watcher = new QFutureWatcher<QImage>(this);
         connect(watcher, &QFutureWatcher<QImage>::finished, this,
-                [this, path, key, epoch, watcher]() {
-            m_thumbInFlight.remove(key);
+                [this, path, key, epoch, exposureGeneration, watcher]() {
             --m_thumbActive;
+            if (exposureGeneration != m_hdrExposureGeneration) {
+                watcher->deleteLater();
+                startThumbJobs();
+                return;
+            }
+            m_thumbInFlight.remove(key);
             const QImage img = watcher->result();
             watcher->deleteLater();
             // 解码期间文件被同名新内容替换（forgetPath）：这张旧缩略图不许进缓存，

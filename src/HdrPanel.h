@@ -3,6 +3,7 @@
 #include <QWidget>
 
 class QSlider;
+class QPushButton;
 
 // 顶栏 HDR 浮层（需求池 H1-8）：三档显示模式 + 曝光 EV。
 //
@@ -35,6 +36,7 @@ private:
     QRect rowRect(int index) const;
     int rowAt(const QPoint &pos) const;
     QString statusText() const;
+    QPushButton *m_resetButton = nullptr;
 
     int m_mode = 0;
     double m_ev = 0.0;

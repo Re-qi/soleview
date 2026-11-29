@@ -1314,21 +1314,24 @@ void ImageCanvas::replacePixmapInPlace(const QPixmap &pixmap, bool animated)
     const bool sameSize = pixmap.deviceIndependentSize()
                           == m_sourcePixmap.deviceIndependentSize();
 
-    // 动画逐帧快路径：同尺寸不重建 scene，只更新源与 item 位图。裁剪选区、叠加层、
-    // 滚动条位置、光标、fit 标志全部原样保留；不发 zoomChanged、不投异步 Lanczos。
-    if (animated && sameSize) {
+    // 同尺寸直接替换位图。重建 scene 后用 centerOn 恢复视口会再次舍入滚动条坐标，
+    // 连续调整曝光时会逐帧漂移。动画帧仍跳过 Lanczos，以免逐帧投后台重采样。
+    if (sameSize) {
         m_sourcePixmap = pixmap;
         m_sourceImage = pixmap.toImage();   // 隐式共享，同 setPixmap
-        invalidateSampling();   // 作废旧源在飞的重采样结果；此路径不投新任务
+        invalidateSampling();
         m_item->setPixmap(toMonitorSpace(m_sourcePixmap));
         // 采样模式与当前插值档对齐（口径同 setInterpolationMode）；不重建 item/effect。
         m_item->setTransformationMode(m_interp == InterpBilinear ? Qt::FastTransformation
                                                                 : Qt::SmoothTransformation);
+        if (!animated) {
+            refreshSampling();
+            updateMinimap();
+        }
         return;
     }
 
-    // 其余分支：帧尺寸变化（GIF 允许各帧不同尺寸）或非动画预览（PSD 图层切换）。
-    // 回退保视图换图：锚点取视口中心，fit 标志与当前缩放保持现状，视图必须保住。
+    // 尺寸变化时按图内视口中心及原倍率替换。
     setPixmapPreservingView(pixmap, viewCenterNormalized(), zoom(),
                             m_fitToWindow, m_fitWidth);
 }
