@@ -3485,14 +3485,6 @@ Auf den aktuellen Ist-Wert zurückgesetzt.</translation>
             <translation>Menü zurücksetzen</translation>
         </message>
         <message>
-            <source>汉堡菜单同步隐藏</source>
-            <translation>Synchronisiertes Ausblenden mit dem Hamburger-Menü</translation>
-        </message>
-        <message>
-            <source>开启后，右键菜单中隐藏的命令会在三横菜单中一并隐藏；关闭时两边各自独立。</source>
-            <translation>Wenn aktiviert, werden im Kontextmenü ausgeblendete Befehle auch im Hamburger-Menü ausgeblendet; deaktiviert bleiben beide Menüs unabhängig.</translation>
-        </message>
-        <message>
             <source>重置全部可见性开关；不影响浏览模式、快捷键、图像效果或其他设置</source>
             <translation>Setzt alle Sichtbarkeitsschalter zurück; berührt weder Ansehemodus, Tastenkürzel, Bildeffekte noch andere Einstellungen</translation>
         </message>
