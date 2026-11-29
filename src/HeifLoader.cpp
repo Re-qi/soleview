@@ -8,11 +8,123 @@
 #include <libheif/heif_sequences.h>
 #endif
 
+#include <QColorSpace>
+#include <QFile>
 #include <QFileInfo>
 
 #include <cstdint>
 #include <cmath>
 #include <cstring>
+
+namespace {
+
+// HEIF/AVIF 家族后缀。.heics/.avifs 是图像序列容器；.hif 是常见别名。
+// 纯字符串比较，不做 I/O——缩略图车道每格都会调用。
+bool hasHeifExtension(const QString &path)
+{
+    const QString ext = QFileInfo(path).suffix().toLower();
+    if (ext.isEmpty()) {
+        return false;
+    }
+    static const char *const kExts[] = {
+        "heic", "heif", "heifs", "heics", "hif", "avif", "avifs",
+    };
+    for (const char *e : kExts) {
+        if (ext == QLatin1String(e)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+bool isHeifPath(const QString &path)
+{
+    return hasHeifExtension(path);
+}
+
+bool sniffHeifHeader(const QString &path)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+    // ISO-BMFF：前 4 字节为 box 长度，5..8 为 'ftyp'，9..12 为 major brand。
+    const QByteArray head = f.read(16);
+    if (head.size() < 12 || head.mid(4, 4) != QByteArrayLiteral("ftyp")) {
+        return false;
+    }
+    const QByteArray brand = head.mid(8, 4);
+    static const char *const kBrands[] = {
+        "heic", "heix", "hevc", "hevx", "heim", "heis", "mif1", "msf1", "avif", "avis",
+    };
+    for (const char *b : kBrands) {
+        if (brand == QByteArray(b)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+#ifdef HAS_LIBHEIF
+namespace {
+
+bool heifDecodingAvailableImpl() { return true; }
+
+// 把主图的颜色配置标注到 QImage 上（只标注，不动像素）。
+// HEIF 的 ICC 放在 colr 盒（'prof' / 'rICC'）；不回填的话「使用 ICC」开关对
+// HEIC/AVIF 完全失效——Display P3 的图会被当成 sRGB 直显而过饱和
+// （BUG-20261129-01）。像素转换统一留在 DisplayFrame::prepare。
+void applyHeifColorProfile(const heif_image_handle *handle, QImage *out)
+{
+    if (!handle || !out || out->isNull()) {
+        return;
+    }
+    const heif_color_profile_type type = heif_image_handle_get_color_profile_type(handle);
+    if (type == heif_color_profile_type_prof || type == heif_color_profile_type_rICC) {
+        const size_t size = heif_image_handle_get_raw_color_profile_size(handle);
+        // 4 MB 上限：正常 ICC 只有几 KB，超过这个量级只能是坏数据。
+        if (size > 0 && size <= 4u * 1024u * 1024u) {
+            QByteArray icc(static_cast<int>(size), Qt::Uninitialized);
+            if (heif_image_handle_get_raw_color_profile(handle, icc.data()).code
+                == heif_error_Ok) {
+                const QColorSpace cs = QColorSpace::fromIccProfile(icc);
+                if (cs.isValid()) {
+                    out->setColorSpace(cs);
+                    return;
+                }
+            }
+        }
+    }
+    // 没有 ICC 时退回 nclx，只认能无损对上 Qt 预置空间的两种组合：
+    // P3 基色 / BT.709 基色 + sRGB 或 709 传输曲线。BT.2020/PQ 这类不硬猜，
+    // 保持无标注（宁可不转换，也不要拿错空间去映射）。
+    heif_color_profile_nclx *nclx = nullptr;
+    if (heif_image_handle_get_nclx_color_profile(handle, &nclx).code == heif_error_Ok && nclx) {
+        const bool srgbTrc =
+            nclx->transfer_characteristics == heif_transfer_characteristic_IEC_61966_2_1
+            || nclx->transfer_characteristics == heif_transfer_characteristic_ITU_R_BT_709_5;
+        if (srgbTrc && nclx->color_primaries == heif_color_primaries_SMPTE_EG_432_1) {
+            out->setColorSpace(QColorSpace::DisplayP3);
+        } else if (srgbTrc && nclx->color_primaries == heif_color_primaries_ITU_R_BT_709_5) {
+            out->setColorSpace(QColorSpace::SRgb);
+        }
+        heif_nclx_color_profile_free(nclx);
+    }
+}
+
+} // namespace
+#else
+namespace {
+bool heifDecodingAvailableImpl() { return false; }
+} // namespace
+#endif
+
+bool heifDecodingAvailable()
+{
+    return heifDecodingAvailableImpl();
+}
 
 #ifdef HAS_LIBHEIF
 namespace {
@@ -219,6 +331,8 @@ QImage loadHeifImage(const QString &path, QString *errorOut, bool toneMapSdr)
     }
 
     heif_image_release(img);
+    // 颜色配置要在 handle 释放前取：ICC/nclx 都挂在主图 handle 上。
+    applyHeifColorProfile(handle, &out);
     heif_image_handle_release(handle);
     heif_context_free(ctx);
     return out;

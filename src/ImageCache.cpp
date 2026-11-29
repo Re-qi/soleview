@@ -17,6 +17,7 @@
 #include "Config.h"
 #include "DecodeLimits.h"   // BUG-20261127-02：全量解码的尺寸门限
 #include "DisplayFrame.h"
+#include "HeifLoader.h"     // HEIC/AVIF：Qt 无插件，缩略图/全量统一走 libheif（BUG-20261129-01）
 #include "RawImageLoader.h"
 #include "ArchiveStore.h"   // 压缩包内条目：从内存流解码，不落盘（派单 2026-11-18）
 
@@ -414,6 +415,10 @@ void ImageCache::startNextPreload()
             if (!ExtraImageLoader::isVectorExtraPath(path)) {
                 img = ExtraImageLoader::load(path, QSize(), nullptr, nullptr, false, hdrEv);
             }
+        } else if (isHeifPath(path)) {
+            // 预读不接 HEIC/AVIF：libheif 只有整图解码，预读等于替用户把下一张
+            // 13MP 全解一遍；而且本车道的产出不经 DisplayFrame::prepare（ICC 未
+            // 应用），升级成上屏帧会闪一张偏色图。空结果让预读队列自然跳过。
         } else {
             QImageReader reader(path);
             reader.setAutoTransform(true);
@@ -508,6 +513,15 @@ void ImageCache::startDragDecode()
         } else if (ExtraImageLoader::isExtraPath(path)) {
             QString ignored;
             img = ExtraImageLoader::load(path, size, &ignored, nullptr, false, hdrEv);
+            if (!img.isNull() && size.isValid()
+                && (img.width() > size.width() || img.height() > size.height())) {
+                img = img.scaled(size, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+            }
+        } else if (isHeifPath(path)) {
+            // 拖动跟手：libheif 没有「按比例解一帧」的廉价路径，只能整图解码再缩。
+            // 12MP 约 100ms，与拖动节流同量级；放着不解会让拖动滑杆上出现空洞。
+            QString ignored;
+            img = loadHeifImage(path, &ignored, false);
             if (!img.isNull() && size.isValid()
                 && (img.width() > size.width() || img.height() > size.height())) {
                 img = img.scaled(size, Qt::KeepAspectRatio, Qt::SmoothTransformation);
@@ -815,6 +829,33 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
             }, Qt::QueuedConnection);
             return;
         }
+        // HEIC/AVIF：Qt 没有 HEIF 插件，这里的 QImageReader 必败。过去失败后由
+        // MainWindow::onLoadFailed 在 GUI 线程同步重解，12MP 就能把窗口冻 150ms
+        // 以上（BUG-20261129-01）。现在在解码池里解，主线程只等结果。
+        if (isHeifPath(path)) {
+            if (!stillCurrent()) {
+                abandon();
+                return;
+            }
+            QString heifErr;
+            const QImage decoded = loadHeifImage(path, &heifErr, hdrTonemap);
+            // >8bit 的 tone map / 抖动已在 loader 内完成（它拿得到原始 16bit 平面），
+            // 这里只补 ICC→sRGB，传 false 避免二次映射。
+            const DisplayFrame::PrepareOptions heifOpt{imageIcc, false};
+            const QImage img = DisplayFrame::prepare(decoded, heifOpt);
+            LoadErrorCategory heifCat = LoadErrorCategory::None;
+            if (decoded.isNull()) {
+                heifCat = heifDecodingAvailable() ? LoadErrorCategory::Corrupt
+                                                  : LoadErrorCategory::Unsupported;
+                if (heifErr.isEmpty()) {
+                    heifErr = QCoreApplication::translate("ImageCache", "HEIC/AVIF 解码失败");
+                }
+            }
+            QMetaObject::invokeMethod(this, [this, path, img, heifErr, heifCat, generation]() {
+                finishFullDecode(path, img, generation, heifErr, heifCat);
+            }, Qt::QueuedConnection);
+            return;
+        }
         const bool rawFile = isRawFilePath(path);
         // 「不打开 RAW 图片文件」必须在最前面短路：NEF/CR2/DNG 本身就是 TIFF 容器，
         // Qt 的 tiff 插件按内容嗅探能读出内嵌预览（常见 160×120），先前的守卫只挡
@@ -839,6 +880,7 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
         QImage rawImg;
         QString readerError;
         LoadErrorCategory loadCategory = LoadErrorCategory::None;
+        bool viaHeif = false;   // 扩展名被改坏的 HEIF：已由 libheif 解出，勿二次 tone map
         if (!rawFile) {
             QImageReader reader(path);
             reader.setAutoTransform(true);
@@ -851,6 +893,13 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
                 loadCategory = LoadErrorCategory::TooLarge;
             } else {
                 rawImg = reader.read();
+                if (rawImg.isNull() && sniffHeifHeader(path)) {
+                    // 后缀被改坏（.bin / 无后缀）的 HEIC/AVIF：标准解码失败后按
+                    // ftyp 头认一次，认得出再交给 libheif。
+                    QString heifErr;
+                    rawImg = loadHeifImage(path, &heifErr, hdrTonemap);
+                    viaHeif = !rawImg.isNull();
+                }
                 if (rawImg.isNull()) {
                     const QByteArray formats = QImageReader::supportedImageFormats().join(',');
                     readerError = QStringLiteral("QImageReader: %1; format=%2; supported=%3")
@@ -869,7 +918,9 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
                 readerError = rawErr;   // RAW 自己的失败原因比一句「无法解码」有用
         }
         // 全图解码完成：后台一次性做完 ICC→sRGB / tone map，就绪帧再回主线程。
-        const QImage img = prepareFrame(rawImg);
+        // libheif 已在解码层做过 tone map / 抖动，只补 ICC。
+        const QImage img = viaHeif ? DisplayFrame::prepare(rawImg, {imageIcc, false})
+                                   : prepareFrame(rawImg);
         QMetaObject::invokeMethod(this, [this, path, img, readerError, loadCategory, generation]() {
             finishFullDecode(path, img, generation, readerError, loadCategory);
         }, Qt::QueuedConnection);
@@ -1122,6 +1173,17 @@ void ImageCache::startThumbJobs()
                 }
                 return thumb;
             }
+            if (isHeifPath(path)) {
+                // HEIC/AVIF：Qt 没有 HEIF 插件，QImageReader 必定返回空——缩略图
+                // 过去就是这样留白（BUG-20261129-01）。libheif 只有整图解码，
+                // 解完再按盒缩放；13MP 约 100ms，在缩略图小池里可接受。
+                QString ignored;
+                QImage thumb = loadHeifImage(path, &ignored, false);
+                if (!thumb.isNull() && (thumb.width() > size.width() || thumb.height() > size.height())) {
+                    thumb = thumb.scaled(size, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                }
+                return thumb;
+            }
             QImageReader reader(path);
             reader.setAutoTransform(true);
             // 先按 KeepAspectRatio 算出真正要解码的尺寸，再 setScaledSize。
@@ -1145,6 +1207,11 @@ void ImageCache::startThumbJobs()
                 }
             }
             QImage img = reader.read();
+            if (img.isNull() && sniffHeifHeader(path)) {
+                // 后缀被改坏的 HEIC/AVIF：标准解码失败后再按 ftyp 头认一次。
+                QString ignored;
+                img = loadHeifImage(path, &ignored, false);
+            }
             // 兜底：个别解码器不认 setScaledSize，读回来再缩一次（同样保持比例）
             if (!img.isNull() && (img.width() > size.width() || img.height() > size.height())) {
                 img = img.scaled(size, Qt::KeepAspectRatio, Qt::SmoothTransformation);

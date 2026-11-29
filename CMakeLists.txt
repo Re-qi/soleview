@@ -636,6 +636,24 @@ if(BUILD_TESTING)
         target_compile_definitions(soleview-display-frame-test PRIVATE HAS_OPENEXR=1)
     endif()
     add_test(NAME display-frame.pure COMMAND soleview-display-frame-test)
+
+    # BUG-20261129-01：HEIC/AVIF 的 ICC 回填 + HEIF 路径识别（后缀与 ftyp 头）。
+    # 样本是 64×64 的 Display P3 HEIC/AVIF（tests/fixtures/heif），只有几 KB。
+    add_executable(soleview-heif-icc-test
+        tests/unit/heif_icc_test.cpp
+        src/HeifLoader.cpp
+        src/DisplayFrame.cpp
+        src/ToneMap.cpp)
+    target_include_directories(soleview-heif-icc-test PRIVATE src)
+    target_compile_definitions(soleview-heif-icc-test PRIVATE
+        SOLEVIEW_HEIF_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/heif")
+    target_link_libraries(soleview-heif-icc-test PRIVATE Qt6::Gui)
+    if(LIBHEIF_FOUND)
+        target_link_libraries(soleview-heif-icc-test PRIVATE PkgConfig::LIBHEIF)
+        target_compile_definitions(soleview-heif-icc-test PRIVATE HAS_LIBHEIF=1)
+    endif()
+    add_test(NAME heif-icc.pure COMMAND soleview-heif-icc-test)
+    soleview_reset_integrity_label(soleview-heif-icc-test)
     # ImageCache 行为测试（issue #39）：缓存失效 / 旧结果丢弃 / 异步交付 / 淘汰边界。
     # 离屏事件循环驱动，不起真实窗口；素材运行时生成到 QTemporaryDir。
     add_executable(soleview-imagecache-test
