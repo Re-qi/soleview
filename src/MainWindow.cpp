@@ -4777,7 +4777,7 @@ QString loadErrorAdvice(LoadErrorCategory category)
         // 这里明确说是尺寸问题并给出上限，用户知道该去缩图而不是以为文件坏了。
         return QCoreApplication::translate(
             "MainWindow",
-            "图片过大，超出可解码尺寸（单边上限 30000 像素、总量上限 1 亿像素），"
+            "图片过大，超出可解码尺寸（单边上限 30000 像素、总量上限 4.5 亿像素），"
             "请先用其他工具缩小后再打开");
     case LoadErrorCategory::None:
     default:

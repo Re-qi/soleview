@@ -701,9 +701,43 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
         };
         // 包内条目（.zip/.cbz 里的文件）：解压进内存 → QImageReader 从内存流解码。
         // 解码完的字节即弃，全程不落盘（派单 §二.3 / §四.5 的内存峰值就落在这两条）。
+        // BMP 已知残留（BUG-20261127-03 选 A）：Qt BMP 插件在 20000² 及以上连
+        // 文件头都不认，reader.size() 返回 -1×-1，会落到「文件损坏」文案。这里自己
+        // 读 BITMAPINFOHEADER 判尺寸：超限就报「图片过大」，不去解码。
+        QSize probeSize = QImageReader(path).size();
+        if (!probeSize.isValid()) {
+            const QString suffix = QFileInfo(path).suffix().toLower();
+            if (suffix == QLatin1String("bmp") || suffix == QLatin1String("dib")) {
+                QFile bmp(path);
+                if (bmp.open(QIODevice::ReadOnly)) {
+                    const QByteArray head = bmp.read(54);
+                    if (head.size() >= 30 && head.startsWith("BM")) {
+                        auto i32 = [&head](int at) {
+                            return qint32(quint32(quint8(head.at(at)))
+                                          | (quint32(quint8(head.at(at + 1))) << 8)
+                                          | (quint32(quint8(head.at(at + 2))) << 16)
+                                          | (quint32(quint8(head.at(at + 3))) << 24));
+                        };
+                        const qint32 bw = i32(18);
+                        const qint32 bh = i32(22);
+                        if (bw > 0 && bh != 0) {
+                            probeSize = QSize(bw, qAbs(bh));
+                        }
+                    }
+                }
+            }
+        }
         // GB 级大图「不卡死」兜底：解码前按可用物理内存预检。Windows 允许超量提交，
         // 申请成功后会疯狂换页把界面冻住——放不下就直接失败，绝不去申请。
         {
+        // BMP 探到的尺寸若已超门限，直接走 TooLarge（文案由 UI 统一给），不去解码。
+        if (probeSize.isValid() && DecodeLimits::exceeds(probeSize)) {
+            QMetaObject::invokeMethod(this, [this, path, generation]() {
+                finishFullDecode(path, QImage(), generation, QString(),
+                                 LoadErrorCategory::TooLarge);
+            }, Qt::QueuedConnection);
+            return;
+        }
             const QSize probeSize = QImageReader(path).size();
             const auto est = DecodeLimits::estimateMemory(probeSize);
             if (est.short_) {
