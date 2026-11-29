@@ -249,7 +249,7 @@ QImage decodeRadiance(const QByteArray &data, QString *errOut, LoadErrorCategory
     // 解码时把 RGBE 存下来（4 B/px），统计与映射都用这份；缓冲上限 144MB
     // （8K HDR 约 132MB），超出就回退「解两遍」，宁可慢也不把峰值内存再抬一档。
     const quint64 rgbeBytes = quint64(w) * quint64(h) * 4u;
-    const bool bufferRgbe = rgbeBytes <= (144ull << 20);
+    const bool bufferRgbe = rgbeBytes <= (640ull << 20);   // 16K HDR 的 RGBE 是 537 MB
     std::vector<uchar> rgbe;
     if (bufferRgbe) {
         rgbe.resize(size_t(rgbeBytes));
