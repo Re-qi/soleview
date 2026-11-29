@@ -373,8 +373,9 @@ private:
         QRect rect;
         QString key;        // 自定义布局的语义 key（默认布局为空）
     };
-    // 三档：宽 = 全部；中 = 缩放加减 + 倍率 + 上一张 + 页码 + 下一张 + 锁定 +
+    // 三档：宽 = 全部；中 = 缩放加减 + 倍率 + 上一张 + 下一张 + 页码 + 锁定 +
     // 更多（进度滑杆与总览/打开/旋转/全屏收进菜单）；窄 = 上一张 + 下一张 + 更多。
+    // 翻页两键相邻且都在进度区左侧（Edge 窄档滑条排在其右）。
     enum class Tier { Wide, Medium, Narrow };
 
     QVector<Item> items() const;
