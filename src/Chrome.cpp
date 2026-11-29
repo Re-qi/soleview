@@ -1699,7 +1699,13 @@ ControlBar::Tier ControlBar::resolveTier(int availableWidth) const
 int ControlBar::naturalWidthFor(Tier t, int trackWidth) const
 {
     const QVector<Item> list = itemsFor(t, trackWidth);
-    return list.isEmpty() ? 0 : list.last().rect.right() + 1 + kIslandPadX;
+    if (list.isEmpty()) {
+        return 0;
+    }
+    // 自然宽度只量内容左对齐排到末项右缘的宽度，不含 Edge 整组居中偏移
+    // （m_groupOffset 是展示期的水平居中量，不能进档位阈值；否则上一档残留的
+    // 居中偏移会把下一档阈值撑大，窄窗回落到中档时被误判成窄档）。
+    return list.last().rect.right() + 1 + kIslandPadX - m_groupOffset;
 }
 
 void ControlBar::setAvailableWidth(int width)
