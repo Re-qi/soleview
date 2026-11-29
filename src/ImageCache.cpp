@@ -701,6 +701,23 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
         };
         // 包内条目（.zip/.cbz 里的文件）：解压进内存 → QImageReader 从内存流解码。
         // 解码完的字节即弃，全程不落盘（派单 §二.3 / §四.5 的内存峰值就落在这两条）。
+        // GB 级大图「不卡死」兜底：解码前按可用物理内存预检。Windows 允许超量提交，
+        // 申请成功后会疯狂换页把界面冻住——放不下就直接失败，绝不去申请。
+        {
+            const QSize probeSize = QImageReader(path).size();
+            const auto est = DecodeLimits::estimateMemory(probeSize);
+            if (est.short_) {
+                const QString msg = QCoreApplication::translate(
+                    "ImageCache", "图片约需 %1 GB 内存，当前可用 %2 GB，已跳过解码")
+                    .arg(est.needBytes / double(1 << 30), 0, 'f', 1)
+                    .arg(est.availBytes / double(1 << 30), 0, 'f', 1);
+                QMetaObject::invokeMethod(this, [this, path, msg, generation]() {
+                    finishFullDecode(path, QImage(), generation, msg,
+                                     LoadErrorCategory::None);
+                }, Qt::QueuedConnection);
+                return;
+            }
+        }
         if (ArchiveStore::isEntryPath(path)) {
             if (!stillCurrent()) {
                 abandon();

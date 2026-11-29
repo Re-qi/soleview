@@ -3,6 +3,10 @@
 #include <QSize>
 #include <QtGlobal>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 // 全量解码门限（BUG-20261127-02：亿级单色 TIF/BMP 闪退兜底）。
 //
 // 背景两条，缺一不可：
@@ -24,10 +28,43 @@ namespace DecodeLimits {
 constexpr int kMaxDim = 30000;                 // 单边像素上限
 // 总像素上限 2 亿：16K HDR（16384×8192 = 1.34 亿）这类样本要能开；
 // 32768×32768（10.7 亿）仍在限外，不会去申请那块内存。
- constexpr quint64 kMaxPixels = 200000000ULL;
+ constexpr quint64 kMaxPixels = 450000000ULL;
 // 单次解码分配上限（MB）：1 亿像素按 32 位算 400 MB，按 16 位/通道（RGBA64）
 // 算 800 MB，再留一点 Qt 内部缓冲余量，取 1024。
-constexpr int kAllocationLimitMb = 1024;
+constexpr int kAllocationLimitMb = 3072;
+
+
+// 可用物理内存预检（GB 级大图「不卡死」的兜底）。
+// 尺寸在门限内不代表真能放下：Windows 允许超量提交，申请成功后会疯狂换页，
+// 界面直接冻住。解码前按 4 B/px 估需求，超过可用物理内存的 60% 就拒绝，
+// 让用户看到「需要约 X GB，当前可用 Y GB」，而不是整机卡住。
+struct MemoryEstimate
+{
+    quint64 needBytes = 0;
+    quint64 availBytes = 0;
+    bool short_ = false;   // true = 放不下，应在解码前拒绝
+};
+
+inline MemoryEstimate estimateMemory(const QSize &size, int bytesPerPixel = 4)
+{
+    MemoryEstimate e;
+    if (size.width() <= 0 || size.height() <= 0) {
+        return e;
+    }
+    e.needBytes = quint64(size.width()) * quint64(size.height()) * quint64(bytesPerPixel);
+#ifdef _WIN32
+    MEMORYSTATUSEX st;
+    st.dwLength = sizeof(st);
+    if (GlobalMemoryStatusEx(&st)) {
+        e.availBytes = quint64(st.ullAvailPhys);
+    }
+#endif
+    if (e.availBytes == 0) {
+        e.availBytes = quint64(2) << 30;   // 拿不到就按 2 GB 保守估
+    }
+    e.short_ = e.needBytes > (e.availBytes * 6 / 10);
+    return e;
+}
 
 // 尺寸是否超出全量解码门限。尺寸未知（无效 / 0）时返回 false：读不到头部就判死
 // 太激进，交给解码器自己给结论。
