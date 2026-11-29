@@ -53,7 +53,9 @@
 
 namespace {
 
-constexpr qint64 kMaxFileBytes = 256LL * 1024 * 1024;
+// 单文件读入/映射上限 2 GB：16K HDR（407 MB）与 16K EXR（1.05 GB）都要能开；
+// 超出仍按原错误文案拒绝。
+constexpr qint64 kMaxFileBytes = 2048LL * 1024 * 1024;
 constexpr qint64 kMaxVectorBytes = 8LL * 1024 * 1024;
 constexpr int kMaxVectorEdge = 4096;
 constexpr quint64 kMaxVectorPixels = 8000000ULL;
