@@ -38,6 +38,8 @@
         <file>icons/fluent/16/filled/ic_fluent_options_16_filled.svg</file>
         <file>icons/fluent/16/filled/ic_fluent_pin_16_filled.svg</file>
         <file>icons/fluent/16/filled/ic_fluent_play_16_filled.svg</file>
+        <file>icons/fluent/16/filled/ic_fluent_save_16_filled.svg</file>
+        <file>icons/fluent/16/filled/ic_fluent_save_edit_16_filled.svg</file>
         <file>icons/fluent/16/filled/ic_fluent_settings_16_filled.svg</file>
         <file>icons/fluent/16/filled/ic_fluent_stack_16_filled.svg</file>
         <file>icons/fluent/16/filled/ic_fluent_subtract_16_filled.svg</file>
@@ -101,6 +103,7 @@
         <file>icons/fluent/16/regular/ic_fluent_print_16_regular.svg</file>
         <file>icons/fluent/16/regular/ic_fluent_ruler_16_regular.svg</file>
         <file>icons/fluent/16/regular/ic_fluent_save_16_regular.svg</file>
+        <file>icons/fluent/16/regular/ic_fluent_save_edit_16_regular.svg</file>
         <file>icons/fluent/16/regular/ic_fluent_search_16_regular.svg</file>
         <file>icons/fluent/16/regular/ic_fluent_settings_16_regular.svg</file>
         <file>icons/fluent/16/regular/ic_fluent_stack_16_regular.svg</file>
@@ -138,6 +141,8 @@
         <file>icons/fluent/20/filled/ic_fluent_options_20_filled.svg</file>
         <file>icons/fluent/20/filled/ic_fluent_pin_20_filled.svg</file>
         <file>icons/fluent/20/filled/ic_fluent_play_20_filled.svg</file>
+        <file>icons/fluent/20/filled/ic_fluent_save_20_filled.svg</file>
+        <file>icons/fluent/20/filled/ic_fluent_save_edit_20_filled.svg</file>
         <file>icons/fluent/20/filled/ic_fluent_settings_20_filled.svg</file>
         <file>icons/fluent/20/filled/ic_fluent_stack_20_filled.svg</file>
         <file>icons/fluent/20/filled/ic_fluent_subtract_20_filled.svg</file>
@@ -201,6 +206,7 @@
         <file>icons/fluent/20/regular/ic_fluent_print_20_regular.svg</file>
         <file>icons/fluent/20/regular/ic_fluent_ruler_20_regular.svg</file>
         <file>icons/fluent/20/regular/ic_fluent_save_20_regular.svg</file>
+        <file>icons/fluent/20/regular/ic_fluent_save_edit_20_regular.svg</file>
         <file>icons/fluent/20/regular/ic_fluent_search_20_regular.svg</file>
         <file>icons/fluent/20/regular/ic_fluent_settings_20_regular.svg</file>
         <file>icons/fluent/20/regular/ic_fluent_stack_20_regular.svg</file>

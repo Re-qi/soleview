@@ -3061,7 +3061,7 @@ QMenu *MainWindow::buildSystemMenu()
     // 统一「打开」入口：原「打开文件夹」已并入 actOpen，actOpenFolder 只作
     // 旧配置里 F 备用键的动作别名，不进本菜单，不作为独立菜单项出现。
     add(actOpen, "image");
-    add(actSaveAs, "save");
+    add(actSaveAs, "save-edit");
     menu->addSeparator();
     add(actSlideshow, "play");
     add(actPrevFrame, "chevron-left");
@@ -3086,7 +3086,7 @@ QMenu *MainWindow::buildHamburgerMenu()
 
     // —— 文件 ——
     addHamburgerAction(menu, actOpen, "image", "open_image");
-    addHamburgerAction(menu, actSaveAs, "save");
+    addHamburgerAction(menu, actSaveAs, "save-edit");
     addHamburgerAction(menu, actRename, "pencil");
     menu->addSeparator();
 
