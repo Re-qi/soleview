@@ -1,4 +1,6 @@
 #include "ImageCache.h"
+
+#include "BootPreloader.h"
 #include "PerfProbe.h"
 #include <QCoreApplication>
 
@@ -255,6 +257,14 @@ void ImageCache::requestFull(const QString &path, const QSize &previewSize, bool
 {
     m_previewSize = previewSize;
     m_lastRequestedPath = path;
+    // #40：启动预解码结果只在「图源 + 选项」全一致时才收；收下后直接进缓存，
+    // 下面的命中路径照常走，不会出现第二次全量解码，也不改变上屏时序。
+    if (!cacheFresh(path)) {
+        QImage preloaded;
+        if (BootPreloader::take(path, &preloaded) && !preloaded.isNull()) {
+            insertFull(path, preloaded);
+        }
+    }
     const bool fresh = cacheFresh(path);
     if (fresh)
         ++m_hits;
@@ -701,6 +711,25 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
         };
         // 包内条目（.zip/.cbz 里的文件）：解压进内存 → QImageReader 从内存流解码。
         // 解码完的字节即弃，全程不落盘（派单 §二.3 / §四.5 的内存峰值就落在这两条）。
+        // #40：启动预解码仍在飞就先等它（最多 3s，只在 worker 线程里等），
+        // 拿到就直接用，避免同一张图两次全量解码。
+        {
+            QImage bootImg;
+            const BootPreloader::Options expected{imageIcc, hdrTonemap, hdrEv, noRaw};
+            if (BootPreloader::takeBlocking(path, &bootImg, 3000, expected) && !bootImg.isNull()) {
+                if (!stillCurrent()) {
+                    abandon();
+                    return;
+                }
+                QMetaObject::invokeMethod(this, [this, path, bootImg, generation]() {
+                    finishFullDecode(path, bootImg, generation, QString(),
+                                     LoadErrorCategory::None);
+                }, Qt::QueuedConnection);
+                return;
+            }
+            // 等超时/选项不符/解码失败：晚到的预解码结果也不能再占内存。
+            BootPreloader::forget(path);
+        }
         if (ArchiveStore::isEntryPath(path)) {
             if (!stillCurrent()) {
                 abandon();

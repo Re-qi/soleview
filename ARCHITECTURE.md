@@ -23,6 +23,7 @@
 |---|---|---|
 | `ImageCanvas` | 2006 + 293 | 画布：缩放 / 平移 / 适配 / 裁剪框 / 自绘渲染；手动缩放 0.01~64，长图纵向溢出时横向轴锁 |
 | `ImageCache` | 648 + 118 | 二级缓存，按字节计成本，空闲预读；显式跳转可抢占旧解码（代次隔离），全图解码走专用线程池（上限 2） |
+| `BootPreloader` | 261 + 53 | 启动预解码（#40）：命令行带图时在建窗前起后台解码，路径 / 图源 mtime+size / 成帧选项全一致才由 `ImageCache::requestFull` 或 worker 的 `takeBlocking` 消费一次；超 `DecodeLimits` 门限、RAW / PSD / SVG / 视口相关矢量直接跳过；token + `reset()` / `forget()` 保证退出、换图与等待超时后不常驻大图 |
 | `ImageEffects` | 102 + 18 | 像素处理：反色、裁剪、旋转等 |
 | `ToneMap` | 166 + 27 | HDR 色调映射 |
 | `GammaDialog` | 180 + 33 | Gamma 调节对话框 |
