@@ -40,6 +40,11 @@
 
 > **白名单不等于一定能解码**：实际能力取决于打包进安装包的 Qt `imageformats` 插件与 libraw / libheif / libjxl / libarchive 等扩展库。发布包缺插件时，表现为「格式头有效但读不出数据」，不会崩溃。
 
+## 已知限制
+
+- **`jp2` `j2k` `j2c` `jpf` `jpx` 在发布包里打不开**：`tools/package.sh` 的「[4/7] 剔除不支持的格式插件」段会删除 `qjp2.dll` 与 `libjasper.dll`（jasper 断言会让程序崩）。这些后缀仍会被目录扫描列出、也出现在文件对话框，但打开会落到「格式头有效但读不出数据」；只有开发构建（`build/imageformats/qjp2.dll` 还在）才可能打开。
+- **本表是白名单，不是实测清单**：冷门格式（`int` `inta` `bw` `ff` `pic` `rgb` `rgba` `sgi` `pcx` `xwd` `dpx` `pfm` `ras` `sun` 等）与各厂商 RAW 尚未逐个实测能否打开。实测进度见 [Issue #46](https://github.com/xdsT2/soleview/issues/46)。
+
 ## 新增一个格式的步骤
 
 1. 在 `src/DirectoryLoader.cpp` 对应数组里加扩展名（小写、不带点）。
