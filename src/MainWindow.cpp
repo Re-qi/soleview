@@ -2,6 +2,7 @@
 
 #include "ArchiveKinds.h"
 #include "CommandCatalog.h"
+#include "DockLayout.h"
 #include "DialogShell.h"
 #include "FlipProbe.h"
 #include "PerfProbe.h"
@@ -507,6 +508,8 @@ MainWindow::MainWindow(QWidget *parent)
     m_control = new Chrome::ControlBar(this);
     // 底栏样式（DOCK-2）：默认悬浮；配置 floating|capsule|edge，未知值回落悬浮。
     m_control->setStyle(Chrome::ControlBar::styleFromString(Config::instance().dockStyle()));
+    // #9 底栏自定义：空配置 = 出厂布局（渲染走现行分支，逐像素不变）。
+    m_control->setButtonLayout(Config::instance().dockButtons());
     // 锁定常显跨重启保留：锁图标是唯一入口，配置缺失时按未锁（自动隐藏）处理。
     m_dockLocked = Config::instance().dockLocked();
     m_control->setLocked(m_dockLocked);
@@ -534,6 +537,7 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_control, &Chrome::ControlBar::nextFolderClicked, this, &MainWindow::onNextFolder);
     // 底栏「更多」：被当前档位收起的命令统一从这里进菜单，与岛上按钮同一批动作。
     connect(m_control, &Chrome::ControlBar::moreClicked, this, &MainWindow::showDockMoreMenu);
+    connect(m_control, &Chrome::ControlBar::commandRequested, this, &MainWindow::onDockCommand);
     // 换档时动图播放栏要让位给「更多」（窄档播放/暂停与逐帧在菜单里）。
     connect(m_control, &Chrome::ControlBar::tierChanged, this, [this](int) {
         layoutPlayBar();
@@ -1444,6 +1448,70 @@ void MainWindow::showDockMoreMenu(const QPoint &globalPos)
         anyBlock = true;
     };
 
+    // —— 自定义布局：菜单内容只列当前档位真正收起的项，顺序跟工具栏一致 ——
+    if (m_control->hasCustomLayout()) {
+        const QStringList hiddenKeys = m_control->hiddenKeys();
+        for (const QString &key : hiddenKeys) {
+            if (key == QLatin1String(DockLayout::Key::Separator)) {
+                menu->addSeparator();
+                continue;
+            }
+            if (key == QLatin1String(DockLayout::Key::Lock)) {
+                QAction *a = menu->addAction(tr("保持底部控制栏显示"));
+                menu->setActionIcon(a, "lock");
+                a->setCheckable(true);
+                a->setChecked(m_dockLocked);
+                connect(a, &QAction::triggered, this, &MainWindow::toggleDockLock);
+                continue;
+            }
+            const QString cmdId = DockLayout::commandId(key);
+            QAction *action = cmdId.isEmpty() ? nullptr : m_cmdActions.value(cmdId);
+            if (action) {
+                menu->addAction(action);
+                continue;
+            }
+            // 本地动作（总览 / 缩略图 / 倍率 / 无损保存 / 无边框）没有注册表 QAction。
+            QString label = key;
+            if (key == QLatin1String(DockLayout::Key::Overview))
+                label = tr("图片总览");
+            else if (key == QLatin1String(DockLayout::Key::List))
+                label = tr("缩略图栏");
+            else if (key == QLatin1String(DockLayout::Key::ZoomValue))
+                label = tr("当前倍率 %1").arg(m_control->zoomText());
+            else if (key == QLatin1String(DockLayout::Key::SaveLossless))
+                label = tr("无损保存");
+            else if (key == QLatin1String(DockLayout::Key::Borderless))
+                label = tr("无边框查看");
+            QAction *local = menu->addAction(label);
+            const QString icon = DockLayout::iconId(key);
+            if (!icon.isEmpty())
+                local->setIcon(AppIcon::icon(
+                    icon, QColor(QString::fromLatin1(UiStyle::pick("#d7d9dc", "#26282a"))), 16));
+            connect(local, &QAction::triggered, this,
+                    [this, key]() { onDockCommand(key); });
+        }
+        connect(menu, &QMenu::aboutToHide, this, [this, menu]() {
+            menu->deleteLater();
+            if (m_dockMoreMenu == menu)
+                m_dockMoreMenu = nullptr;
+            QTimer::singleShot(0, this, [this]() {
+                if (m_control)
+                    m_control->focusMore();
+            });
+        });
+        QSize hint = menu->sizeHint();
+        QRect avail = (screen() ? screen()->availableGeometry() : QRect(0, 0, 1920, 1080));
+        int x = globalPos.x() - hint.width() / 2;
+        x = qBound(avail.left() + 8, x,
+                   qMax(avail.left() + 8, avail.right() - hint.width() - 8));
+        int y = globalPos.y() - hint.height() - 12;
+        if (y < avail.top() + 8)
+            y = qMin(avail.bottom() - hint.height() - 8, globalPos.y() + 16);
+        y = qMax(avail.top() + 8, y);
+        menu->popup(QPoint(x, y));
+        return;
+    }
+
     // —— 打开 / 总览 / 缩略图栏（中、窄档收起）——
     if (hidden.contains(0)) {
         beginBlock();
@@ -1569,6 +1637,20 @@ void MainWindow::showDockMoreMenu(const QPoint &globalPos)
     }
     y = qMax(avail.top() + 8, y);
     menu->popup(QPoint(x, y));
+}
+
+void MainWindow::onDockCommand(const QString &key)
+{
+    using namespace DockLayout;
+    // 本地动作：沿用底栏既有入口的实现，不复制行为。
+    if (key == QLatin1String(Key::Overview)) { toggleOverview(); return; }
+    if (key == QLatin1String(Key::List)) { toggleBrowserPanel(); return; }
+    if (key == QLatin1String(Key::ZoomValue)) { onZoomCapsuleToggle(); return; }
+    if (key == QLatin1String(Key::Borderless)) { togglePictureBorderless(); return; }
+    if (key == QLatin1String(Key::SaveLossless)) { trySaveLossless(); return; }
+    const QString cmdId = commandId(key);
+    if (!cmdId.isEmpty())
+        triggerCommand(cmdId);
 }
 
 // 热区判定统一从这里取「鼠标在窗口内的位置」。默认就是真实光标；
@@ -11798,6 +11880,16 @@ bool MainWindow::applyLiveSetting(const QString &key, const QVariant &value, QSt
         return true;
     }
 
+    if (key == QLatin1String("dock/buttons")) {
+        // #9：自定义顺序即时预览。空串 = 出厂布局（走现行分支）。
+        if (m_control) {
+            m_control->setButtonLayout(DockLayout::sanitize(value.toString()));
+            applyChromeLayout();
+            layoutPlayBar();
+        }
+        return true;
+    }
+
     if (key == QLatin1String("dock/style")) {
         // DOCK-2：换样式只改外壳与滑条长度/排布，动作/锁定/自动显隐全共用。
         // 这里同时重排铬件，播放栏、总览、缩略图栏的让位关系都挂在 m_control
@@ -12043,7 +12135,15 @@ void MainWindow::refreshThemeSurfaces()
 }
 
 QVariant MainWindow::liveSettingValue(const QString &key) const
-{    if (key == QLatin1String("view/exif_small_font")) {
+{    if (key == QLatin1String("dock/buttons")) {
+        if (!m_control)
+            return QString();
+        // 未自定义 = 空串（不把出厂序当成"已保存"）。
+        return m_control->hasCustomLayout()
+                   ? DockLayout::serialize(m_control->buttonLayout())
+                   : QString();
+    }
+    if (key == QLatin1String("view/exif_small_font")) {
         if (m_metadata)
             return m_metadata->smallFont();
         if (m_statusOverlay)

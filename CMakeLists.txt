@@ -50,6 +50,7 @@ endfunction()
 add_executable(soleview WIN32
     src/main.cpp
     src/Config.cpp
+    src/DockLayout.cpp
     src/Config.h
     src/ImageCanvas.cpp
     src/ImageCanvas.h
@@ -433,13 +434,13 @@ if(BUILD_TESTING)
     add_test(NAME batchrename.pure COMMAND soleview-batchrename-test)
     soleview_reset_integrity_label(soleview-batchrename-test)
 
-    add_executable(soleview-photofolders-test tests/unit/photo_folders_test.cpp src/Config.cpp)
+    add_executable(soleview-photofolders-test tests/unit/photo_folders_test.cpp src/Config.cpp src/DockLayout.cpp)
     target_include_directories(soleview-photofolders-test PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR}/shared)
     target_link_libraries(soleview-photofolders-test PRIVATE Qt6::Gui)
     add_test(NAME photofolders.pure COMMAND soleview-photofolders-test)
     soleview_reset_integrity_label(soleview-photofolders-test)
 
-    add_executable(soleview-migration-test tests/unit/migration_test.cpp src/Config.cpp)
+    add_executable(soleview-migration-test tests/unit/migration_test.cpp src/Config.cpp src/DockLayout.cpp)
     target_include_directories(soleview-migration-test PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR}/shared)
     target_link_libraries(soleview-migration-test PRIVATE Qt6::Gui)
     add_test(NAME migration.pure COMMAND soleview-migration-test)
@@ -451,7 +452,9 @@ if(BUILD_TESTING)
         src/Chrome.cpp
         src/HudShell.cpp
         src/AppIcon.cpp
-        src/Config.cpp)
+        src/Config.cpp
+        src/DockLayout.cpp
+        src/DockLayout.cpp)
     target_include_directories(soleview-dockstyle-test PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR}/shared)
     target_link_libraries(soleview-dockstyle-test PRIVATE Qt6::Widgets Qt6::Svg Qt6::Gui)
     add_test(NAME dockstyle.pure COMMAND soleview-dockstyle-test)
@@ -463,13 +466,15 @@ if(BUILD_TESTING)
         src/Chrome.cpp
         src/HudShell.cpp
         src/AppIcon.cpp
-        src/Config.cpp)
+        src/Config.cpp
+        src/DockLayout.cpp
+        src/DockLayout.cpp)
     target_include_directories(soleview-dock-savepending-test PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR}/shared)
     target_link_libraries(soleview-dock-savepending-test PRIVATE Qt6::Widgets Qt6::Svg Qt6::Gui)
     add_test(NAME dock-savepending.pure COMMAND soleview-dock-savepending-test)
     soleview_reset_integrity_label(soleview-dock-savepending-test)
 
-    add_executable(soleview-rotate-save-migration-test tests/unit/rotate_save_migration_test.cpp src/Config.cpp)
+    add_executable(soleview-rotate-save-migration-test tests/unit/rotate_save_migration_test.cpp src/Config.cpp src/DockLayout.cpp)
     target_include_directories(soleview-rotate-save-migration-test PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR}/shared)
     target_link_libraries(soleview-rotate-save-migration-test PRIVATE Qt6::Gui)
     add_test(NAME rotate-save-migration.pure COMMAND soleview-rotate-save-migration-test)
@@ -492,6 +497,7 @@ if(BUILD_TESTING)
         src/RotateLossless.cpp
         src/ToneMap.cpp
         src/Config.cpp
+        src/DockLayout.cpp
     )
     target_include_directories(soleview-rotate-lossless-test PRIVATE src third_party/psd_sdk ${CMAKE_CURRENT_SOURCE_DIR}/shared)
     target_link_libraries(soleview-rotate-lossless-test PRIVATE Qt6::Widgets Qt6::Svg Psd)
@@ -550,6 +556,7 @@ if(BUILD_TESTING)
         src/RotateLossless.cpp
         src/ToneMap.cpp
         src/Config.cpp
+        src/DockLayout.cpp
     )
     target_include_directories(soleview-formats-test PRIVATE src third_party/psd_sdk ${CMAKE_CURRENT_SOURCE_DIR}/shared)
     target_compile_definitions(soleview-formats-test PRIVATE
@@ -603,6 +610,7 @@ if(BUILD_TESTING)
         src/RotateLossless.cpp
         src/ToneMap.cpp
         src/Config.cpp
+        src/DockLayout.cpp
     )
     target_include_directories(soleview-display-frame-test PRIVATE src third_party/psd_sdk ${CMAKE_CURRENT_SOURCE_DIR}/shared)
     target_compile_definitions(soleview-display-frame-test PRIVATE
@@ -676,6 +684,7 @@ if(BUILD_TESTING)
         src/RotateLossless.cpp
         src/ToneMap.cpp
         src/Config.cpp
+        src/DockLayout.cpp
     )
     target_include_directories(soleview-imagecache-test PRIVATE src third_party/psd_sdk ${CMAKE_CURRENT_SOURCE_DIR}/shared)
     target_link_libraries(soleview-imagecache-test PRIVATE Qt6::Widgets Qt6::Concurrent Qt6::Svg Psd)
@@ -738,6 +747,7 @@ if(BUILD_TESTING)
         src/RotateLossless.cpp
         src/ToneMap.cpp
         src/Config.cpp
+        src/DockLayout.cpp
     )
     target_include_directories(soleview-display-bench PRIVATE src third_party/psd_sdk ${CMAKE_CURRENT_SOURCE_DIR}/shared)
     target_link_libraries(soleview-display-bench PRIVATE Qt6::Widgets Qt6::Svg Psd)

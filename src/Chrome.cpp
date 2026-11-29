@@ -1,5 +1,6 @@
 #include "Chrome.h"
 #include "Config.h"
+#include "DockLayout.h"
 #include "UiStyle.h"
 #include "AppIcon.h"
 #include "HudShell.h"
@@ -1698,6 +1699,9 @@ ControlBar::Tier ControlBar::resolveTier(int availableWidth) const
 
 int ControlBar::naturalWidthFor(Tier t, int trackWidth) const
 {
+    if (!m_layoutKeys.isEmpty()) {
+        return customNaturalWidth(t, trackWidth);
+    }
     const QVector<Item> list = itemsFor(t, trackWidth);
     if (list.isEmpty()) {
         return 0;
@@ -1775,6 +1779,10 @@ QVector<ControlBar::Item> ControlBar::items() const
 // 三档共用同一套动作与状态：换档只改「谁在岛上、谁进更多」，不改任何命令语义。
 QVector<ControlBar::Item> ControlBar::itemsFor(Tier t, int trackWidth) const
 {
+    // 自定义布局：走通用排布（默认布局仍走下面的现行分支，逐像素不变）。
+    if (!m_layoutKeys.isEmpty()) {
+        return customItems(t, trackWidth);
+    }
     QVector<Item> out;
     int x = kIslandPadX + m_groupOffset;
     const int y = kIslandY;
@@ -1864,6 +1872,198 @@ QVector<ControlBar::Item> ControlBar::itemsFor(Tier t, int trackWidth) const
         place(Action::More, kIslandBtn);
     }
 
+    return out;
+}
+
+// ==================== #9 底栏自定义布局 ====================
+namespace {
+// 竖分隔线：1px 线 + 两侧各 6px，作为布局元素参与排布，可重复。
+constexpr int kSepWidth = 13;
+} // namespace
+
+ControlBar::Action ControlBar::actionForKey(const QString &key)
+{
+    using namespace DockLayout;
+    if (key == QLatin1String(Key::Open))        return Action::Open;
+    if (key == QLatin1String(Key::Overview))    return Action::Overview;
+    if (key == QLatin1String(Key::List))        return Action::List;
+    if (key == QLatin1String(Key::ZoomOut))     return Action::ZoomOut;
+    if (key == QLatin1String(Key::ZoomValue))   return Action::ZoomValue;
+    if (key == QLatin1String(Key::ZoomIn))      return Action::ZoomIn;
+    if (key == QLatin1String(Key::Rotate))      return Action::Rotate;
+    if (key == QLatin1String(Key::SaveLossless)) return Action::SaveLossless;
+    if (key == QLatin1String(Key::Fullscreen))  return Action::Fullscreen;
+    if (key == QLatin1String(Key::Lock))        return Action::Lock;
+    return Action::Command;
+}
+
+void ControlBar::setButtonLayout(const QStringList &keys)
+{
+    const QStringList clean = DockLayout::sanitize(keys);
+    // 与出厂序相同 = 未自定义：存空，让 itemsFor 继续走现行分支。
+    const QStringList want = DockLayout::isDefault(clean) ? QStringList() : clean;
+    if (want == m_layoutKeys)
+        return;
+    m_layoutKeys = want;
+    m_hiddenCache.clear();
+    recomputeWidth();
+    update();
+}
+
+QStringList ControlBar::buttonLayout() const
+{
+    return m_layoutKeys.isEmpty() ? DockLayout::defaultOrder() : m_layoutKeys;
+}
+
+QStringList ControlBar::hiddenKeys() const
+{
+    return m_layoutKeys.isEmpty() ? QStringList() : m_hiddenCache;
+}
+
+QString ControlBar::buttonLayoutDump() const
+{
+    QStringList keys;
+    for (const Item &it : items()) {
+        if (!it.key.isEmpty())
+            keys << it.key;
+        else if (it.action == Action::Separator)
+            keys << QStringLiteral("sep");
+    }
+    return keys.join(QLatin1Char(','));
+}
+
+QRect ControlBar::itemRectFor(const QString &key) const
+{
+    for (const Item &it : items()) {
+        if (it.key == key)
+            return it.rect;
+    }
+    return QRect();
+}
+
+// 不裁剪的自然宽度：档位阈值按「整排内容」算，避免自定义后窄窗误判宽档。
+int ControlBar::customNaturalWidth(Tier t, int trackWidth) const
+{
+    const bool wide = t == Tier::Wide;
+    const bool medium = t == Tier::Medium;
+    int w = kIslandPadX * 2;
+    for (const QString &key : m_layoutKeys) {
+        if (key == QLatin1String(DockLayout::Key::Separator)) {
+            w += kSepWidth;
+        } else if (key == QLatin1String(DockLayout::Key::Pager)) {
+            w += wide ? (kIslandBtn + 8 + trackWidth + 8 + kIslandBtn)
+                      : (medium ? (kIslandBtn + 8 + kPageValueW + 8 + kIslandBtn)
+                                : (kIslandBtn + 8 + kIslandBtn));
+        } else if (key == QLatin1String(DockLayout::Key::SaveLossless)) {
+            if (m_savePending)
+                w += kIslandBtn + kIslandInnerGap;
+        } else if (key == QLatin1String(DockLayout::Key::ZoomValue)) {
+            w += kZoomCapsuleW + kIslandInnerGap;
+        } else {
+            w += kIslandBtn + kIslandInnerGap;
+        }
+    }
+    return w;
+}
+
+QVector<ControlBar::Item> ControlBar::customItems(Tier t, int trackWidth) const
+{
+    QVector<Item> out;
+    m_hiddenCache.clear();
+    const bool wide = t == Tier::Wide;
+    const bool medium = t == Tier::Medium;
+    // 中/窄档放不下的普通动作收进「更多」；翻页组与锁是骨架，优先保。
+    const int budget = qMax(220, m_availableWidth - 2 * kIslandPadX);
+    int x = kIslandPadX + m_groupOffset;
+    const int y = kIslandY;
+
+    auto fits = [&](int w) { return x + w + kIslandPadX <= budget; };
+    auto place = [&](Action a, const QString &key, int w, int h) {
+        out.append(Item{ a, QRect(x, y + (kIslandBtn - h) / 2, w, h), key });
+        x += w;
+    };
+    auto gap = [&]() {
+        if (!out.isEmpty() && out.last().action != Action::Separator)
+            x += kIslandInnerGap;
+    };
+
+    for (const QString &key : m_layoutKeys) {
+        if (key == QLatin1String(DockLayout::Key::Separator)) {
+            // 首尾与连续多余的分隔线不画（数据层已去掉，这里再兜一次）。
+            if (out.isEmpty() || out.last().action == Action::Separator)
+                continue;
+            if (!fits(kSepWidth))
+                continue;
+            place(Action::Separator, QString(), kSepWidth, kIslandBtn);
+            continue;
+        }
+
+        if (key == QLatin1String(DockLayout::Key::Pager)) {
+            gap();
+            if (wide) {
+                int track = trackWidth;
+                int need = kIslandBtn + 8 + track + 8 + kIslandBtn;
+                if (!fits(need)) {
+                    // 先压滑条，再不行退成「上一张 / 下一张」。
+                    track = qBound(48, budget - x - kIslandPadX - kIslandBtn * 2 - 16, track);
+                    need = kIslandBtn + 8 + track + 8 + kIslandBtn;
+                }
+                if (fits(need)) {
+                    place(Action::Prev, QString(), kIslandBtn, kIslandBtn);
+                    x += 8;
+                    place(Action::PageSlider, QString(), track, kIslandBtn);
+                    x += 8;
+                    place(Action::Next, QString(), kIslandBtn, kIslandBtn);
+                } else {
+                    place(Action::Prev, QString(), kIslandBtn, kIslandBtn);
+                    x += 8;
+                    place(Action::Next, QString(), kIslandBtn, kIslandBtn);
+                }
+            } else if (medium && fits(kIslandBtn + 8 + kPageValueW + 8 + kIslandBtn)) {
+                place(Action::Prev, QString(), kIslandBtn, kIslandBtn);
+                x += 8;
+                place(Action::PageValue, QString(), kPageValueW, kIslandBtn);
+                x += 8;
+                place(Action::Next, QString(), kIslandBtn, kIslandBtn);
+            } else {
+                place(Action::Prev, QString(), kIslandBtn, kIslandBtn);
+                x += 8;
+                place(Action::Next, QString(), kIslandBtn, kIslandBtn);
+            }
+            continue;
+        }
+
+        const Action a = actionForKey(key);
+        if (a == Action::SaveLossless && !m_savePending)
+            continue;   // 条件动作：没有待保存变更时不占位
+
+        const int w = (a == Action::ZoomValue) ? kZoomCapsuleW : kIslandBtn;
+        // 底栏锁是固定末端的骨架，窄档也保留（其余普通动作窄档一律进「更多」）。
+        const bool skeleton = (a == Action::Lock);
+        const int gx = x;
+        gap();
+        if ((!fits(w) || (t == Tier::Narrow && !skeleton))) {
+            if (!m_hiddenCache.contains(key))
+                m_hiddenCache << key;
+            x = gx;                 // 没放成，退回刚才加的间隔
+            continue;
+        }
+        place(a, key, w, kIslandBtn);
+    }
+
+    // 有收起的项才出现「更多」。
+    if (!m_hiddenCache.isEmpty()) {
+        if (!out.isEmpty())
+            x += kIslandGroupGap;
+        if (fits(kIslandBtn))
+            place(Action::More, QString(), kIslandBtn, kIslandBtn);
+        else if (out.isEmpty())
+            place(Action::More, QString(), kIslandBtn, kIslandBtn);
+    }
+
+    // 末尾分隔线不该出现（锁固定末端时数据层已保证）。
+    while (!out.isEmpty() && out.last().action == Action::Separator)
+        out.removeLast();
     return out;
 }
 
@@ -2046,6 +2246,7 @@ QString ControlBar::tipText(Action action) const
     case Action::Next: return tr("下一张图片 (→)");
     case Action::Lock: return tr("保持底部控制栏显示");
     case Action::More: return tr("更多命令");
+    case Action::Command: return QString();   // 按 key 取提示，见 keyTip()
     default: break;
     }
     return QString();
@@ -2104,6 +2305,15 @@ void ControlBar::paintEvent(QPaintEvent *)
         const Item &it = list.at(i);
         const QRect r = it.rect;
         BtnVisual v = m_feedback->visual(i);
+
+        if (it.action == Action::Separator) {
+            // 竖分隔线：布局元素，不参与悬停/命中。
+            p.setPen(QPen(UiStyle::isLight() ? QColor(0, 0, 0, 36)
+                                             : QColor(255, 255, 255, 30), 1));
+            const qreal cx = r.center().x() + 0.5;
+            p.drawLine(QPointF(cx, r.top() + 7), QPointF(cx, r.bottom() - 7));
+            continue;
+        }
 
         if (it.action == Action::PageSlider) {
             p.save();
@@ -2300,15 +2510,28 @@ void ControlBar::paintEvent(QPaintEvent *)
         case Action::Next: drawIcon(p, "chevron-right", icon, drawInk, iconStyle); break;
         case Action::More: drawIcon(p, "dots", icon, drawInk, iconStyle); break;
         case Action::Lock: drawIcon(p, "lock-open", icon, drawInk, iconStyle); break;
+        case Action::Command: {
+            // 自定义布局的普通动作：图标一律从 DockLayout → AppIcon 的同一份映射取。
+            const QString id = DockLayout::iconId(it.key);
+            if (!id.isEmpty())
+                AppIcon::paint(p, id, icon, drawInk, iconStyle);
+            break;
+        }
         default: break;
         }
         endButton(p);
     }
 }
 
-void ControlBar::activate(Action action, Qt::MouseButton button)
+void ControlBar::activate(Action action, Qt::MouseButton button, const QString &key)
 {
     switch (action) {
+    case Action::Command:
+        // 自定义布局的普通动作：只上报语义 key，由宿主换算成 CommandCatalog 里
+        // 已有的命令，不新增命令体系、不改命令 ID。
+        if (!key.isEmpty())
+            emit commandRequested(key);
+        break;
     case Action::Open: emit openClicked(); break;
     case Action::List: emit listClicked(); break;
     case Action::GroupBy: emit groupByClicked(); break;
@@ -2346,8 +2569,35 @@ void ControlBar::activate(Action action, Qt::MouseButton button)
     }
 }
 
-void ControlBar::probeHover(int index)
+QString ControlBar::keyTip(const QString &key) const
 {
+    using namespace DockLayout;
+    if (key == QLatin1String(Key::Open))         return tr("打开");
+    if (key == QLatin1String(Key::Overview))     return tr("图片总览");
+    if (key == QLatin1String(Key::List))         return tr("缩略图栏");
+    if (key == QLatin1String(Key::ZoomOut))      return tr("缩小");
+    if (key == QLatin1String(Key::ZoomValue))    return tr("缩放比例");
+    if (key == QLatin1String(Key::ZoomIn))       return tr("放大");
+    if (key == QLatin1String(Key::Rotate))       return tr("向左旋转 90°");
+    if (key == QLatin1String(Key::RotateRight))  return tr("向右旋转 90°");
+    if (key == QLatin1String(Key::SaveLossless)) return tr("无损保存");
+    if (key == QLatin1String(Key::Fullscreen))   return tr("全屏 / 还原");
+    if (key == QLatin1String(Key::Delete))       return tr("删除");
+    if (key == QLatin1String(Key::Copy))         return tr("复制图片");
+    if (key == QLatin1String(Key::SaveAs))       return tr("另存为");
+    if (key == QLatin1String(Key::Print))        return tr("打印");
+    if (key == QLatin1String(Key::Info))         return tr("图片信息");
+    if (key == QLatin1String(Key::Reveal))       return tr("定位文件");
+    if (key == QLatin1String(Key::Resize))       return tr("调整大小");
+    if (key == QLatin1String(Key::Pin))          return tr("窗口置顶");
+    if (key == QLatin1String(Key::Borderless))   return tr("无边框查看");
+    if (key == QLatin1String(Key::Bookmark))     return tr("添加书签");
+    if (key == QLatin1String(Key::OpenWith))     return tr("用图像编辑器打开");
+    if (key == QLatin1String(Key::Separator))    return tr("分隔线");
+    return QString();
+}
+
+void ControlBar::probeHover(int index){
     m_hover = index;
     m_feedback->setHover(index);
     const QVector<Item> list = items();
@@ -2445,7 +2695,7 @@ void ControlBar::mouseReleaseEvent(QMouseEvent *e)
     }
     const QVector<Item> list = items();
     if (pressedIndex < list.size()) {
-        activate(list[pressedIndex].action, e->button());
+        activate(list[pressedIndex].action, e->button(), list[pressedIndex].key);
     }
     QWidget::mouseReleaseEvent(e);
 }
@@ -2481,7 +2731,9 @@ void ControlBar::mouseMoveEvent(QMouseEvent *e)
                                || it.action == Action::PageSlider);
         const QPoint anchor = centered ? mapToGlobal(it.rect.center())
                                        : e->globalPosition().toPoint();
-        m_tip->hover(tipText(it.action), anchor);
+        const QString tip = (it.action == Action::Command) ? keyTip(it.key)
+                                                           : tipText(it.action);
+        m_tip->hover(tip, anchor);
     } else {
         m_tip->hideNow();
     }
@@ -2609,7 +2861,7 @@ void ControlBar::keyReleaseEvent(QKeyEvent *e)
         update();
         const QVector<Item> list = items();
         if (i >= 0 && i == m_focus && i < list.size() && list[i].action != Action::PageSlider) {
-            activate(list[i].action, Qt::LeftButton);
+            activate(list[i].action, Qt::LeftButton, list[i].key);
         }
         e->accept();
         return;

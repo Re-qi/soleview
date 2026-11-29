@@ -601,6 +601,12 @@ private:
     QList<QWidget *> m_dockCards;
     void refreshDockStyleCards();
 
+    // #9 底栏自定义：预览条 + 可用按钮区（类定义在 .cpp）。
+    QWidget *m_dockPreview = nullptr;
+    QStringList m_dockKeys;
+    void applyDockLayout(const QStringList &keys, bool persist);
+    void resetDockLayout();
+
 
     // —— 主题即时应用 ——
     // 主题是复合控件（跟随 + 浅色两个开关映射同一 config/theme），不走
