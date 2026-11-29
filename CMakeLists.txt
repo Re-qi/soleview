@@ -58,6 +58,8 @@ add_executable(soleview WIN32
     src/ZoomMotion.cpp
     src/ZoomMotion.h
     src/ImageCache.cpp
+    src/BootPreloader.cpp
+    src/BootPreloader.h
     src/ImageCache.h
     src/DecodeQueue.cpp
     src/DecodeQueue.h
@@ -667,6 +669,8 @@ if(BUILD_TESTING)
     add_executable(soleview-imagecache-test
         tests/unit/image_cache_test.cpp
         src/ImageCache.cpp
+        src/BootPreloader.cpp
+        src/BootPreloader.h
         src/DecodeQueue.cpp
         src/DisplayFrame.cpp
         src/DirectoryLoader.cpp

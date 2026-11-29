@@ -19,6 +19,7 @@
 #include "Config.h"
 #include "DecodeLimits.h"
 #include "LanguageRuntime.h"
+#include "BootPreloader.h"
 #include "MainWindow.h"
 #include "Theme.h"
 #include "UpdateChecker.h"
@@ -307,6 +308,15 @@ int main(int argc, char *argv[])
     }
 
     PerfProbe::mark(PerfProbe::StartupSequence, "startup-window-begin", "");
+    // #40 启动预解码：命令行单图在窗口建造前就开始解码，与建窗/首绘并行。
+    // 前台请求时选项与图源一致才复用（否则 BootPreloader::take 直接作废走原路径）。
+    {
+        const QStringList bootFiles = parser.positionalArguments();
+        if (!bootFiles.isEmpty()) {
+            BootPreloader::start(bootFiles.first());
+        }
+    }
+
     MainWindow window;
     // 窗口几何持久化单：show() 之前恢复，避免先按默认尺寸闪一下再跳到记录位置。
     // 空 ini 不记录 → 内部直接返回，保持构造默认，等价旧行为。
@@ -448,5 +458,8 @@ int main(int argc, char *argv[])
         window.openSettings();
     }
 
-    return app.exec();
+    const int exitCode = app.exec();
+    // #40：进程退出前作废未消费的预解码帧，避免大图在这之后仍占内存。
+    BootPreloader::reset();
+    return exitCode;
 }

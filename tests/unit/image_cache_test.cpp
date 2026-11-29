@@ -9,11 +9,17 @@
 //   - 不往 Config 写值：配置路径重定向到临时 ini，失效断言走磁盘 mtime/size 主路径；
 //   - 用例确定性、单进程可重跑。
 #include "ImageCache.h"
+#include "BootPreloader.h"
+#include "LoadError.h"
+#include "PerfProbe.h"
 
 #include <QApplication>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QEventLoop>
+#include <QFile>
 #include <QImage>
+#include <QImageReader>
 #include <QStringList>
 #include <QTemporaryDir>
 #include <QTimer>
@@ -121,6 +127,102 @@ struct Collector {
     }
 };
 
+// 泵事件固定一段时间（等待后台 worker 收尾，不阻塞 GUI 线程里的信号投递）。
+void pump(int ms)
+{
+    QEventLoop loop;
+    QTimer timer;
+    timer.setSingleShot(true);
+    QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+    timer.start(ms);
+    loop.exec();
+}
+
+// 反复尝试消费预解码结果，直到命中或超时。
+bool waitTake(const QString &path, QImage *out, int timeoutMs = 3000)
+{
+    bool got = false;
+    QEventLoop loop;
+    QTimer tick;
+    QTimer deadline;
+    deadline.setSingleShot(true);
+    QObject::connect(&deadline, &QTimer::timeout, &loop, &QEventLoop::quit);
+    QObject::connect(&tick, &QTimer::timeout, &loop, [&]() {
+        got = BootPreloader::take(path, out);
+        if (got) {
+            loop.quit();
+        }
+    });
+    tick.start(10);
+    deadline.start(timeoutMs);
+    loop.exec();
+    tick.stop();
+    deadline.stop();
+    return got;
+}
+
+// PerfProbe 打点计数：用来证明预解码命中时没有二次 decode-start/decode-full。
+int countPerfMarks(const QString &logPath, const QByteArray &stage)
+{
+    QFile f(logPath);
+    if (!f.open(QIODevice::ReadOnly)) {
+        return 0;
+    }
+    const QByteArray tag = QByteArray(",") + stage + ",";
+    int n = 0;
+    while (!f.atEnd()) {
+        if (f.readLine().contains(tag)) {
+            ++n;
+        }
+    }
+    return n;
+}
+
+// 手写一张只有头部、像素数据极少的 TIFF：声明 32768×32768（1-bit），
+// QImageReader::size() 能读出尺寸，但测试路径不会真的 read() 这张图。
+// 用来验证 DecodeLimits 在预解码前就把门限外的图拦下，不申请内存。
+QString writeOversizeTiff(const QTemporaryDir &dir, const QString &name)
+{
+    const QString path = dir.filePath(name);
+    QFile f(path);
+    CHECK_MSG(f.open(QIODevice::WriteOnly), "超大 TIFF 素材保存失败");
+    auto u16 = [&f](quint16 v) {
+        const char b[2] = { char(v & 0xFF), char((v >> 8) & 0xFF) };
+        f.write(b, 2);
+    };
+    auto u32 = [&f](quint32 v) {
+        const char b[4] = { char(v & 0xFF), char((v >> 8) & 0xFF),
+                            char((v >> 16) & 0xFF), char((v >> 24) & 0xFF) };
+        f.write(b, 4);
+    };
+    auto shortTag = [&](quint16 tag, quint16 value) {
+        u16(tag); u16(3); u32(1); u16(value); u16(0);
+    };
+    auto longTag = [&](quint16 tag, quint32 value) {
+        u16(tag); u16(4); u32(1); u32(value);
+    };
+
+    const quint32 ifdOffset = 8;
+    const quint32 dataOffset = ifdOffset + 2 + 9 * 12 + 4;
+    f.write("II", 2);
+    u16(42);
+    u32(ifdOffset);
+    u16(9);
+    longTag(256, 32768);          // ImageWidth
+    longTag(257, 32768);          // ImageLength
+    shortTag(258, 1);             // BitsPerSample
+    shortTag(259, 1);             // Compression = none
+    shortTag(262, 1);             // BlackIsZero
+    longTag(273, dataOffset);     // StripOffsets
+    shortTag(277, 1);             // SamplesPerPixel
+    longTag(278, 1);              // RowsPerStrip
+    longTag(279, 4096);           // StripByteCounts
+    u32(0);                       // next IFD
+    f.write(QByteArray(4096, char(0xFF)));
+    f.close();
+    return path;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -131,6 +233,9 @@ int main(int argc, char **argv)
     CHECK_MSG(tmp.isValid(), "QTemporaryDir 创建失败");
     // 配置重定向到临时 ini：ImageCache 构造时会读 Config::instance()，不得碰本机真实 config。
     qputenv("SOLEVIEW_CONFIG_PATH", tmp.filePath(QStringLiteral("imagecache-test.ini")).toLocal8Bit());
+    // #40：PerfProbe 打点落到临时文件，用于断言预解码命中时没有二次全量解码。
+    const QString perfLog = tmp.filePath(QStringLiteral("imagecache-perf.csv"));
+    qputenv("SOLEVIEW_PERF_LOG", perfLog.toLocal8Bit());
 
     QApplication app(argc, argv);
 
@@ -338,6 +443,108 @@ int main(int argc, char **argv)
         // 预读不发 fullReady。
         CHECK(col.fullPaths.isEmpty());
     }
+
+    // —— 用例 9：#40 take() 命中一次且只消费一次 ——
+    {
+        BootPreloader::reset();
+        const QString p = writePng(tmp, QStringLiteral("boot-take.png"),
+                                   QSize(28, 18), Qt::green);
+        BootPreloader::start(p);
+        QImage img;
+        CHECK_MSG(waitTake(p, &img), "等待预解码 take 超时");
+        CHECK(!img.isNull());
+        CHECK(img.size() == QSize(28, 18));
+        CHECK(!BootPreloader::take(p, &img));   // 结果只消费一次
+    }
+
+    // —— 用例 10：#40 选项不符作废（主线程快照 EV，worker 不读 QSettings）——
+    {
+        BootPreloader::reset();
+        const QString p = writePng(tmp, QStringLiteral("boot-options.png"),
+                                   QSize(20, 14), Qt::blue);
+        BootPreloader::start(p);
+        BootPreloader::Options wrong = BootPreloader::optionsFromConfig();
+        wrong.hdrEv += 1.0f;
+        QImage img;
+        CHECK(!BootPreloader::takeBlocking(p, &img, 3000, wrong));
+        // 作废后即便选项恢复，也不能再拿到这张旧帧。
+        CHECK(!BootPreloader::takeBlocking(p, &img, 100, BootPreloader::optionsFromConfig()));
+    }
+
+    // —— 用例 11：#40 reset() 立即作废未消费结果 ——
+    {
+        BootPreloader::reset();
+        const QString p = writePng(tmp, QStringLiteral("boot-reset.png"),
+                                   QSize(18, 12), Qt::yellow);
+        BootPreloader::start(p);
+        BootPreloader::reset();
+        QImage img;
+        CHECK(!BootPreloader::takeBlocking(p, &img, 100, BootPreloader::optionsFromConfig()));
+    }
+
+    // —— 用例 12：#40 takeBlocking 超时 + 晚到结果丢弃 ——
+    {
+        BootPreloader::reset();
+        const QString p = writePng(tmp, QStringLiteral("boot-timeout.png"),
+                                   QSize(36, 24), Qt::cyan);
+        qputenv("SOLEVIEW_BOOT_PRELOAD_DELAY_MS", "500");
+        BootPreloader::start(p);
+        QImage img;
+        QElapsedTimer timer;
+        timer.start();
+        CHECK(!BootPreloader::takeBlocking(p, &img, 60, BootPreloader::optionsFromConfig()));
+        CHECK(timer.elapsed() >= 40 && timer.elapsed() < 2000);
+        pump(700);   // 让慢 worker 真正落地
+        CHECK(!BootPreloader::takeBlocking(p, &img, 50, BootPreloader::optionsFromConfig()));
+        qputenv("SOLEVIEW_BOOT_PRELOAD_DELAY_MS", "");
+    }
+
+    // —— 用例 13：#40 预解码命中后 ImageCache 不重复全量解码 ——
+    {
+        BootPreloader::reset();
+        const QString p = writePng(tmp, QStringLiteral("boot-hit.png"),
+                                   QSize(30, 20), Qt::magenta);
+        const int startsBefore = countPerfMarks(perfLog, "decode-start");
+        const int fullBefore = countPerfMarks(perfLog, "decode-full");
+        BootPreloader::start(p);
+        ImageCache cache;
+        Collector col;
+        col.attach(cache);
+        cache.requestFull(p, QSize(30, 20), false);
+        CHECK_MSG(waitUntil(cache, [&]() { return col.fullPaths.contains(p); }),
+                  "等待预解码命中上屏超时");
+        CHECK(cache.cacheFresh(p));
+        CHECK(!cache.cachedFull(p).isNull());
+        CHECK(countPerfMarks(perfLog, "decode-start") == startsBefore);
+        CHECK(countPerfMarks(perfLog, "decode-full") == fullBefore);
+    }
+
+    // —— 用例 14：#40 超 DecodeLimits 门限不走预解码，前台仍按 TooLarge 拒绝 ——
+    {
+        BootPreloader::reset();
+        const QString huge = writeOversizeTiff(tmp, QStringLiteral("boot-huge.tif"));
+        CHECK(QImageReader(huge).size() == QSize(32768, 32768));
+        BootPreloader::start(huge);
+        QImage img;
+        CHECK(!BootPreloader::takeBlocking(huge, &img, 200,
+                                          BootPreloader::optionsFromConfig()));
+
+        ImageCache cache;
+        bool failed = false;
+        LoadErrorCategory failedCat = LoadErrorCategory::None;
+        QObject::connect(&cache, &ImageCache::loadFailed, &cache,
+                         [&](const QString &path, const QString &, LoadErrorCategory cat) {
+                             if (path == huge) {
+                                 failed = true;
+                                 failedCat = cat;
+                             }
+                         });
+        cache.requestFull(huge, QSize(), false);   // 不生成预览，只验全量拒绝路径
+        CHECK_MSG(waitUntil(cache, [&]() { return failed; }), "等待 TooLarge 拒绝超时");
+        CHECK(failedCat == LoadErrorCategory::TooLarge);
+    }
+
+    BootPreloader::reset();
 
     if (g_failures == 0) {
         std::printf("imagecache.pure: PASS\n");
