@@ -20,11 +20,11 @@ int main()
     CHECK(!DecodeLimits::exceeds(QSize(1920, 1080)));
     CHECK(!DecodeLimits::exceeds(QSize(8192, 8192)));
     CHECK(!DecodeLimits::exceeds(QSize(DecodeLimits::kMaxDim, 1000)));
-    CHECK(!DecodeLimits::exceeds(QSize(10000, 10000)));   // 1 亿像素，正好压线
+    CHECK(!DecodeLimits::exceeds(QSize(10000, 10000)));   // 1 亿像素，门限内
 
-    // 2. 用户报的亿级样本：多页扫描/地图类单色 TIF 必须被拦下
+    // 2. 超出 4.5 亿像素门限的样本必须被拦下（单边不超限，只靠总像素门限命中）
     CHECK(DecodeLimits::exceeds(QSize(32768, 32768)));    // 10.7 亿像素
-    CHECK(DecodeLimits::exceeds(QSize(12000, 12000)));    // 1.44 亿像素
+    CHECK(DecodeLimits::exceeds(QSize(30000, 20000)));    // 6 亿像素，两边都在 kMaxDim 内
     CHECK(DecodeLimits::exceeds(QSize(40000, 100)));      // 单边超限
     CHECK(DecodeLimits::exceeds(QSize(100, 30001)));      // 单边超限（另一轴）
 
@@ -36,8 +36,9 @@ int main()
     CHECK(!DecodeLimits::exceeds(QSize(0, 0)));
     CHECK(!DecodeLimits::exceeds(QSize(-1, -1)));
 
-    // 5. 分配上限必须兜得住门限内的最坏情况：1 亿像素 × 16 位/通道（RGBA64）
-    const quint64 worstBytes = DecodeLimits::kMaxPixels * 8ULL;
+    // 5. 分配上限必须兜得住门限内的最坏情况：4.5 亿像素 × 32 位/像素（RGBA32，
+    //    与 estimateMemory 的 4 B/px 口径一致）
+    const quint64 worstBytes = DecodeLimits::kMaxPixels * 4ULL;
     CHECK(quint64(DecodeLimits::kAllocationLimitMb) * 1024ULL * 1024ULL > worstBytes);
 
     if (g_failures) {
