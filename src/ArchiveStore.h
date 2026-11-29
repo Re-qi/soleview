@@ -9,8 +9,8 @@
 #include <QSize>
 #include <QString>
 
+#include "IArchive.h"
 #include "LoadError.h"
-#include "ZipArchive.h"
 
 // 压缩包「虚拟目录」的唯一入口（派单《ZIP 与 CBZ 压缩包直读》2026-11-18）。
 //
@@ -45,12 +45,12 @@ public:
 
     // 打开/复用（同一路径只解析一次中央目录）。失败返回空指针，
     // error/status 给出可展示文案与分类。
-    static QSharedPointer<ZipArchive> open(const QString &archivePath,
-                                          QString *error = nullptr,
-                                          ZipArchive::Status *status = nullptr);
+    static QSharedPointer<IArchive> open(const QString &archivePath,
+                                        QString *error = nullptr,
+                                        IArchive::Status *status = nullptr);
     // 记为「当前正在浏览的包」：下一张图解码、换包时释放旧包都以它为准
     static void setActive(const QString &archivePath);
-    static QSharedPointer<ZipArchive> active();
+    static QSharedPointer<IArchive> active();
 
     // 条目解码：scaledTo 有效时按比例解码（快帧/缩略图共用），不落盘。
     static QImage decode(const QString &entryPath, const QSize &scaledTo = QSize(),
@@ -59,7 +59,7 @@ public:
     // 条目原始字节（冒烟探针取证用；正常浏览走 decode）
     static QByteArray readEntry(const QString &entryPath, QString *error = nullptr);
     static QByteArray readEntry(const QString &entryPath, QString *error,
-                                ZipArchive::ReadStatus *status);
+                                IArchive::ReadStatus *status);
     // 条目未压缩大小（信息浮层显示真实字节数）；失败返回 -1
     static qint64 entryBytes(const QString &entryPath);
     // 条目的修改时间（zip 记的是 DOS 本地时间）；非条目 / 无记录返回无效值
@@ -70,9 +70,9 @@ public:
 
 private:
     static QString normalized(const QString &path);
-    static QSharedPointer<ZipArchive> lookup(const QString &entryPath, QString *entryName);
+    static QSharedPointer<IArchive> lookup(const QString &entryPath, QString *entryName);
 
     static QMutex s_mutex;
-    static QHash<QString, QSharedPointer<ZipArchive>> s_archives;   // 归一化包路径 → 已解析的包
+    static QHash<QString, QSharedPointer<IArchive>> s_archives;   // 归一化包路径 → 已解析的包
     static QString s_active;                                       // 当前浏览的包
 };

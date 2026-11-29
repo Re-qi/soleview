@@ -26,7 +26,7 @@ public:
         bool found = false;  // 文件本身存在
         qint64 scanMs = 0;   // 扫描+排序+过滤的工作线程耗时（取证用）
         // 压缩包虚拟目录专用（普通目录索引恒为 0 / 空）：
-        int archiveStatus = 0;    // ZipArchive::Status，0 = 正常打开
+        int archiveStatus = 0;    // IArchive::Status，0 = 正常打开
         QString archiveError;     // 打开失败 / 包内无图 时可展示的文案
     };
 
@@ -44,7 +44,7 @@ public:
                                bool groupRawJpg = false, bool showRaw = false);
 
     // 压缩包「虚拟目录」（派单《ZIP 与 CBZ 压缩包直读》2026-11-18 第一阶段）：
-    // 条目清单直接来自 ZipArchive 已解析的中央目录，不解压、不落盘；
+    // 条目清单直接来自已解析的 IArchive（zip 中央目录 / rar 头表），不落盘；
     // anchorEntry 是包内条目名（空 = 取第一张；不在包内也回落到第一张）。
     // 打开失败 / 空包 / 全加密时 files 为空，原因写进 archiveError。
     static Index buildIndexArchive(const QString &archivePath, const QString &anchorEntry,

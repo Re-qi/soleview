@@ -30,6 +30,8 @@ if(PkgConfig_FOUND)
     pkg_check_modules(LIBOPENJP2 QUIET IMPORTED_TARGET libopenjp2)
     pkg_check_modules(LIBJXL QUIET IMPORTED_TARGET libjxl libjxl_threads)
     pkg_check_modules(OPENEXR QUIET IMPORTED_TARGET OpenEXR)
+    # RAR4/RAR5 直读（候选 #41）：libarchive 可选，缺失时 RarArchive 退化为明确拒绝。
+    pkg_check_modules(LIBARCHIVE QUIET IMPORTED_TARGET libarchive)
 endif()
 
 # 完整性级别标签修正（2026-11-28 排查纯逻辑红测与 GUI 弹窗用例）：
@@ -44,6 +46,20 @@ function(soleview_reset_integrity_label target)
         add_custom_command(TARGET ${target} POST_BUILD
             COMMAND icacls "$<TARGET_FILE:${target}>" /setintegritylevel medium
             VERBATIM)
+    endif()
+endfunction()
+
+# 所有编译 ArchiveStore.cpp 的目标都要带同一套 RAR 后端；缺 libarchive 时
+# 照常编 stub（open 返回 Unsupported），保证 ZIP 行为零回归。
+function(soleview_enable_rar target)
+    target_sources(${target} PRIVATE
+        src/IArchive.h
+        src/RarArchive.h
+        src/RarArchive.cpp
+    )
+    if(LIBARCHIVE_FOUND)
+        target_link_libraries(${target} PRIVATE PkgConfig::LIBARCHIVE)
+        target_compile_definitions(${target} PRIVATE HAS_LIBARCHIVE=1)
     endif()
 endfunction()
 
@@ -213,6 +229,7 @@ target_link_libraries(soleview PRIVATE
 )
 
 soleview_reset_integrity_label(soleview)
+soleview_enable_rar(soleview)
 
 if(LIBRAW_FOUND)
     target_link_libraries(soleview PRIVATE PkgConfig::LIBRAW)
@@ -508,6 +525,7 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME rotate-lossless.pure COMMAND soleview-rotate-lossless-test)
     soleview_reset_integrity_label(soleview-rotate-lossless-test)
+    soleview_enable_rar(soleview-rotate-lossless-test)
 
     # issue #39：ExifParser 纯字节单测（方向标签 / 截断 / 越界偏移 / DPI 口径），仅依赖 Qt6::Core。
     add_executable(soleview-exif-test
@@ -528,6 +546,19 @@ if(BUILD_TESTING)
     target_link_libraries(soleview-zip-test PRIVATE Qt6::Core Psd)
     add_test(NAME zip.pure COMMAND soleview-zip-test)
     soleview_reset_integrity_label(soleview-zip-test)
+
+    # 候选 #41：RAR4/RAR5 纯字节单测（真实样本 + 加密/固实/分卷/损坏拒绝）。
+    add_executable(soleview-rar-test
+        tests/unit/rar_archive_test.cpp
+        src/ZipArchive.cpp
+    )
+    target_include_directories(soleview-rar-test PRIVATE src third_party/psd_sdk)
+    target_compile_definitions(soleview-rar-test PRIVATE
+        SOLEVIEW_FORMAT_SAMPLES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/format-samples")
+    target_link_libraries(soleview-rar-test PRIVATE Qt6::Core Psd)
+    soleview_enable_rar(soleview-rar-test)
+    add_test(NAME rar.pure COMMAND soleview-rar-test)
+    soleview_reset_integrity_label(soleview-rar-test)
 
     # issue #39：PsdLoader 纯字节单测（正常合成段 / 损坏头与截断 / 扩展名边界）。
     add_executable(soleview-psd-test
@@ -593,6 +624,7 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME formats.pure COMMAND soleview-formats-test)
     soleview_reset_integrity_label(soleview-formats-test)
+    soleview_enable_rar(soleview-formats-test)
 
     add_executable(soleview-display-frame-test
         tests/unit/display_frame_test.cpp
@@ -646,6 +678,7 @@ if(BUILD_TESTING)
         target_compile_definitions(soleview-display-frame-test PRIVATE HAS_OPENEXR=1)
     endif()
     add_test(NAME display-frame.pure COMMAND soleview-display-frame-test)
+    soleview_enable_rar(soleview-display-frame-test)
 
     # BUG-20261129-01：HEIC/AVIF 的 ICC 回填 + HEIF 路径识别（后缀与 ftyp 头）。
     # 样本是 64×64 的 Display P3 HEIC/AVIF（tests/fixtures/heif），只有几 KB。
@@ -721,6 +754,7 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME imagecache.pure COMMAND soleview-imagecache-test)
     soleview_reset_integrity_label(soleview-imagecache-test)
+    soleview_enable_rar(soleview-imagecache-test)
     # 可选大图样本目录（4000×3000 AdobeRGB / RGBA、两张实拍大图）；目录缺失时测试内部跳过。
     set(SOLEVIEW_EQ_BIG_DIR "E:/Agent/ByteDance/Doubao/Temp/display-frame-20261128/samples"
         CACHE PATH "等价校验大图样本目录")
@@ -783,6 +817,7 @@ if(BUILD_TESTING)
         target_compile_definitions(soleview-display-bench PRIVATE HAS_OPENEXR=1)
     endif()
     soleview_reset_integrity_label(soleview-display-bench)
+    soleview_enable_rar(soleview-display-bench)
 
     include("${CMAKE_CURRENT_SOURCE_DIR}/tests/chrome_popup_cases.cmake")
     foreach(_chrome_case IN LISTS SOLEVIEW_CHROME_CASES)

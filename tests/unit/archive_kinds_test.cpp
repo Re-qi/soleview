@@ -35,7 +35,7 @@ int main()
 {
     // 1. 各类容器后缀都能识别。
     {
-        const char *const yes[] = { "zip", "cbz", "docx", "pptx", "xlsx",
+        const char *const yes[] = { "zip", "cbz", "rar", "cbr", "docx", "pptx", "xlsx",
                                     "epub", "apk", "jar" };
         for (const char *s : yes) {
             CHECK_SUFFIX(s, true);
@@ -85,26 +85,35 @@ int main()
         CHECK(seen.size() == suffixes.size());
         CHECK(suffixes.contains(QStringLiteral("zip")));
         CHECK(suffixes.contains(QStringLiteral("cbz")));
+        CHECK(suffixes.contains(QStringLiteral("rar")));
+        CHECK(suffixes.contains(QStringLiteral("cbr")));
         CHECK(suffixes.contains(QStringLiteral("docx")));
         CHECK(suffixes.contains(QStringLiteral("epub")));
-        CHECK(suffixes.size() >= 14);
-        if (suffixes.size() < 14) {
-            std::fprintf(stderr, "FAIL suffix count = %d, want >= 14\n", int(suffixes.size()));
+        CHECK(suffixes.size() >= 19);
+        if (suffixes.size() < 19) {
+            std::fprintf(stderr, "FAIL suffix count = %d, want >= 19\n", int(suffixes.size()));
         }
     }
 
-    // 5. 文档类与漫画类的区分：只有 zip/cbz 算漫画包。
+    // 5. 文档类与漫画类的区分：zip/cbz/rar/cbr 都是漫画包，不是文档容器。
     CHECK(ArchiveKinds::isDocumentContainer(QStringLiteral("docx")));
     CHECK(ArchiveKinds::isDocumentContainer(QStringLiteral("apk")));
     CHECK(!ArchiveKinds::isDocumentContainer(QStringLiteral("cbz")));
     CHECK(!ArchiveKinds::isDocumentContainer(QStringLiteral("zip")));
+    CHECK(!ArchiveKinds::isDocumentContainer(QStringLiteral("cbr")));
+    CHECK(!ArchiveKinds::isDocumentContainer(QStringLiteral("rar")));
     CHECK(!ArchiveKinds::isDocumentContainer(QStringLiteral("txt")));
+    CHECK(ArchiveKinds::isRarSuffix(QStringLiteral(".CBR")));
+    CHECK(ArchiveKinds::isRarSuffix(QStringLiteral("rar")));
+    CHECK(!ArchiveKinds::isRarSuffix(QStringLiteral("zip")));
 
     // 6. 热路径版本（looksVirtual 用）：零分配、大小写不敏感、空串安全。
     {
         CHECK(ArchiveKinds::isOpenableSuffixView(QStringView(u"docx")));
         CHECK(ArchiveKinds::isOpenableSuffixView(QStringView(u"DOCX")));
         CHECK(ArchiveKinds::isOpenableSuffixView(QStringView(u"apk")));
+        CHECK(ArchiveKinds::isOpenableSuffixView(QStringView(u"RAR")));
+        CHECK(ArchiveKinds::isOpenableSuffixView(QStringView(u"cbr")));
         CHECK(!ArchiveKinds::isOpenableSuffixView(QStringView(u"doc")));
         CHECK(!ArchiveKinds::isOpenableSuffixView(QStringView()));
     }

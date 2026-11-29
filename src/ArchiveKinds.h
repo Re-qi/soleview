@@ -11,14 +11,16 @@
 namespace ArchiveKinds {
 
 // 返回全部可打开容器后缀（小写、不含点），顺序固定，便于过滤器拼接。
-// 只收「本质是 zip、且内嵌图片有意义」的格式；doc/pdf 这类非 zip 容器不在内。
+// 主流是「本质是 zip、且内嵌图片有意义」的格式；RAR4/RAR5（rar/cbr）由
+// libarchive 单独解析。doc/pdf 这类不适合当图片容器的格式不在内。
 inline QStringList openableSuffixes()
 {
     // 函数内 static：第一次调用时构造一次，之后按隐式共享复制。isArchiveFile
     // 在目录扫描里是逐文件调用的，不能让每次判定都重新拼十几个 QString。
     static const QStringList kSuffixes = {
-        // 漫画 / 通用包
+        // 漫画 / 通用包（zip 系 + RAR4/RAR5）
         QStringLiteral("zip"),  QStringLiteral("cbz"),
+        QStringLiteral("rar"),  QStringLiteral("cbr"),
         // Office OOXML：docm/dotx、pptm/potx、xlsm/xltx 同样只是换了扩展名的 zip
         QStringLiteral("docx"), QStringLiteral("docm"), QStringLiteral("dotx"),
         QStringLiteral("pptx"), QStringLiteral("pptm"), QStringLiteral("potx"),
@@ -45,6 +47,13 @@ inline QString normalizeSuffix(const QString &suffix)
         norm.remove(0, 1);
     }
     return norm.toLower();
+}
+
+// RAR 后端分派判据：只有 rar/cbr 走 RarArchive，其余走 ZipArchive。
+inline bool isRarSuffix(const QString &suffix)
+{
+    const QString norm = normalizeSuffix(suffix);
+    return norm == QLatin1String("rar") || norm == QLatin1String("cbr");
 }
 
 // 是否可当容器打开。suffix 允许带点或带 '*' 前缀，大小写不敏感。
@@ -82,7 +91,8 @@ inline bool isDocumentContainer(const QString &suffix)
     if (!isOpenableSuffix(norm)) {
         return false;
     }
-    return norm != QLatin1String("zip") && norm != QLatin1String("cbz");
+    return norm != QLatin1String("zip") && norm != QLatin1String("cbz")
+           && norm != QLatin1String("rar") && norm != QLatin1String("cbr");
 }
 
 } // namespace ArchiveKinds
