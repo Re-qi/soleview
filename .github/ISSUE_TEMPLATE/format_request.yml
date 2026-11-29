@@ -1,0 +1,99 @@
+name: 格式扩展申请 / Format request
+description: 申请新增图片格式、扩展名或容器直读支持
+title: "[格式] "
+labels: ["type:user-request", "enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢申请格式扩展。请尽量提供可复现的最小样本，便于验证解码链路与边界。
+        当前已支持的 109 个扩展名见 [docs/FORMATS.md](https://github.com/xdsT2/soleview/blob/main/docs/FORMATS.md)。
+
+  - type: input
+    id: extensions
+    attributes:
+      label: 扩展名（必填）
+      description: 主扩展名优先，多个用英文逗号分隔，不带点、全小写。
+      placeholder: 例如：qoi, qoi2
+    validations:
+      required: true
+
+  - type: input
+    id: format_name
+    attributes:
+      label: 格式全名 / 来源软件（必填）
+      description: 格式的正式名称，或由哪个相机 / 软件导出。私有格式请注明。
+      placeholder: 例如：Quite OK Image；或「某相机机内导出的 .xyz」
+    validations:
+      required: true
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: 格式类别（必填）
+      options:
+        - 常规静图
+        - 动图 / 多帧
+        - 专业 / 创作（PSD、KRA、ORA 等）
+        - 相机 RAW
+        - HDR / 浮点
+        - 容器 / 文档（压缩包内抽图）
+        - 其他
+    validations:
+      required: true
+
+  - type: textarea
+    id: features
+    attributes:
+      label: 格式特性（必填）
+      description: 逐项说明，没有就写「无」。
+      placeholder: |
+        动图（是/否）：
+        多页 / 多帧（是/否）：
+        透明通道（是/否）：
+        位深（8bit / 16bit / 浮点）：
+        压缩方式：
+        其他：
+    validations:
+      required: true
+
+  - type: input
+    id: sample
+    attributes:
+      label: 样本链接（必填）
+      description: 请提供最小可复现样本的直链或网盘链接。公开 Issue 请勿上传含个人信息的原图。
+      placeholder: https://...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望能力（必填）
+      description: 需要哪些能力，可多选并补充说明。
+      placeholder: |
+        能看 / 能翻页 / 能缩放
+        能转成其他格式
+        能另存 / 无损写回
+        能出资源管理器缩略图
+        能进总览并显示尺寸信息
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 目前替代方案（选填）
+      description: 现在怎么处理这种文件，或哪个软件能打开。
+      placeholder: 目前先用 ... 转换后再看；XX 软件可以直接打开。
+    validations:
+      required: false
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本与环境（选填）
+      description: 版本号可在「设置 → 关于」查看，并注明安装版或便携版、Windows 版本。
+      placeholder: v0.6.2 安装版 / Windows 11
+    validations:
+      required: false
