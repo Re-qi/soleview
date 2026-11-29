@@ -489,6 +489,38 @@ if(BUILD_TESTING)
     add_test(NAME rotate-lossless.pure COMMAND soleview-rotate-lossless-test)
     soleview_reset_integrity_label(soleview-rotate-lossless-test)
 
+    # issue #39：ExifParser 纯字节单测（方向标签 / 截断 / 越界偏移 / DPI 口径），仅依赖 Qt6::Core。
+    add_executable(soleview-exif-test
+        tests/unit/exif_parser_test.cpp
+        src/ExifParser.cpp)
+    target_include_directories(soleview-exif-test PRIVATE src)
+    target_link_libraries(soleview-exif-test PRIVATE Qt6::Core)
+    add_test(NAME exif.pure COMMAND soleview-exif-test)
+    soleview_reset_integrity_label(soleview-exif-test)
+
+    # issue #39：ZipArchive 纯字节单测（正常 store/deflate / 损坏包 / 加密 / 不支持方式）。
+    add_executable(soleview-zip-test
+        tests/unit/zip_archive_test.cpp
+        src/ZipArchive.cpp)
+    target_include_directories(soleview-zip-test PRIVATE src third_party/psd_sdk)
+    target_compile_definitions(soleview-zip-test PRIVATE
+        SOLEVIEW_FORMAT_SAMPLES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/format-samples")
+    target_link_libraries(soleview-zip-test PRIVATE Qt6::Core Psd)
+    add_test(NAME zip.pure COMMAND soleview-zip-test)
+    soleview_reset_integrity_label(soleview-zip-test)
+
+    # issue #39：PsdLoader 纯字节单测（正常合成段 / 损坏头与截断 / 扩展名边界）。
+    add_executable(soleview-psd-test
+        tests/unit/psd_loader_test.cpp
+        src/PsdLoader.cpp)
+    target_include_directories(soleview-psd-test PRIVATE src third_party/psd_sdk ${CMAKE_CURRENT_SOURCE_DIR}/shared)
+    target_link_libraries(soleview-psd-test PRIVATE Qt6::Widgets Qt6::Svg Psd)
+    if(WIN32)
+        target_link_libraries(soleview-psd-test PRIVATE windowscodecs gdiplus)
+    endif()
+    add_test(NAME psd.pure COMMAND soleview-psd-test)
+    soleview_reset_integrity_label(soleview-psd-test)
+
     add_executable(soleview-formats-test
         tests/unit/extra_formats_test.cpp
         src/DirectoryLoader.cpp
@@ -592,6 +624,60 @@ if(BUILD_TESTING)
         target_compile_definitions(soleview-display-frame-test PRIVATE HAS_OPENEXR=1)
     endif()
     add_test(NAME display-frame.pure COMMAND soleview-display-frame-test)
+    # ImageCache 行为测试（issue #39）：缓存失效 / 旧结果丢弃 / 异步交付 / 淘汰边界。
+    # 离屏事件循环驱动，不起真实窗口；素材运行时生成到 QTemporaryDir。
+    add_executable(soleview-imagecache-test
+        tests/unit/image_cache_test.cpp
+        src/ImageCache.cpp
+        src/DecodeQueue.cpp
+        src/DisplayFrame.cpp
+        src/DirectoryLoader.cpp
+        src/ArchiveStore.cpp
+        src/ZipArchive.cpp
+        src/PsdLoader.cpp
+        src/SvgLoader.cpp
+        src/RawImageLoader.cpp
+        src/HeifLoader.cpp
+        src/ExtraImageLoader.cpp
+        src/HdrPreview.cpp
+        src/HdrExrDecode.cpp
+        src/FrameNavigator.cpp
+        src/RawJpgGroup.cpp
+        src/RotateLossless.cpp
+        src/ToneMap.cpp
+        src/Config.cpp
+    )
+    target_include_directories(soleview-imagecache-test PRIVATE src third_party/psd_sdk ${CMAKE_CURRENT_SOURCE_DIR}/shared)
+    target_link_libraries(soleview-imagecache-test PRIVATE Qt6::Widgets Qt6::Concurrent Qt6::Svg Psd)
+    if(WIN32)
+        target_link_libraries(soleview-imagecache-test PRIVATE windowscodecs gdiplus)
+    endif()
+    if(LIBRAW_FOUND)
+        target_link_libraries(soleview-imagecache-test PRIVATE PkgConfig::LIBRAW)
+        target_compile_definitions(soleview-imagecache-test PRIVATE HAS_LIBRAW=1)
+    endif()
+    if(LIBHEIF_FOUND)
+        target_link_libraries(soleview-imagecache-test PRIVATE PkgConfig::LIBHEIF)
+        target_compile_definitions(soleview-imagecache-test PRIVATE HAS_LIBHEIF=1)
+    endif()
+    if(LIBWEBPDEMUX_FOUND)
+        target_link_libraries(soleview-imagecache-test PRIVATE PkgConfig::LIBWEBPDEMUX)
+        target_compile_definitions(soleview-imagecache-test PRIVATE HAS_LIBWEBPDEMUX=1)
+    endif()
+    if(LIBOPENJP2_FOUND)
+        target_link_libraries(soleview-imagecache-test PRIVATE PkgConfig::LIBOPENJP2)
+        target_compile_definitions(soleview-imagecache-test PRIVATE HAS_LIBOPENJP2=1)
+    endif()
+    if(LIBJXL_FOUND)
+        target_link_libraries(soleview-imagecache-test PRIVATE PkgConfig::LIBJXL)
+        target_compile_definitions(soleview-imagecache-test PRIVATE HAS_LIBJXL=1)
+    endif()
+    if(OPENEXR_FOUND)
+        target_link_libraries(soleview-imagecache-test PRIVATE PkgConfig::OPENEXR)
+        target_compile_definitions(soleview-imagecache-test PRIVATE HAS_OPENEXR=1)
+    endif()
+    add_test(NAME imagecache.pure COMMAND soleview-imagecache-test)
+    soleview_reset_integrity_label(soleview-imagecache-test)
     # 可选大图样本目录（4000×3000 AdobeRGB / RGBA、两张实拍大图）；目录缺失时测试内部跳过。
     set(SOLEVIEW_EQ_BIG_DIR "E:/Agent/ByteDance/Doubao/Temp/display-frame-20261128/samples"
         CACHE PATH "等价校验大图样本目录")
