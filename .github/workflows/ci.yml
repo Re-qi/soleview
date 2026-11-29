@@ -3,7 +3,15 @@ name: CI
 on:
   push:
     branches: [main]
+    # 纯文档提交不跑构建：docs/ 与所有 Markdown 都被跳过；
+    # 只要提交里含任一代码/配置/资源文件，整轮流程照常触发。
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
   workflow_dispatch:
 
 jobs:
@@ -66,6 +74,24 @@ jobs:
         run: |
           test -f build/soleview.exe || { echo "soleview.exe 未生成"; exit 1; }
           ls -lh build/soleview.exe
+
+      # 纯逻辑测试（含 openpicker / formats / rotate-lossless 等 .pure 用例）。
+      # QT_QPA_PLATFORM=offscreen：runner 无真实桌面，离屏插件让控件与弹窗用例
+      # 仍能创建窗口并驱动显隐状态机；--output-on-failure 会把失败用例与断言
+      # 直接打到日志里，便于定位。
+      - name: 纯逻辑测试
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: cd build && ctest --output-on-failure
+
+      # 测试失败时把 CTest 的完整日志单独留档，方便从 Actions 页面直接下载查看。
+      - name: 上传测试日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ctest-log
+          path: build/Testing/Temporary/LastTest.log
+          retention-days: 7
 
       # tools/package.sh 要求两枚壳扩展 DLL 在位（属产品组件，缺了直接中止）。
       # 64 位走 MinGW；32 位按 shell-ext/README.md 需要 MSVC x86，而本 runner
