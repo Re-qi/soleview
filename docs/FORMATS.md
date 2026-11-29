@@ -51,3 +51,6 @@
 2. 需要专用解码器的，在 `PsdLoader` / `SvgLoader` / `ExtraImageLoader` / `HdrExrDecode` 里接入，并在 `isArchiveDecodableExt()` 里决定是否允许包内读。
 3. 加样本到 `tests/fixtures/format-samples/`，补对应单测或冒烟命令。
 4. 同步本页；用户能感知的变化写进 `CHANGELOG.md`。
+
+<!-- CI paths-ignore 验证占位（验证后回退） -->
+
