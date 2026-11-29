@@ -489,6 +489,38 @@ if(BUILD_TESTING)
     add_test(NAME rotate-lossless.pure COMMAND soleview-rotate-lossless-test)
     soleview_reset_integrity_label(soleview-rotate-lossless-test)
 
+    # issue #39：ExifParser 纯字节单测（方向标签 / 截断 / 越界偏移 / DPI 口径），仅依赖 Qt6::Core。
+    add_executable(soleview-exif-test
+        tests/unit/exif_parser_test.cpp
+        src/ExifParser.cpp)
+    target_include_directories(soleview-exif-test PRIVATE src)
+    target_link_libraries(soleview-exif-test PRIVATE Qt6::Core)
+    add_test(NAME exif.pure COMMAND soleview-exif-test)
+    soleview_reset_integrity_label(soleview-exif-test)
+
+    # issue #39：ZipArchive 纯字节单测（正常 store/deflate / 损坏包 / 加密 / 不支持方式）。
+    add_executable(soleview-zip-test
+        tests/unit/zip_archive_test.cpp
+        src/ZipArchive.cpp)
+    target_include_directories(soleview-zip-test PRIVATE src third_party/psd_sdk)
+    target_compile_definitions(soleview-zip-test PRIVATE
+        SOLEVIEW_FORMAT_SAMPLES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/format-samples")
+    target_link_libraries(soleview-zip-test PRIVATE Qt6::Core Psd)
+    add_test(NAME zip.pure COMMAND soleview-zip-test)
+    soleview_reset_integrity_label(soleview-zip-test)
+
+    # issue #39：PsdLoader 纯字节单测（正常合成段 / 损坏头与截断 / 扩展名边界）。
+    add_executable(soleview-psd-test
+        tests/unit/psd_loader_test.cpp
+        src/PsdLoader.cpp)
+    target_include_directories(soleview-psd-test PRIVATE src third_party/psd_sdk ${CMAKE_CURRENT_SOURCE_DIR}/shared)
+    target_link_libraries(soleview-psd-test PRIVATE Qt6::Widgets Qt6::Svg Psd)
+    if(WIN32)
+        target_link_libraries(soleview-psd-test PRIVATE windowscodecs gdiplus)
+    endif()
+    add_test(NAME psd.pure COMMAND soleview-psd-test)
+    soleview_reset_integrity_label(soleview-psd-test)
+
     add_executable(soleview-formats-test
         tests/unit/extra_formats_test.cpp
         src/DirectoryLoader.cpp
