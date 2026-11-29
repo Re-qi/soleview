@@ -2,6 +2,8 @@
 
 #include "ArchiveKinds.h"
 #include "DecodeLimits.h"   // BUG-20261127-02：包内条目同样受解码门限约束
+#include "RarArchive.h"
+#include "ZipArchive.h"
 
 #include <QBuffer>
 #include <QCoreApplication>
@@ -12,7 +14,7 @@
 #include <QStringList>
 
 QMutex ArchiveStore::s_mutex;
-QHash<QString, QSharedPointer<ZipArchive>> ArchiveStore::s_archives;
+QHash<QString, QSharedPointer<IArchive>> ArchiveStore::s_archives;
 QString ArchiveStore::s_active;
 
 namespace {
@@ -111,8 +113,8 @@ bool ArchiveStore::isArchiveFile(const QString &path)
     if (path.isEmpty()) {
         return false;
     }
-    // 后缀表见 ArchiveKinds.h：zip/cbz 与 Office、EPUB、APK 等 zip 系容器共用
-    // 同一份判定，避免「能拖进来但对话框看不见」这类两处表不同步的问题。
+    // 后缀表见 ArchiveKinds.h：zip 系容器与 rar/cbr 共用同一份判定，避免
+    // 「能拖进来但对话框看不见」这类两处表不同步的问题。
     return ArchiveKinds::isOpenableSuffix(QFileInfo(path).suffix());
 }
 
@@ -191,12 +193,12 @@ QString ArchiveStore::displayName(const QString &path)
     return QFileInfo(path).fileName();
 }
 
-QSharedPointer<ZipArchive> ArchiveStore::open(const QString &archivePath, QString *error,
-                                              ZipArchive::Status *status)
+QSharedPointer<IArchive> ArchiveStore::open(const QString &archivePath, QString *error,
+                                           IArchive::Status *status)
 {
     if (archivePath.isEmpty()) {
         if (status) {
-            *status = ZipArchive::Status::NotFound;
+            *status = IArchive::Status::NotFound;
         }
         if (error) {
             *error = message(QT_TRANSLATE_NOOP("ArchiveStore", "文件不存在或无法读取"));
@@ -215,7 +217,7 @@ QSharedPointer<ZipArchive> ArchiveStore::open(const QString &archivePath, QStrin
             g_lru.removeAll(key);
             g_lru.prepend(key);
             if (status) {
-                *status = ZipArchive::Status::Ok;
+                *status = IArchive::Status::Ok;
             }
             return existing.value();
         }
@@ -225,7 +227,13 @@ QSharedPointer<ZipArchive> ArchiveStore::open(const QString &archivePath, QStrin
         g_stamps.remove(key);
     }
 
-    auto archive = QSharedPointer<ZipArchive>::create();
+    // 后缀分派：rar/cbr 走 libarchive 的 RarArchive，其余仍走自研 ZipArchive。
+    QSharedPointer<IArchive> archive;
+    if (ArchiveKinds::isRarSuffix(QFileInfo(normPath).suffix())) {
+        archive.reset(new RarArchive);
+    } else {
+        archive.reset(new ZipArchive);
+    }
     QString openError;
     if (!archive->open(normPath, &openError)) {
         if (status) {
@@ -237,7 +245,7 @@ QSharedPointer<ZipArchive> ArchiveStore::open(const QString &archivePath, QStrin
         return {};
     }
     if (status) {
-        *status = ZipArchive::Status::Ok;
+        *status = IArchive::Status::Ok;
     }
 
     QMutexLocker lock(&s_mutex);
@@ -284,7 +292,7 @@ void ArchiveStore::setActive(const QString &archivePath)
     }
 }
 
-QSharedPointer<ZipArchive> ArchiveStore::active()
+QSharedPointer<IArchive> ArchiveStore::active()
 {
     QMutexLocker lock(&s_mutex);
     if (s_active.isEmpty()) {
@@ -293,7 +301,7 @@ QSharedPointer<ZipArchive> ArchiveStore::active()
     return s_archives.value(s_active);
 }
 
-QSharedPointer<ZipArchive> ArchiveStore::lookup(const QString &entryPath, QString *entryName)
+QSharedPointer<IArchive> ArchiveStore::lookup(const QString &entryPath, QString *entryName)
 {
     QString archivePath;
     QString entry;
@@ -313,10 +321,10 @@ QByteArray ArchiveStore::readEntry(const QString &entryPath, QString *error)
 }
 
 QByteArray ArchiveStore::readEntry(const QString &entryPath, QString *error,
-                                   ZipArchive::ReadStatus *status)
+                                   IArchive::ReadStatus *status)
 {
     if (status) {
-        *status = ZipArchive::ReadStatus::Ok;
+        *status = IArchive::ReadStatus::Ok;
     }
     QString entryName;
     const auto archive = lookup(entryPath, &entryName);
@@ -325,7 +333,7 @@ QByteArray ArchiveStore::readEntry(const QString &entryPath, QString *error,
             *error = message(QT_TRANSLATE_NOOP("ArchiveStore", "压缩包已关闭或未打开"));
         }
         if (status) {
-            *status = ZipArchive::ReadStatus::NotOpen;
+            *status = IArchive::ReadStatus::NotOpen;
         }
         return {};
     }
@@ -335,7 +343,7 @@ QByteArray ArchiveStore::readEntry(const QString &entryPath, QString *error,
             *error = message(QT_TRANSLATE_NOOP("ArchiveStore", "包内找不到该文件"));
         }
         if (status) {
-            *status = ZipArchive::ReadStatus::NotOpen;
+            *status = IArchive::ReadStatus::NotOpen;
         }
         return {};
     }
@@ -377,7 +385,7 @@ QImage ArchiveStore::decode(const QString &entryPath, const QSize &scaledTo, QSt
         *category = LoadErrorCategory::None;
     }
     QString readError;
-    ZipArchive::ReadStatus readStatus = ZipArchive::ReadStatus::Ok;
+    IArchive::ReadStatus readStatus = IArchive::ReadStatus::Ok;
     const QByteArray data = readEntry(entryPath, &readError, &readStatus);
     if (data.isEmpty()) {
         if (error) {
@@ -387,12 +395,12 @@ QImage ArchiveStore::decode(const QString &entryPath, const QSize &scaledTo, QSt
         }
         if (category) {
             // 加密/超限/压缩方式属于「不支持」，CRC/结构问题属于「损坏」。
-            // 判定只看 ZipArchive::ReadStatus，不匹配已本地化的文案。
+            // 判定只看 IArchive::ReadStatus，不匹配已本地化的文案。
             switch (readStatus) {
-            case ZipArchive::ReadStatus::Encrypted:
-            case ZipArchive::ReadStatus::TooLarge:
-            case ZipArchive::ReadStatus::UnsupportedMethod:
-            case ZipArchive::ReadStatus::NotOpen:
+            case IArchive::ReadStatus::Encrypted:
+            case IArchive::ReadStatus::TooLarge:
+            case IArchive::ReadStatus::UnsupportedMethod:
+            case IArchive::ReadStatus::NotOpen:
                 *category = LoadErrorCategory::Unsupported;
                 break;
             default:

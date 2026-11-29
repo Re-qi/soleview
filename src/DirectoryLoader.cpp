@@ -8,7 +8,7 @@
 #include "PsdLoader.h"
 #include "RawImageLoader.h"
 #include "SvgLoader.h"
-#include "ZipArchive.h"
+#include "IArchive.h"
 
 #include <QCollator>
 #include <QCoreApplication>
@@ -507,7 +507,7 @@ QString DirectoryLoader::prev10()
     return m_files.at(m_index);
 }
 
-// 压缩包「虚拟目录」：条目清单来自 ZipArchive 的中央目录，排序在内存里做，
+// 压缩包「虚拟目录」：条目清单来自 IArchive 后端（zip 中央目录 / rar 头表），排序在内存里做，
 // 不解压任何一张图（派单 §三：5000 条目包也不预读）。
 DirectoryLoader::Index DirectoryLoader::buildIndexArchive(const QString &archivePath,
                                                           const QString &anchorEntry,
@@ -517,20 +517,20 @@ DirectoryLoader::Index DirectoryLoader::buildIndexArchive(const QString &archive
     PerfProbe::mark(PerfProbe::currentSeq(), "scan-start", "archive");
 
     QString openError;
-    ZipArchive::Status status = ZipArchive::Status::Ok;
-    const QSharedPointer<ZipArchive> archive = ArchiveStore::open(archivePath, &openError, &status);
+    IArchive::Status status = IArchive::Status::Ok;
+    const QSharedPointer<IArchive> archive = ArchiveStore::open(archivePath, &openError, &status);
     if (!archive) {
         out.archiveStatus = int(status);
         out.archiveError = openError;
         return out;
     }
-    out.archiveStatus = int(ZipArchive::Status::Ok);
+    out.archiveStatus = int(IArchive::Status::Ok);
 
     const QStringList exts = archiveImageExts();
-    QVector<const ZipArchive::Entry *> list;
+    QVector<const IArchive::Entry *> list;
     list.reserve(archive->entries().size());
     int encryptedImages = 0;
-    for (const ZipArchive::Entry &entry : archive->entries()) {
+    for (const IArchive::Entry &entry : archive->entries()) {
         if (entry.isDir || entry.name.isEmpty()) {
             continue;
         }
@@ -560,8 +560,8 @@ DirectoryLoader::Index DirectoryLoader::buildIndexArchive(const QString &archive
                                                              "暂不支持加密压缩包")
                                : QCoreApplication::translate("DirectoryLoader",
                                                              "包内没有可显示的图片");
-        out.archiveStatus = encryptedImages > 0 ? int(ZipArchive::Status::Encrypted)
-                                                : int(ZipArchive::Status::Ok);
+        out.archiveStatus = encryptedImages > 0 ? int(IArchive::Status::Encrypted)
+                                                : int(IArchive::Status::Ok);
         return out;
     }
     PerfProbe::mark(PerfProbe::currentSeq(), "scan-done",
@@ -571,14 +571,14 @@ DirectoryLoader::Index DirectoryLoader::buildIndexArchive(const QString &archive
     QCollator collator;
     collator.setCaseSensitivity(Qt::CaseInsensitive);
     collator.setNumericMode(true);
-    auto suffixOf = [](const ZipArchive::Entry *e) {
+    auto suffixOf = [](const IArchive::Entry *e) {
         const int dot = e->name.lastIndexOf(QLatin1Char('.'));
         return dot < 0 ? QString() : e->name.mid(dot + 1).toLower();
     };
     const bool asc = !sortDesc;
     std::sort(list.begin(), list.end(),
-              [sort, &collator, &suffixOf, asc](const ZipArchive::Entry *a,
-                                                const ZipArchive::Entry *b) {
+              [sort, &collator, &suffixOf, asc](const IArchive::Entry *a,
+                                                const IArchive::Entry *b) {
         int r = 0;
         switch (sort) {
         case 1:   // 修改时间（zip 里存的是 DOS 时间，大小比较即可）
@@ -607,7 +607,7 @@ DirectoryLoader::Index DirectoryLoader::buildIndexArchive(const QString &archive
     const QString prefix = ArchiveStore::entryPathPrefix(archivePath);
     out.files.reserve(list.size());
     out.entries.reserve(list.size());
-    for (const ZipArchive::Entry *entry : list) {
+    for (const IArchive::Entry *entry : list) {
         const QString fullPath = prefix + entry->name;
         out.files << fullPath;
         RawJpgGroup::Entry ge;
