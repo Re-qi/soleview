@@ -4893,14 +4893,10 @@ void MainWindow::onLoadFailed(const QString &path, const QString &error,
             return;
         }
     }
-    QString heifErr;
-    QImage img = loadHeifImage(path, &heifErr, m_hdrTonemap);
-    if (!img.isNull()) {
-        const DisplayFrame::PrepareOptions opt{Config::instance().imageIcc(), m_hdrTonemap};
-        showImage(DisplayFrame::prepare(img, opt), path);
-        return;
-    }
-    QString lastErr = rawErr.isEmpty() ? heifErr : rawErr;
+    // HEIC/AVIF 不在这里兜底（BUG-20261129-01）：后台 ImageCache 已经走过
+    // libheif 解码，走到这里说明确实解不开。GUI 线程再同步重解一遍，12MP 就能
+    // 把窗口冻 150ms 以上，而结果还是同一张空图——只留下诊断，不重解。
+    const QString lastErr = rawErr;
     // 加载失败必须留下可读证据：空白画布本身不带任何诊断信息。
     // --smoke loadreport 会把这段连同 supportedImageFormats() 一起落盘。
     m_lastLoadError = QStringLiteral("path=%1 | qimage=%2 | fallback=%3")

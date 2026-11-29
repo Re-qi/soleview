@@ -17,3 +17,14 @@ bool hasHeifAnimation(const QString &path);
 // 解码 HEIF/AVIF 图像序列全部帧与每帧时长（毫秒）。
 bool loadHeifAnimationFrames(const QString &path, QVector<QImage> &frames,
                              QVector<int> &delaysMs, QString *errorOut = nullptr);
+
+// 扩展名是否属于 HEIF/AVIF 家族（heic/heif/heifs/heics/hif/avif/avifs）。
+// 纯字符串判断，不碰磁盘：缩略图/全量车道每张图都会问一次。
+bool isHeifPath(const QString &path);
+
+// 头部嗅探：扩展名被改坏（.bin、无后缀、.heif 变体）时靠 12 字节 ftyp 认回来。
+// 会打开文件读 16 字节，只在标准解码已失败、需要兜底时才调用。
+bool sniffHeifHeader(const QString &path);
+
+// 本次构建是否带 libheif 解码（决定 HEIF 失败该报「损坏」还是「不支持」）。
+bool heifDecodingAvailable();
