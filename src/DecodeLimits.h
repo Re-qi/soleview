@@ -22,7 +22,9 @@
 namespace DecodeLimits {
 
 constexpr int kMaxDim = 30000;                 // 单边像素上限
-constexpr quint64 kMaxPixels = 100000000ULL;   // 总像素上限（1 亿）
+// 总像素上限 2 亿：16K HDR（16384×8192 = 1.34 亿）这类样本要能开；
+// 32768×32768（10.7 亿）仍在限外，不会去申请那块内存。
+ constexpr quint64 kMaxPixels = 200000000ULL;
 // 单次解码分配上限（MB）：1 亿像素按 32 位算 400 MB，按 16 位/通道（RGBA64）
 // 算 800 MB，再留一点 Qt 内部缓冲余量，取 1024。
 constexpr int kAllocationLimitMb = 1024;
