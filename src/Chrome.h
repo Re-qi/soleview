@@ -304,6 +304,19 @@ public:
     void probeHover(int index);
     void probePress(int index);
 
+    // —— #9 底栏自定义（2026-11-29 定稿）——
+    // 空列表 = 出厂布局，渲染走既有 itemsFor 分支，保证默认观感逐像素不变；
+    // 非空时按 DockLayout 的顺序表排布，分隔线是布局元素，翻页组整体不拆。
+    void setButtonLayout(const QStringList &keys);
+    QStringList buttonLayout() const;      // 当前生效顺序（默认时返回出厂表）
+    bool hasCustomLayout() const { return !m_layoutKeys.isEmpty(); }
+    // 自定义布局下被收进「更多」的 key（默认布局返回空，仍走 hiddenActionIds）。
+    QStringList hiddenKeys() const;
+    // 取证：按 key 取当前可见项的局部矩形（找不到返回空）。
+    QRect itemRectFor(const QString &key) const;
+    // 取证：可见项 key 序列，逗号分隔。
+    QString buttonLayoutDump() const;
+
 signals:
     void openClicked();
     void listClicked();
@@ -327,6 +340,8 @@ signals:
     void nextFolderClicked();
     void pageRequested(int index);
     void pagePreviewRequested(int index);
+    // 自定义布局里的普通命令按钮：key 交给宿主换算成已有命令，不新增命令体系。
+    void commandRequested(const QString &key);
     // 已收进「更多」的命令集合需要弹菜单：宿主在此锚点上方弹出，内容由
     // hiddenActionIds() 决定。点击/键盘激活同一入口。
     void moreClicked(const QPoint &globalPos);
@@ -350,11 +365,13 @@ protected:
 private:
     enum class Action {
         None, Open, List, GroupBy, Overview, ZoomOut, ZoomValue, ZoomIn,
-        Rotate, SaveLossless, Fullscreen, Prev, PageSlider, PageValue, Next, Lock, More
+        Rotate, SaveLossless, Fullscreen, Prev, PageSlider, PageValue, Next, Lock, More,
+        Command, Separator
     };
     struct Item {
         Action action = Action::None;
         QRect rect;
+        QString key;        // 自定义布局的语义 key（默认布局为空）
     };
     // 三档：宽 = 全部；中 = 缩放加减 + 倍率 + 上一张 + 页码 + 下一张 + 锁定 +
     // 更多（进度滑杆与总览/打开/旋转/全屏收进菜单）；窄 = 上一张 + 下一张 + 更多。
@@ -362,17 +379,21 @@ private:
 
     QVector<Item> items() const;
     QVector<Item> itemsFor(Tier t, int trackWidth) const;
+    QVector<Item> customItems(Tier t, int trackWidth) const;
+    int customNaturalWidth(Tier t, int trackWidth) const;
+    static Action actionForKey(const QString &key);
     Tier tier() const { return m_tier; }
     // 单档自然宽度（末项右缘 + 右内边距）。阈值 = 自然宽 + 左右各 24px 呼吸位。
     int naturalWidthFor(Tier t, int trackWidth) const;
     Tier resolveTier(int availableWidth) const;
     void recomputeWidth();
     int hitIndex(const QPoint &pos) const;
-    void activate(Action action, Qt::MouseButton button);
+    void activate(Action action, Qt::MouseButton button, const QString &key = QString());
     void moveFocus(int step);
     void applyPageFromX(int x);
     int sliderPageFromX(int x) const;
     QString tipText(Action action) const;
+    QString keyTip(const QString &key) const;
     bool sliderEnabled() const { return m_pageCount >= 2; }
     int clampedPage(int page) const;
 
@@ -401,6 +422,8 @@ private:
     int m_groupOffset = 0;
     Tier m_tier = Tier::Wide;
     Style m_style = Style::Floating;
+    QStringList m_layoutKeys;   // 空 = 出厂布局
+    mutable QStringList m_hiddenCache;   // 自定义布局下收进「更多」的 key
     bool m_tierResolved = false;
     ButtonFeedback *m_feedback = nullptr;
     TooltipHint *m_tip = nullptr;

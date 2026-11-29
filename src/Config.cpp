@@ -1,6 +1,7 @@
 #include "Config.h"
 
 #include "CommandCatalog.h"
+#include "DockLayout.h"
 #include "MenuCatalog.h"
 #include "sole_config_keys.h"
 
@@ -330,6 +331,16 @@ QString Config::dockStyle() const
     if (v == QLatin1String("edge"))
         return QStringLiteral("edge");
     return QStringLiteral("floating");
+}
+
+QStringList Config::dockButtons() const
+{
+    // 空 = 出厂布局（渲染走现行分支）；与出厂序相同的串也按未自定义处理。
+    const QString raw = m_settings.value(QStringLiteral("config/dock/buttons")).toString();
+    if (raw.trimmed().isEmpty())
+        return QStringList();
+    const QStringList clean = DockLayout::sanitize(raw);
+    return DockLayout::isDefault(clean) ? QStringList() : clean;
 }
 
 bool Config::dockLocked() const

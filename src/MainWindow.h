@@ -454,6 +454,8 @@ private:
     // 底栏「更多」：当前档位收起的命令弹成 Fluent 菜单。内容取自
     // ControlBar::hiddenActionIds()，动作与快捷键沿用命令注册表，勾选/禁用态同源。
     void showDockMoreMenu(const QPoint &globalPos);
+    // #9 自定义布局里的普通命令按钮：key → 已有命令（不新增命令体系）。
+    void onDockCommand(const QString &key);
     void updateChromeProximity();
     void updateTopProximity();
     void updateDockProximity();
