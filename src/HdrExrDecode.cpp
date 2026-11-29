@@ -245,13 +245,26 @@ QImage decodeRadiance(const QByteArray &data, QString *errOut, LoadErrorCategory
         rgb[2] = (scan[size_t(w) * 2 + sx] + 0.5f) * f;
     };
 
-    // 第一遍：只统计亮度，定白点。天空穹顶下半球的精确黑不参与。
+    // 单遍解码 + RGBE 缓冲：RLE 是顺序游标，第二遍必然从头重走一遍，纯属重复劳动。
+    // 解码时把 RGBE 存下来（4 B/px），统计与映射都用这份；缓冲上限 144MB
+    // （8K HDR 约 132MB），超出就回退「解两遍」，宁可慢也不把峰值内存再抬一档。
+    const quint64 rgbeBytes = quint64(w) * quint64(h) * 4u;
+    const bool bufferRgbe = rgbeBytes <= (144ull << 20);
+    std::vector<uchar> rgbe;
+    if (bufferRgbe) {
+        rgbe.resize(size_t(rgbeBytes));
+    }
+
+    // 第一遍：解码（顺带落进缓冲）+ 统计亮度，定白点。天空穹顶下半球的黑不参与。
     const int step = meterStep(w, h);
     HdrPreview::Meter meter;
     for (int y = 0; y < h; ++y) {
         if (!readScanline()) {
             setFail(scanErr, LoadErrorCategory::Corrupt, errOut, catOut);
             return QImage();
+        }
+        if (bufferRgbe) {
+            std::memcpy(rgbe.data() + size_t(y) * size_t(w) * 4, scan.data(), size_t(w) * 4);
         }
         if (y % step != 0) {
             continue;
@@ -265,10 +278,14 @@ QImage decodeRadiance(const QByteArray &data, QString *errOut, LoadErrorCategory
 
     const HdrPreview::Curve curve(meter.whitePoint(), exposureEv);
 
-    // 第二遍：回到像素起点重解，按曲线写 8bit sRGB。
-    pos = pixelStart;
+    // 第二遍：有缓冲就直接用它，不再重解 RLE；没有缓冲才回到像素起点重来。
+    if (!bufferRgbe) {
+        pos = pixelStart;
+    }
     for (int y = 0; y < h; ++y) {
-        if (!readScanline()) {
+        if (bufferRgbe) {
+            std::memcpy(scan.data(), rgbe.data() + size_t(y) * size_t(w) * 4, size_t(w) * 4);
+        } else if (!readScanline()) {
             setFail(scanErr, LoadErrorCategory::Corrupt, errOut, catOut);
             return QImage();
         }
