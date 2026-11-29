@@ -1823,27 +1823,32 @@ QVector<ControlBar::Item> ControlBar::itemsFor(Tier t, int trackWidth) const
         x += kIslandGroupGap;
     }
 
+    // issue #44：两种翻页箭头相邻成组，统一排在进度区左侧。
+    // 宽档 = Prev → Next → 滑条 → 锁定；中档 = Prev → Next → 页码；
+    // 窄档沿用 Prev → Next → 更多（Edge 窄档仍保留最小长度滑条，排在两箭头右侧）。
     place(Action::Prev, kIslandNavBtn, kIslandNavBtn);
-    x += 8;
-    // 进度块：宽档是「滑杆 + 页码」；中档只留页码（滑杆进更多）；
-    // 窄档连页码一起收走，页数仍在右下角序号与菜单里可读。
+    x += kIslandInnerGap;
+    place(Action::Next, kIslandNavBtn, kIslandNavBtn);
+    // 进度块：宽档是滑条；中档只留页码（滑杆进更多）；窄档连页码一起收走，
+    // 页数仍在右下角序号与菜单里可读。
     if (wide) {
+        x += kIslandGroupGap;
         x += kProgressPadX;
         place(Action::PageSlider, trackWidth);
-        // 施工方案：滑条旁不再常驻张数（两套样式一致），张数改为滑条悬停
-        // 提示「当前/总张数」。滑条右缘只留翻页前的 8px 呼吸位。
+        // 滑条旁不再常驻张数（两套样式一致），张数改为滑条悬停提示「当前/总张数」。
         x += 8;
     } else if (medium) {
         // 中档没有滑条，页码是唯一的进度读数，保留常驻。
-        place(Action::PageValue, kPageValueW);
         x += 8;
+        place(Action::PageValue, kPageValueW);
     } else if (edge) {
-        // Edge 窄档：滑条压到最小长度保留（其余样式窄档整条收进「更多」），翻页按钮在后。
+        // Edge 窄档：滑条压到最小长度保留（其余样式窄档整条收进「更多」），
+        // 但同样排在两枚翻页箭头右侧。
+        x += kIslandGroupGap;
         x += kProgressPadX;
         place(Action::PageSlider, trackWidth);
         x += 8;
     }
-    place(Action::Next, kIslandNavBtn, kIslandNavBtn);
 
     // —— 锁定：宽/中档常驻；窄档收进「更多」——
     if (wide || medium) {
