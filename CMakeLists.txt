@@ -457,6 +457,18 @@ if(BUILD_TESTING)
     add_test(NAME dockstyle.pure COMMAND soleview-dockstyle-test)
     soleview_reset_integrity_label(soleview-dockstyle-test)
 
+    # #6 无损保存独立按钮：pending 态三样式 × 三档可见性 / 落位 / 命中区回归（离屏控件实测）。
+    add_executable(soleview-dock-savepending-test
+        tests/unit/dock_savepending_test.cpp
+        src/Chrome.cpp
+        src/HudShell.cpp
+        src/AppIcon.cpp
+        src/Config.cpp)
+    target_include_directories(soleview-dock-savepending-test PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR}/shared)
+    target_link_libraries(soleview-dock-savepending-test PRIVATE Qt6::Widgets Qt6::Svg Qt6::Gui)
+    add_test(NAME dock-savepending.pure COMMAND soleview-dock-savepending-test)
+    soleview_reset_integrity_label(soleview-dock-savepending-test)
+
     add_executable(soleview-rotate-save-migration-test tests/unit/rotate_save_migration_test.cpp src/Config.cpp)
     target_include_directories(soleview-rotate-save-migration-test PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR}/shared)
     target_link_libraries(soleview-rotate-save-migration-test PRIVATE Qt6::Gui)
