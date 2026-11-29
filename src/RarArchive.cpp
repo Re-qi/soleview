@@ -51,7 +51,7 @@ bool looksLikeVolumeName(const QString &path)
             }
         }
     }
-    // 老式多卷：archive.r00 / archive.r01（大小写不敏感）。
+    // 老式多卷：archive.r00.rar / archive.r01.cbr（外层扩展名已由 stem 剥掉）。
     if (stem.size() >= 3 && stem.at(stem.size() - 3) == QLatin1Char('.')
         && stem.at(stem.size() - 2).isDigit() && stem.at(stem.size() - 1).isDigit()) {
         return true;
@@ -360,6 +360,7 @@ QByteArray RarArchive::read(const Entry &entry, QString *error, ReadStatus *stat
     auto fail = [error, status, this](Status st, const QString &text, bool wholeArchive) {
         if (wholeArchive) {
             m_broken = true;
+            m_status = st;   // 与 isOpen()/status() 保持一致，不再出现 broken+Ok
         }
         if (error) {
             *error = text;

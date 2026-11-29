@@ -53,6 +53,6 @@ private:
     qint64 m_fileSize = 0;
     bool m_open = false;
     mutable bool m_broken = false;   // read 出错后整包失效，防止后续拿到半张图
-    Status m_status = Status::Ok;
+    mutable Status m_status = Status::Ok;   // read 出错整包失效时要同步更新
     mutable QMutex m_ioMutex;
 };

@@ -37,6 +37,10 @@ QString samplePath(const char *name)
 // 拒绝路径：open 必须明确失败，且不能对外发布任何条目/字节。
 void expectReject(const char *name, IArchive::Status expected)
 {
+#ifndef HAS_LIBARCHIVE
+    // stub 对任何包（含坏包）都是统一 Unsupported；拒绝行为两版都成立。
+    expected = IArchive::Status::Unsupported;
+#endif
     const QString path = samplePath(name);
     if (path.isEmpty()) {
         std::fprintf(stderr, "skip/rar %s: sample not found\n", name);
@@ -158,13 +162,17 @@ int main(int argc, char **argv)
         }
     }
 
+#endif // HAS_LIBARCHIVE
+
     // 4. 拒绝路径：加密内容 / 加密文件名 / 固实 / 分卷 / 损坏表。
+    // 两种构建都跑：有 libarchive 时逐类判定，stub 时统一判 Unsupported。
     expectReject("rar4-encrypted.rar", IArchive::Status::Encrypted);
     expectReject("rar4-enc-filenames.rar", IArchive::Status::Encrypted);
     expectReject("rar4-solid-encrypted.rar", IArchive::Status::Unsupported);
     expectReject("rar4-multivol-part1.rar", IArchive::Status::Unsupported);
     expectReject("rar5-bad-tables.rar", IArchive::Status::Corrupt);
 
+#ifdef HAS_LIBARCHIVE
     // 5. 空路径：NotFound，不给条目。
     {
         RarArchive arc;
@@ -184,7 +192,7 @@ int main(int argc, char **argv)
         CHECK(arc.status() == IArchive::Status::Unsupported);
         CHECK(arc.entries().isEmpty());
         CHECK(!arc.isOpen());
-        CHECK(!err.isEmpty());
+        CHECK(err.contains(QStringLiteral("不支持")));
         const QByteArray out = arc.read(IArchive::Entry(), &err, nullptr);
         CHECK(out.isEmpty());
         IArchive::ReadStatus rs = IArchive::ReadStatus::Ok;
