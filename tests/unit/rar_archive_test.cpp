@@ -74,6 +74,7 @@ int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
 
+#ifdef HAS_LIBARCHIVE
     // 1. RAR4 普通包：条目清单与解压字节都正确（含子目录条目与空条目）。
     {
         const QString path = samplePath("rar4-sample.rar");
@@ -172,6 +173,25 @@ int main(int argc, char **argv)
         CHECK(arc.status() == IArchive::Status::NotFound);
         CHECK(arc.entries().isEmpty());
     }
+#else
+    // 无 libarchive 的构建：只验证 stub 明确拒绝，不误判好包为失败。
+    // CMake 检测不到 libarchive 时不定义 HAS_LIBARCHIVE，此分支必须全绿。
+    {
+        RarArchive arc;
+        QString err;
+        const QString path = samplePath("rar4-sample.rar");
+        CHECK(!arc.open(path.isEmpty() ? QStringLiteral("dummy.rar") : path, &err));
+        CHECK(arc.status() == IArchive::Status::Unsupported);
+        CHECK(arc.entries().isEmpty());
+        CHECK(!arc.isOpen());
+        CHECK(!err.isEmpty());
+        const QByteArray out = arc.read(IArchive::Entry(), &err, nullptr);
+        CHECK(out.isEmpty());
+        IArchive::ReadStatus rs = IArchive::ReadStatus::Ok;
+        CHECK(arc.read(IArchive::Entry(), nullptr, &rs).isEmpty());
+        CHECK(rs == IArchive::ReadStatus::UnsupportedMethod);
+    }
+#endif // HAS_LIBARCHIVE
 
     if (g_failures == 0) {
         std::printf("rar.pure: PASS (%d skipped)\n", g_skipped);
