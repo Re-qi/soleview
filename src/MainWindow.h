@@ -14,6 +14,7 @@
 #include <QVariant>
 #include <QVector>
 
+#include <memory>
 #include <optional>
 
 #include "LoadError.h"
@@ -27,6 +28,7 @@ class PhotoFolderPanel;
 class ImageCanvas;
 class PanoChip;
 class ImageCache;
+class PyramidEngine;
 class DirectoryLoader;
 class SettingsDialog;
 class MetadataPanel;
@@ -581,6 +583,13 @@ private:
     // —— 引擎成员 ——
     ImageCanvas *m_canvas = nullptr;
     ImageCache *m_cache = nullptr;
+    // S3a：原生分块 TIFF 瓦片模式（只对达到阈值的 tiled TIFF 生效）
+    std::shared_ptr<PyramidEngine> m_pyramid;
+    QString m_pyramidPath;
+    quint64 m_pyramidToken = 0;
+    bool pyramidActive() const;
+    QSize currentImageLogicalSize() const;
+    void startPyramidLoad(const QString &path, const std::shared_ptr<PyramidEngine> &engine);
     DirectoryLoader *m_dir = nullptr;
     MetadataPanel *m_metadata = nullptr;
     ThumbnailBrowser *m_browser = nullptr;

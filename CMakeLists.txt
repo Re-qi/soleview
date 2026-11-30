@@ -30,6 +30,8 @@ if(PkgConfig_FOUND)
     pkg_check_modules(LIBOPENJP2 QUIET IMPORTED_TARGET libopenjp2)
     pkg_check_modules(LIBJXL QUIET IMPORTED_TARGET libjxl libjxl_threads)
     pkg_check_modules(OPENEXR QUIET IMPORTED_TARGET OpenEXR)
+    # S3a：直接挂安装包已随附的 libtiff-6.dll（qtiff 插件同源），零新增 DLL
+    pkg_check_modules(LIBTIFF QUIET IMPORTED_TARGET libtiff-4)
     # RAR4/RAR5 直读（候选 #41）：libarchive 可选，缺失时 RarArchive 退化为明确拒绝。
     pkg_check_modules(LIBARCHIVE QUIET IMPORTED_TARGET libarchive)
 endif()
@@ -74,6 +76,11 @@ add_executable(soleview WIN32
     src/ZoomMotion.cpp
     src/ZoomMotion.h
     src/ImageCache.cpp
+    # S3a 原生分块 TIFF 瓦片引擎（Refs #60）：libtiff 客户端读取 + 独立瓦片项
+    src/PyramidEngine.cpp
+    src/PyramidEngine.h
+    src/TiledImageItem.cpp
+    src/TiledImageItem.h
     src/BootPreloader.cpp
     src/BootPreloader.h
     src/ImageCache.h
@@ -259,6 +266,13 @@ endif()
 if(OPENEXR_FOUND)
     target_link_libraries(soleview PRIVATE PkgConfig::OPENEXR)
     target_compile_definitions(soleview PRIVATE HAS_OPENEXR=1)
+endif()
+
+if(LIBTIFF_FOUND)
+    target_link_libraries(soleview PRIVATE PkgConfig::LIBTIFF)
+    target_compile_definitions(soleview PRIVATE HAS_LIBTIFF=1)
+else()
+    message(FATAL_ERROR "S3a requires libtiff-4 via pkg-config (MSYS2 mingw-w64-libtiff)")
 endif()
 
 # Windows 需要子系统 GUI；Qt 应用建议加 high-DPI 属性

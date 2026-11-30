@@ -10,11 +10,15 @@
 #include <QThreadPool>
 #include <QTimer>
 
+#include <memory>
+
 #include "MinimapMath.h"
 #include "ZoomMotion.h"
 
 class QGraphicsPixmapItem;
 class QGraphicsRectItem;
+class PyramidEngine;
+class TiledImageItem;
 class QLabel;
 class QVariantAnimation;
 class QWheelEvent;
@@ -32,6 +36,12 @@ public:
     // fitAfter=false 时不做适配，只装图（调用方随后自行 fit/setZoomMode），
     // 用于消除「setPixmap 内部 fit 一次 + setZoomMode 又 fit 一次」的双重计算。
     void setPixmap(const QPixmap &pixmap, bool fitAfter = true);
+    // S3a：把下一次 setPixmap/setPixmapPreservingView 装成瓦片项而不是整图位图。
+    // 只由 MainWindow 在原生分块 TIFF 打开路径调用；普通图不触碰。
+    void setPendingTiled(const std::shared_ptr<PyramidEngine> &engine, const QSize &sourceSize);
+    // 直接安装（内部使用；pending 路径也会走这里）。overview 只做垫底总览。
+    void setTiledImage(const QPixmap &overview, const std::shared_ptr<PyramidEngine> &engine,
+                       const QSize &sourceSize, bool fitAfter = true);
     // 「翻页效果」：从当前 pixmap 过渡到新 pixmap。mode 0 无 / 1 淡入淡出 /
     // 2 Alpha 滑动 / 3 滑动；时长固定 140ms。只在翻页路径调用，滑块跟手预览
     // 与平滑缩放不经过这里。
@@ -248,6 +258,14 @@ private:
     void placeEdgeArrows();
 
     QGraphicsPixmapItem *m_item = nullptr;
+    TiledImageItem *m_tiledItem = nullptr;   // 非空 = 当前处于 S3a 瓦片模式
+    std::shared_ptr<PyramidEngine> m_pendingTiled;
+    QSize m_pendingTiledSize;
+    QMetaObject::Connection m_tileConn;
+    void installTiled(const QPixmap &overview, const std::shared_ptr<PyramidEngine> &engine,
+                      const QSize &sourceSize, bool fitAfter);
+    // 当前显示的逻辑尺寸：普通图 = pixmap.dpr 尺寸；瓦片图 = 原图像素尺寸。
+    QSizeF imageDisplaySize() const;
     QImage m_backgroundImage;   // 空 = 只用纯色背景
     // 翻页过渡：m_transPixmap 是上一张的屏幕位图，进度 0→1 画在视图最上层
     QPixmap m_transPixmap;

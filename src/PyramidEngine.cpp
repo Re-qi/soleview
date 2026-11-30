@@ -1,0 +1,529 @@
+#include "PyramidEngine.h"
+
+#include "DecodeLimits.h"
+#include "PerfProbe.h"
+
+#include <QFile>
+#include <QFileInfo>
+#include <QPainter>
+#include <QThreadPool>
+#include <QtGlobal>
+
+#include <algorithm>
+#include <cstring>
+#include <limits>
+
+extern "C" {
+#include <tiffio.h>
+}
+
+namespace {
+
+qint64 areaOf(const PyramidLevel &lv)
+{
+    return qint64(lv.width) * qint64(lv.height);
+}
+
+// ---- libtiff 客户端回调（QFile 句柄）------------------------------------
+
+tmsize_t fileRead(thandle_t handle, void *buf, tmsize_t size)
+{
+    auto *f = static_cast<QFile *>(handle);
+    if (!f || size <= 0) {
+        return 0;
+    }
+    const qint64 n = f->read(static_cast<char *>(buf), size);
+    return n < 0 ? 0 : tmsize_t(n);
+}
+
+tmsize_t fileWrite(thandle_t, void *, tmsize_t)
+{
+    return 0;   // 只读
+}
+
+toff_t fileSeek(thandle_t handle, toff_t off, int whence)
+{
+    auto *f = static_cast<QFile *>(handle);
+    if (!f) {
+        return toff_t(-1);
+    }
+    qint64 base = 0;
+    switch (whence) {
+    case SEEK_SET: base = 0; break;
+    case SEEK_CUR: base = f->pos(); break;
+    case SEEK_END: base = f->size(); break;
+    default: return toff_t(-1);
+    }
+    // libtiff 的 toff_t 是无符号，但 fseek 语义允许负偏移（SEEK_CUR 回退）。
+    // 负数在 toff_t 里是二进制补码，这里还原成 qint64 再和 base 相加。
+    const qint64 delta = (off > toff_t(std::numeric_limits<qint64>::max()))
+                             ? -qint64(~off) - 1
+                             : qint64(off);
+    if (!f->seek(base + delta)) {
+        return toff_t(-1);
+    }
+    return toff_t(f->pos());
+}
+
+int fileClose(thandle_t)
+{
+    return 0;   // QFile 由 engine 持有
+}
+
+toff_t fileSize(thandle_t handle)
+{
+    auto *f = static_cast<QFile *>(handle);
+    return f ? toff_t(f->size()) : toff_t(0);
+}
+
+int fileMap(thandle_t, void **, toff_t *)
+{
+    return 0;   // 不映射：整图映射会破坏「不展开整图」的承诺
+}
+
+void fileUnmap(thandle_t, void *, toff_t)
+{
+}
+
+} // namespace
+
+PyramidEngine::PyramidEngine(QObject *parent)
+    : QObject(parent)
+{
+}
+
+PyramidEngine::~PyramidEngine()
+{
+    if (m_tif) {
+        TIFFClose(m_tif);
+        m_tif = nullptr;
+    }
+    delete m_file;
+    m_file = nullptr;
+}
+
+bool PyramidEngine::isTiffPath(const QString &path)
+{
+    const QString suffix = QFileInfo(path).suffix().toLower();
+    return suffix == QLatin1String("tif") || suffix == QLatin1String("tiff");
+}
+
+std::shared_ptr<PyramidEngine> PyramidEngine::create(const QString &path, QString *error)
+{
+    auto engine = std::shared_ptr<PyramidEngine>(new PyramidEngine);
+    QString err;
+    if (!engine->open(path, &err)) {
+        if (error) {
+            *error = err;
+        }
+        return {};
+    }
+    if (error) {
+        error->clear();
+    }
+    return engine;
+}
+
+bool PyramidEngine::open(const QString &path, QString *error)
+{
+    m_file = new QFile(path);
+    if (!m_file->open(QIODevice::ReadOnly)) {
+        *error = QStringLiteral("无法读取文件");
+        return false;
+    }
+    m_name = QFile::encodeName(path);
+    m_tif = TIFFClientOpen(m_name.constData(), "r", m_file,
+                           fileRead, fileWrite, fileSeek, fileClose,
+                           fileSize, fileMap, fileUnmap);
+    if (!m_tif) {
+        *error = QStringLiteral("不是可读的 TIFF");
+        return false;
+    }
+    if (!scanDirectories()) {
+        *error = m_info.error.isEmpty() ? QStringLiteral("TIFF 目录无效") : m_info.error;
+        return false;
+    }
+
+    const QSize size = m_info.size();
+    const quint64 pixels = quint64(size.width()) * quint64(size.height());
+    const bool overLimit = DecodeLimits::exceeds(size);
+    if (m_info.tiled && (overLimit || pixels >= kMinPixels)) {
+        // 首块试读：能解出来才敢承诺「可看」；失败交给调用方走原安全路径。
+        const QImage sample = readTile(0, 0, 0);
+        m_sampleOk = !sample.isNull();
+        if (!m_sampleOk) {
+            m_info.error = QStringLiteral("分块 TIFF 首块解码失败");
+        }
+    }
+    return true;
+}
+
+bool PyramidEngine::scanDirectories()
+{
+    QVector<PyramidLevel> found;
+    int guard = 0;
+    int topLevelFullPages = 0;
+    bool first = true;
+    while (first || TIFFReadDirectory(m_tif) == 1) {
+        first = false;
+        if (++guard > 64) {
+            break;   // 防御：多页 TIFF 的页数不应无限拖住打开
+        }
+        uint32_t subfileType = 0;
+        TIFFGetFieldDefaulted(m_tif, TIFFTAG_SUBFILETYPE, &subfileType);
+        if ((subfileType & 0x1u) == 0) {
+            ++topLevelFullPages;   // 顶层完整页；>1 说明是多页 TIFF，不当作金字塔
+        }
+        const quint64 dirOffset = quint64(TIFFCurrentDirOffset(m_tif));
+        PyramidLevel level;
+        if (readCurrentLevel(&level)) {
+            level.dirOffset = dirOffset;
+            found.append(level);
+        }
+
+        uint32_t subCount = 0;
+        uint64_t *subOffsets = nullptr;
+        if (TIFFGetField(m_tif, TIFFTAG_SUBIFD, &subCount, &subOffsets)
+            && subCount > 0 && subOffsets) {
+            // 必须先拷贝：subOffsets 指向 libtiff 当前目录的内部缓冲，
+            // 一旦 TIFFSetSubDirectory 切走就会被释放，边切边读会拿到垃圾偏移。
+            QVector<quint64> subDirs;
+            subDirs.reserve(int(subCount));
+            for (uint32_t i = 0; i < subCount; ++i) {
+                subDirs.append(quint64(subOffsets[i]));
+            }
+            for (quint64 subOffset : subDirs) {
+                if (!TIFFSetSubDirectory(m_tif, subOffset)) {
+                    continue;
+                }
+                PyramidLevel sub;
+                if (readCurrentLevel(&sub)) {
+                    sub.dirOffset = subOffset;
+                    found.append(sub);
+                }
+            }
+            TIFFSetSubDirectory(m_tif, dirOffset);
+        }
+    }
+
+    if (found.isEmpty()) {
+        m_info.error = QStringLiteral("TIFF 没有可用目录");
+        return false;
+    }
+
+    // 全分辨率 = 面积最大的目录；缩略层 / 多页同尺寸页按面积与去重过滤。
+    int baseIndex = 0;
+    for (int i = 1; i < found.size(); ++i) {
+        if (areaOf(found.at(i)) > areaOf(found.at(baseIndex))) {
+            baseIndex = i;
+        }
+    }
+    const PyramidLevel base = found.at(baseIndex);
+    m_info.width = base.width;
+    m_info.height = base.height;
+    m_info.tileW = base.tileW;
+    m_info.tileH = base.tileH;
+    m_info.tiled = base.tileW > 0 && base.tileH > 0;
+
+    QVector<PyramidLevel> levels;
+    for (const PyramidLevel &lv : found) {
+        if (lv.tileW <= 0 || lv.tileH <= 0) {
+            continue;   // 只用分块层：条带层无法 O(1) 取块
+        }
+        if (lv.width > base.width || lv.height > base.height) {
+            continue;
+        }
+        bool duplicate = false;
+        for (const PyramidLevel &keep : levels) {
+            if (keep.width == lv.width && keep.height == lv.height) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) {
+            levels.append(lv);
+        }
+    }
+    std::sort(levels.begin(), levels.end(), [](const PyramidLevel &a, const PyramidLevel &b) {
+        if (areaOf(a) != areaOf(b)) {
+            return areaOf(a) > areaOf(b);
+        }
+        return a.width > b.width;
+    });
+    if (!levels.isEmpty()) {
+        m_info.width = levels.first().width;
+        m_info.height = levels.first().height;
+        m_info.tileW = levels.first().tileW;
+        m_info.tileH = levels.first().tileH;
+        m_info.tiled = true;
+    }
+    m_info.levels = levels;
+    m_info.hasReduced = levels.size() > 1;
+    m_info.multiPage = topLevelFullPages > 1;
+    m_info.valid = m_info.width > 0 && m_info.height > 0;
+    return m_info.valid;
+}
+
+bool PyramidEngine::readCurrentLevel(PyramidLevel *level) const
+{
+    uint32_t w = 0;
+    uint32_t h = 0;
+    if (!TIFFGetField(m_tif, TIFFTAG_IMAGEWIDTH, &w)
+        || !TIFFGetField(m_tif, TIFFTAG_IMAGELENGTH, &h) || w == 0 || h == 0) {
+        return false;
+    }
+    if (w > uint32_t(std::numeric_limits<int>::max())
+        || h > uint32_t(std::numeric_limits<int>::max())) {
+        return false;
+    }
+    level->width = int(w);
+    level->height = int(h);
+    level->tileW = 0;
+    level->tileH = 0;
+    if (TIFFIsTiled(m_tif)) {
+        uint32_t tw = 0;
+        uint32_t th = 0;
+        if (TIFFGetField(m_tif, TIFFTAG_TILEWIDTH, &tw)
+            && TIFFGetField(m_tif, TIFFTAG_TILELENGTH, &th)
+            && tw > 0 && th > 0) {
+            level->tileW = int(tw);
+            level->tileH = int(th);
+        }
+    }
+    return true;
+}
+
+bool PyramidEngine::isEligible() const
+{
+    if (!m_info.valid || !m_info.tiled || m_info.levels.isEmpty() || !m_sampleOk
+        || m_info.multiPage) {
+        return false;
+    }
+    const quint64 pixels = quint64(m_info.width) * quint64(m_info.height);
+    return DecodeLimits::exceeds(m_info.size()) || pixels >= kMinPixels;
+}
+
+quint64 PyramidEngine::tileKey(int level, int tx, int ty)
+{
+    return (quint64(quint32(level)) << 48)
+           | (quint64(quint32(ty) & 0xFFFFFFu) << 24)
+           | quint64(quint32(tx) & 0xFFFFFFu);
+}
+
+QImage PyramidEngine::readTile(int level, int tx, int ty) const
+{
+    if (!m_tif || level < 0 || level >= m_info.levels.size()) {
+        return {};
+    }
+    const PyramidLevel &lv = m_info.levels.at(level);
+    if (tx < 0 || ty < 0 || tx >= (lv.width + lv.tileW - 1) / lv.tileW
+        || ty >= (lv.height + lv.tileH - 1) / lv.tileH) {
+        return {};
+    }
+
+    QMutexLocker lock(&m_ioMutex);
+    if (m_currentDir != lv.dirOffset) {
+        if (!TIFFSetSubDirectory(m_tif, lv.dirOffset)) {
+            return {};
+        }
+        m_currentDir = lv.dirOffset;
+    }
+
+    // TIFFReadRGBATile 的 raster 固定是 TileWidth×TileLength 个 32 位像素，
+    // 与 TIFFTileSize()（编码后字节数）不是一回事，不能拿后者分配。
+    const quint64 rasterBytes = quint64(lv.tileW) * quint64(lv.tileH) * 4;
+    if (rasterBytes > quint64(256) << 20) {
+        return {};   // 防御异常 tile 尺寸，不让单块吃掉几百 MB
+    }
+    QByteArray raster;
+    raster.resize(qsizetype(rasterBytes));
+    const uint32_t x = uint32_t(tx) * uint32_t(lv.tileW);
+    const uint32_t y = uint32_t(ty) * uint32_t(lv.tileH);
+    if (!TIFFReadRGBATile(m_tif, x, y, reinterpret_cast<uint32_t *>(raster.data()))) {
+        return {};
+    }
+
+    const int w = qMin(lv.tileW, lv.width - tx * lv.tileW);
+    const int h = qMin(lv.tileH, lv.height - ty * lv.tileH);
+    if (w <= 0 || h <= 0) {
+        return {};
+    }
+    // libtiff 的 RGBA raster 第 0 行是图像底部，按行反拷成顶行在上的 QImage。
+    QImage image(w, h, QImage::Format_RGBA8888);
+    const int srcStride = lv.tileW * 4;
+    for (int row = 0; row < h; ++row) {
+        std::memcpy(image.scanLine(row),
+                    raster.constData() + qsizetype(lv.tileH - 1 - row) * srcStride,
+                    size_t(w) * 4);
+    }
+    return image;
+}
+
+QImage PyramidEngine::buildOverview(int maxDim, int seq) const
+{
+    if (!m_info.valid || m_info.levels.isEmpty()) {
+        return {};
+    }
+    const int clampDim = qBound(64, maxDim, 4096);
+    PerfProbe::mark(seq, "pyramid-overview-begin",
+                    QStringLiteral("%1x%2 levels=%3")
+                        .arg(m_info.width).arg(m_info.height).arg(m_info.levels.size())
+                        .toUtf8().constData());
+
+    QImage overview;
+    // 无缩略层（或缩略层仍大于目标尺寸）时，按网格抽样 L0 瓦片拼一张粗总览：
+    // 只读 ~10×10 块，不展开整图。总览会略呈马赛克，这是「无缩略层」样本
+    // 的已知边界（细节靠放大后的 L0 瓦片补齐）。
+    auto composeSampled = [&]() {
+        const PyramidLevel &lv = m_info.levels.first();
+        const int tilesX = (lv.width + lv.tileW - 1) / lv.tileW;
+        const int tilesY = (lv.height + lv.tileH - 1) / lv.tileH;
+        const int gridX = qMin(tilesX, 10);
+        int gridY = qMin(tilesY, qMax(1, qRound(10.0 * double(tilesY) / double(tilesX))));
+        const int outW = qMin(clampDim, 1200);
+        const int outH = qMax(1, qRound(double(outW) * double(lv.height) / double(lv.width)));
+        QImage composed(outW, outH, QImage::Format_RGBA8888);
+        composed.fill(Qt::black);
+        QPainter painter(&composed);
+        int ok = 0;
+        int fail = 0;
+        for (int gy = 0; gy < gridY; ++gy) {
+            for (int gx = 0; gx < gridX; ++gx) {
+                const int tx = qMin(tilesX - 1, (gx * tilesX) / gridX);
+                const int ty = qMin(tilesY - 1, (gy * tilesY) / gridY);
+                const QImage tile = readTile(0, tx, ty);
+                if (tile.isNull()) {
+                    ++fail;
+                    continue;
+                }
+                ++ok;
+                const QRectF target(gx * double(outW) / gridX,
+                                    gy * double(outH) / gridY,
+                                    double(outW) / gridX + 0.5,
+                                    double(outH) / gridY + 0.5);
+                painter.drawImage(target, tile, tile.rect());
+            }
+        }
+        painter.end();
+        // 过半抽样块解不出来 = 该 TIFF 的编码/光度学不受支持，不能假装能开。
+        return (ok == 0 || fail > ok) ? QImage() : composed;
+    };
+
+    int best = -1;
+    for (int i = 0; i < m_info.levels.size(); ++i) {
+        const PyramidLevel &lv = m_info.levels.at(i);
+        if (qMax(lv.width, lv.height) <= clampDim) {
+            if (best < 0 || areaOf(lv) > areaOf(m_info.levels.at(best))) {
+                best = i;
+            }
+        }
+    }
+    if (best < 0) {
+        // 没有可用于垫底的缩略层：抽样拼总览，绝不整层展开。
+        overview = composeSampled();
+    } else {
+        const PyramidLevel &lv = m_info.levels.at(best);
+        QImage composed(lv.width, lv.height, QImage::Format_RGBA8888);
+        composed.fill(Qt::black);
+        QPainter painter(&composed);
+        const int tilesX = (lv.width + lv.tileW - 1) / lv.tileW;
+        const int tilesY = (lv.height + lv.tileH - 1) / lv.tileH;
+        int ok = 0;
+        int fail = 0;
+        for (int ty = 0; ty < tilesY; ++ty) {
+            for (int tx = 0; tx < tilesX; ++tx) {
+                const QImage tile = readTile(best, tx, ty);
+                if (tile.isNull()) {
+                    ++fail;
+                    continue;
+                }
+                ++ok;
+                painter.drawImage(tx * lv.tileW, ty * lv.tileH, tile);
+            }
+        }
+        painter.end();
+        if (ok == 0 || fail > ok) {
+            return {};   // 缩略层也解不动：交给调用方回退安全路径
+        }
+        overview = (qMax(composed.width(), composed.height()) > clampDim)
+                       ? composed.scaled(clampDim, clampDim, Qt::KeepAspectRatio,
+                                         Qt::SmoothTransformation)
+                       : composed;
+    }
+
+    PerfProbe::mark(seq, "pyramid-overview-done",
+                    QStringLiteral("%1x%2").arg(overview.width()).arg(overview.height())
+                        .toUtf8().constData());
+    return overview;
+}
+
+QImage PyramidEngine::cachedTile(int level, int tx, int ty)
+{
+    if (!m_tif || level < 0 || level >= m_info.levels.size()) {
+        return {};
+    }
+    const quint64 key = tileKey(level, tx, ty);
+    const auto it = m_cache.constFind(key);
+    if (it != m_cache.constEnd()) {
+        m_lru.removeOne(key);
+        m_lru.append(key);
+        return it.value();
+    }
+    requestTile(level, tx, ty);
+    return {};
+}
+
+void PyramidEngine::requestTile(int level, int tx, int ty)
+{
+    if (!m_tif || level < 0 || level >= m_info.levels.size()) {
+        return;
+    }
+    const quint64 key = tileKey(level, tx, ty);
+    if (m_inflight.contains(key) || m_cache.contains(key)) {
+        return;
+    }
+    m_inflight.insert(key);
+    auto self = shared_from_this();
+    QThreadPool::globalInstance()->start(QRunnable::create(
+        [self, level, tx, ty, key]() {
+            const QImage image = self->readTile(level, tx, ty);
+            QMetaObject::invokeMethod(self.get(),
+                                      [self, level, tx, ty, key, image]() {
+                self->m_inflight.remove(key);
+                if (image.isNull()) {
+                    emit self->tileFailed(level, tx, ty);
+                    return;
+                }
+                self->insertTile(key, image);
+                emit self->tileReady(level, tx, ty);
+            },
+                                      Qt::QueuedConnection);
+        }));
+}
+
+void PyramidEngine::insertTile(quint64 key, const QImage &image)
+{
+    if (image.isNull() || m_cache.contains(key)) {
+        return;
+    }
+    constexpr qint64 kCacheLimit = 96LL << 20;   // 96 MB，约 384 块 256² RGBA
+    m_cache.insert(key, image);
+    m_lru.append(key);
+    m_cacheBytes += qint64(image.sizeInBytes());
+    while (m_cacheBytes > kCacheLimit && !m_lru.isEmpty()) {
+        const quint64 old = m_lru.takeFirst();
+        const auto it = m_cache.find(old);
+        if (it == m_cache.end()) {
+            continue;
+        }
+        m_cacheBytes -= qint64(it.value().sizeInBytes());
+        m_cache.erase(it);
+    }
+}
+
+void PyramidEngine::clearCache()
+{
+    m_cache.clear();
+    m_lru.clear();
+    m_cacheBytes = 0;
+}

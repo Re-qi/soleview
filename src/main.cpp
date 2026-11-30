@@ -21,6 +21,7 @@
 #include "LanguageRuntime.h"
 #include "BootPreloader.h"
 #include "MainWindow.h"
+#include "PyramidEngine.h"
 #include "Theme.h"
 #include "UpdateChecker.h"
 
@@ -313,7 +314,15 @@ int main(int argc, char *argv[])
     {
         const QStringList bootFiles = parser.positionalArguments();
         if (!bootFiles.isEmpty()) {
-            BootPreloader::start(bootFiles.first());
+            // S3a：原生分块金字塔 TIFF 由瓦片引擎按需读，启动预解码不要先整图展开。
+            bool pyramidBoot = false;
+            if (PyramidEngine::isTiffPath(bootFiles.first())) {
+                const auto probe = PyramidEngine::create(bootFiles.first());
+                pyramidBoot = probe && probe->isEligible();
+            }
+            if (!pyramidBoot) {
+                BootPreloader::start(bootFiles.first());
+            }
         }
     }
 

@@ -93,6 +93,7 @@
 #include "HeifLoader.h"
 #include "ImageCache.h"
 #include "ImageCanvas.h"
+#include "PyramidEngine.h"
 #include "MenuCatalog.h"
 #include "PsdLoader.h"
 #include "SvgLoader.h"
@@ -4466,6 +4467,20 @@ void MainWindow::loadAsync(const QString &path, bool preempt)
         }
     }
     m_lastPreviewSize = previewSize;
+    // S3a（Refs #60）：原生分块 TIFF 且达到阈值的图，改走瓦片引擎：
+    //   * 超门限图不再直接 TooLarge，而是先出总览、放大按需读块；
+    //   * 144MP 以内的分块金字塔也不再整图展开（记忆体交给瓦片缓存）。
+    // 条带 TIFF、非 TIFF、压缩包条目一律不碰，继续走原有安全路径。
+    m_pyramid.reset();
+    m_pyramidPath.clear();
+    if (PyramidEngine::isTiffPath(path) && !ArchiveStore::isEntryPath(path)) {
+        QString pyramidError;
+        auto engine = PyramidEngine::create(path, &pyramidError);
+        if (engine && engine->isEligible()) {
+            startPyramidLoad(path, engine);
+            return;
+        }
+    }
     // S1.5：顺序翻页（preempt=false）先只出视口档预览，不排全量；停手 260ms
     // 或切 100%/放大后由 showImage/zoomChanged 再请求全分辨率。显式跳转仍全量。
     const bool deferFull = !preempt && Config::instance().decodeViewportScaled();
@@ -4487,6 +4502,69 @@ void MainWindow::loadAsync(const QString &path, bool preempt)
 
 // 空闲预读：向当前页前后各预读 1 张（双页阅览按跨页 = 2 张），只填缓存不上屏。
 // 队列没消化完就再等 300ms —— 预读永远给用户请求让路。
+// S3a：瓦片模式判定 + 逻辑尺寸。瓦片项的场景坐标就是原图像素，因此窗口调尺、
+// 信息浮层、状态转储都要用原图尺寸，而不是垫底总览的尺寸。
+bool MainWindow::pyramidActive() const
+{
+    return m_pyramid && !m_pyramidPath.isEmpty() && m_pyramidPath == m_currentPath;
+}
+
+QSize MainWindow::currentImageLogicalSize() const
+{
+    if (pyramidActive()) {
+        return m_pyramid->info().size();
+    }
+    return m_currentImage.size();
+}
+
+void MainWindow::startPyramidLoad(const QString &path,
+                                  const std::shared_ptr<PyramidEngine> &engine)
+{
+    const quint64 token = ++m_pyramidToken;
+    m_pyramid = engine;
+    m_pyramidPath = path;
+    const QSize sourceSize = engine->info().size();
+    const int seq = PerfProbe::currentSeq();
+    PerfProbe::mark(seq, "pyramid-open",
+                    QStringLiteral("%1x%2 levels=%3").arg(sourceSize.width())
+                        .arg(sourceSize.height()).arg(engine->info().levels.size())
+                        .toUtf8().constData());
+
+    m_loadFailed = false;
+    hideLoadStatus();
+    if (m_currentImage.isNull() && m_emptyState) {
+        m_emptyState->setStatus(tr("正在打开 %1 …").arg(QFileInfo(path).fileName()), false);
+        m_emptyState->update();
+    } else if (path != m_displayedPath) {
+        startLoadWaitTimer();
+    }
+
+    auto *watcher = new QFutureWatcher<QImage>(this);
+    connect(watcher, &QFutureWatcher<QImage>::finished, this,
+            [this, watcher, token, path, engine, sourceSize, seq]() {
+        watcher->deleteLater();
+        const QImage overview = watcher->result();
+        if (token != m_pyramidToken || path != m_currentPath || !m_pyramid
+            || m_pyramidPath != path) {
+            return;   // 已切到别的图
+        }
+        if (overview.isNull()) {
+            // 不假装能开：总览都拼不出来就退回原有安全路径（TooLarge / 正常解码）。
+            PerfProbe::mark(seq, "pyramid-fallback", "overview-null");
+            m_pyramid.reset();
+            m_pyramidPath.clear();
+            m_cache->requestFull(path, m_lastPreviewSize, true, false);
+            return;
+        }
+        m_canvas->setPendingTiled(engine, sourceSize);
+        showImage(overview, path, false);
+        updateInfoOverlay();
+    });
+    watcher->setFuture(QtConcurrent::run([engine, seq]() {
+        return engine->buildOverview(2048, seq);
+    }));
+}
+
 void MainWindow::preloadNeighbors()
 {
     // 空闲预读受「缓存下一张图片」开关控制（键 "config/imageproc/cache_image"）：
@@ -5369,7 +5447,7 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
     m_control->setPage(pageForIndex(m_displayedIndex), m_dir->count());
     // 包内条目：大小/时间从 zip 中央目录注入（虚拟路径没有磁盘 stat）
     m_metadata->showImage(path, image, ArchiveStore::entryBytes(path),
-                          ArchiveStore::entryModified(path));
+                          ArchiveStore::entryModified(path), currentImageLogicalSize());
     // 信息浮层宽度随元数据自适应，换图后重排一次几何
     applyChromeLayout();
     m_browser->setCurrent(m_displayedIndex);
@@ -5379,7 +5457,10 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
     setWindowTitle(ArchiveStore::displayName(path) + QStringLiteral(" - SoleView"));
     m_topBar->setTitle(ArchiveStore::displayName(path));
     // D1-2(b)：帧导航（多帧探测/整套帧解码）移出 GUI 线程，后台备好再换入。
-    openFramesAsync(path);
+    // S3a 巨图不做帧扫描：避免 QImageReader 在超大 TIFF 上另开一条整图/多帧路径。
+    if (!pyramidActive()) {
+        openFramesAsync(path);
+    }
     // 动图打开即自动播放（P0：仅 GIF）；换到静态图 / 多页 TIFF / 双页模式则停。
     // 这里不弹 toast（自动行为不打扰），空格切换时才提示。
     if (m_frames->hasFrames() && m_frames->animatable() && !isSpreadMode()) {
@@ -5543,7 +5624,7 @@ void MainWindow::fitWindowToImage()
         return;
     }
     const QRect avail = screen->availableGeometry();
-    const QSize img = m_currentImage.size();
+    const QSize img = currentImageLogicalSize();
     // 固定开销估算：顶部铬件（kTopChromeH）+ 底部胶囊 72 + 视口留白 16；
     // 窗口自带最小尺寸兜底，不会缩到不可用。
     const int kOverheadH = kTopChromeH + 72 + 16;
@@ -5676,8 +5757,9 @@ void MainWindow::updateInfoOverlay()
         return;
     }
     const QFileInfo fi(m_currentPath);
+    const QSize logicalSize = currentImageLogicalSize();
     QStringList parts;
-    parts << QStringLiteral("%1 × %2").arg(m_currentImage.width()).arg(m_currentImage.height());
+    parts << QStringLiteral("%1 × %2").arg(logicalSize.width()).arg(logicalSize.height());
     // 字节数：磁盘文件读 QFileInfo；包内条目取中央目录里的未压缩大小
     // （虚拟路径在磁盘上不存在，fi.size() 恒为 0，直接显示会误导）
     qint64 bytes = fi.exists() ? fi.size() : ArchiveStore::entryBytes(m_currentPath);
@@ -6897,6 +6979,18 @@ void MainWindow::runSmokeCommand(const QString &cmd)
     else if (c.startsWith(QLatin1String("zoomto:"))) {
         if (m_canvas && c.mid(7).toDouble() > 0)
             m_canvas->setZoom(c.mid(7).toDouble() / 100.0);
+    }
+    // centeron:<nx>:<ny> — 把图内归一化坐标移到视口中心（S3a 巨图 1:1 取证用）
+    else if (c.startsWith(QLatin1String("centeron:"))) {
+        const QStringList parts = c.mid(9).split(QLatin1Char(':'));
+        if (m_canvas && parts.size() == 2) {
+            bool okX = false;
+            bool okY = false;
+            const qreal nx = parts.at(0).toDouble(&okX);
+            const qreal ny = parts.at(1).toDouble(&okY);
+            if (okX && okY)
+                m_canvas->centerImageAt(QPointF(nx, ny));
+        }
     }
     // —— 批次05 图像处理页五项验收探针 ——
     // iprobe:<k=v+k=v> —— 打开设置页并切到对应页，按配置键真实切档（下拉走
@@ -8744,7 +8838,8 @@ void MainWindow::runSmokeCommand(const QString &cmd)
             ts << "idx=" << (m_dir ? m_dir->index() : -1) << "/"
                << (m_dir ? m_dir->count() : -1) << "\n";
             ts << "pixmap=" << (m_currentImage.isNull() ? 0 : 1) << " size="
-               << m_currentImage.width() << "x" << m_currentImage.height() << "\n";
+               << currentImageLogicalSize().width() << "x"
+               << currentImageLogicalSize().height() << "\n";
             ts << "lastError="
                << (m_lastLoadError.isEmpty() ? QStringLiteral("(none)") : m_lastLoadError)
                << "\n";
@@ -10744,6 +10839,10 @@ void MainWindow::onResize()
     if (m_currentImage.isNull()) {
         return;
     }
+    if (pyramidActive()) {
+        m_toast->showMessage(tr("巨图瓦片浏览模式暂不支持该操作"), Chrome::Toast::Tone::Error);
+        return;
+    }
     bool ok = false;
     const int pct = QInputDialog::getInt(this, tr("调整大小"),
                                          tr("缩放比例（%）："), 100, 1, 400, 1, &ok);
@@ -11263,6 +11362,10 @@ void MainWindow::onCopyToClipboard()
     if (m_currentImage.isNull()) {
         return;
     }
+    if (pyramidActive()) {
+        m_toast->showMessage(tr("巨图瓦片浏览模式暂不支持该操作"), Chrome::Toast::Tone::Error);
+        return;
+    }
     QGuiApplication::clipboard()->setImage(m_currentImage);
     m_toast->showMessage(tr("已复制到剪贴板"), Chrome::Toast::Tone::Success);
 }
@@ -11564,6 +11667,10 @@ void MainWindow::onSetWallpaper()
 void MainWindow::onSaveAs()
 {
     if (m_currentImage.isNull()) {
+        return;
+    }
+    if (pyramidActive()) {
+        m_toast->showMessage(tr("巨图瓦片浏览模式暂不支持该操作"), Chrome::Toast::Tone::Error);
         return;
     }
     // 包内条目：另存为是「导出」的正路，默认文件名取条目名、目录取包所在目录
