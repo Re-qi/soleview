@@ -102,6 +102,9 @@ public:
     // 「先显示低品质图片以加速渲染」：ImageCache::startFullDecode 的快帧
     // 预览（DCT 缩放解码先上屏，全图随后替换）。默认开。
     bool previewMode() const;
+    // S1.5 视口档解码（方案 §5.2）：顺序翻页先按视口尺寸出帧、放大/停手再升全分辨率。
+    // 键 config/decode/viewport_scaled；置 false 回退「每张都解全量」的旧行为。
+    bool decodeViewportScaled() const;
 
     // 图像处理
     QString interpolation() const;     // "bilinear" | "bicubic" | "lanczos"（默认 "bicubic"）

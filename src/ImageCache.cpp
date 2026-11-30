@@ -104,6 +104,12 @@ QImage scaledReaderPreview(const QString &path, const QSize &previewSize)
         || !fast.supportsOption(QImageIOHandler::ScaledSize)) {
         return QImage();
     }
+    // 门限外的图不走进预览车道：个别插件（TIFF/BMP）会忽略 ScaledSize 直接整图
+    // 解码，22000² 1-bit 就能抬到 ~920 MB 峰值。主解码有 exceeds 守卫，这里
+    // 同样要挡在 read() 之前（BUG-20261127-02 的同类缺口）。
+    if (DecodeLimits::exceeds(src)) {
+        return QImage();
+    }
     // EXIF 旋转 90/270 时 size() 是转之前的，先转置再按视口适配
     const QImageIOHandler::Transformations t = fast.transformation();
     if (t.testFlag(QImageIOHandler::TransformationRotate90)
@@ -254,7 +260,8 @@ void ImageCache::bumpGeneration()
     m_fullEmitted.clear();
 }
 
-void ImageCache::requestFull(const QString &path, const QSize &previewSize, bool preempt)
+void ImageCache::requestFull(const QString &path, const QSize &previewSize, bool preempt,
+                             bool deferFull)
 {
     m_previewSize = previewSize;
     m_lastRequestedPath = path;
@@ -346,6 +353,14 @@ void ImageCache::requestFull(const QString &path, const QSize &previewSize, bool
             startPreviewDecode(path, previewSize, m_generation.load(), m_cancelToken);
         }
     }
+    // S1.5 视口档：顺序翻页只要预览帧，不排全量（每张 17MP 全解是 P90 的主因）。
+    // 全量在 MainWindow 停手 250ms / 切 100% / 裁剪时再请求（deferFull=false）。
+    m_deferredFull.remove(path);
+    if (deferFull && !fresh && Config::instance().decodeViewportScaled()
+        && previewSize.isValid()) {
+        m_deferredFull.insert(path);
+        return;
+    }
     m_queue.push(path, preempt, ++m_queueOrder);
     // 只要没有「当前代次」的工作在跑就立刻启动。旧代次在飞不阻塞新目标：
     // 它的结果会被代次检查丢弃，新目标与它并行解码（池上限 2 保证不失控）。
@@ -434,7 +449,14 @@ void ImageCache::startNextPreload()
             reader.setAutoTransform(true);
             // 门限外的图不预读：预读也只是白白申请一块几十 GB 的内存，真正打开时
             // 会按 TooLarge 明确拒绝（BUG-20261127-02）。
-            if (!DecodeLimits::exceeds(reader.size())) {
+            // 超大图（>64MP）也不预读：120MP TIFF 整解一次约 480MB→峰值近 1GB
+            // （S0「拒开图 917MB」的真正来源是它作为邻居被预读，不是拒开本身）。
+            const QSize preloadSize = reader.size();
+            constexpr quint64 kPreloadMaxPixels = 64000000ULL;
+            if (preloadSize.isValid() && preloadSize.width() > 0 && preloadSize.height() > 0
+                && !DecodeLimits::exceeds(preloadSize)
+                && quint64(preloadSize.width()) * quint64(preloadSize.height())
+                       <= kPreloadMaxPixels) {
                 img = reader.read();
             }
         }
@@ -672,7 +694,15 @@ void ImageCache::finishPreview(const QString &path, const QImage &img, quint64 g
     if (m_previewInFlight.value(path, 0) == generation) {
         m_previewInFlight.remove(path);
     }
-    if (img.isNull() || generation != m_generation.load()) {
+    if (generation != m_generation.load()) {
+        return;
+    }
+    if (img.isNull()) {
+        // S1.5：视口档预览失败（插件不支持 ScaledSize / 解码失败）→ 立刻退回全量，
+        // 否则 deferFull 会让画面一直空着。只在仍是当前目标时退。
+        if (m_deferredFull.remove(path) > 0 && path == m_lastRequestedPath) {
+            requestFull(path, m_previewSize, false, false);
+        }
         return;
     }
     // 顺序翻页不换代次：只允许「最新目标」的预览落屏，旧页预览晚到不能盖回去。
@@ -1068,6 +1098,8 @@ void ImageCache::cancelPending()
     m_dragMuted = true;
     // 预览在飞标记按代次清理：新目标同路径时可以立刻重新发预览。
     m_previewInFlight.clear();
+    // 视口档延后全量的记账随代次作废：旧目标的全量不再自动补。
+    m_deferredFull.clear();
 }
 
 // 同名文件在外部被删掉后又保存回来：磁盘上已经是新内容，缓存里的旧图必须作废。
@@ -1265,7 +1297,18 @@ void ImageCache::startThumbJobs()
             QSize src = reader.size();
             // 门限外的图不出缩略图：插件忽略 setScaledSize 时这里会整图解，
             // 亿级图直接换一块几十 GB 的内存（BUG-20261127-02）。
+            // 尺寸不可知也不整解：头部解析失败时 read() 会按原图申请。
+            if (!src.isValid() || src.width() <= 0 || src.height() <= 0) {
+                return QImage();
+            }
             if (DecodeLimits::exceeds(src)) {
+                return QImage();
+            }
+            // 超大图（>64MP）的胶片栏缩略图不再整图解码：TIFF/BMP 插件可能忽略
+            // ScaledSize，120MP 一张就要 ~480 MB。只影响这些格的占位显示，
+            // 不影响打开/查看与 8K 档（S0 917 MB 的主因是邻居预读，见 preload）。
+            constexpr quint64 kThumbMaxPixels = 64000000ULL;
+            if (quint64(src.width()) * quint64(src.height()) > kThumbMaxPixels) {
                 return QImage();
             }
             if (src.isValid() && src.width() > 0 && src.height() > 0) {
@@ -1350,6 +1393,7 @@ void ImageCache::clearFull()
     m_dragPromote = false;
     m_dragMuted = false;
     m_previewInFlight.clear();
+    m_deferredFull.clear();
     m_lastRequestedPath.clear();
 }
 

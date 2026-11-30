@@ -330,7 +330,21 @@ int main(int argc, char *argv[])
     }
 
     PerfProbe::mark(PerfProbe::StartupSequence, "startup-before-show", "");
+    // 冷开去阻塞：仅对「有快速视口预览」的格式（JPEG/PNG/WebP）暂停 show 的首轮
+    // 铬件重绘，等预览帧到达再一次性放出来。HDR/EXR/TIFF/压缩包没有快预览，
+    // 保持原节奏，避免多等一次铬件首绘造成回退；无图/失败 500ms 兜底。
+    const bool deferPaint = window.startupPaintDeferralWanted();
+    if (deferPaint) {
+        window.setUpdatesEnabled(false);
+    }
     window.show();
+    if (deferPaint) {
+        QTimer::singleShot(500, &window, [&window]() {
+            if (!window.updatesEnabled()) {
+                window.setUpdatesEnabled(true);
+            }
+        });
+    }
     PerfProbe::mark(PerfProbe::StartupSequence, "startup-window-shown", "");
 
     // 首实例挂监听（SoleView-* 主管道 + QuikView-* 旧管道双监听，过渡期兼容旧快捷方式）：
