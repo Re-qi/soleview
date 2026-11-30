@@ -9446,6 +9446,19 @@ void MainWindow::runSmokeCommand(const QString &cmd)
 //   循环（edge_action=first）：回绕，但明确告知回到了另一端；
 //   询问（edge_action=ask，翻页批次 2）：弹一次确认，确认后从另一端继续，
 //   取消留在当前图片；幻灯片到边界暂停，确认后恢复、取消后停止。
+void MainWindow::loadPageStep(const QString &path)
+{
+    const bool fastRapid = !isSpreadMode()
+                           && !Config::instance().decodeViewportScaled()
+                           && m_seqNavClock.isValid() && m_seqNavClock.elapsed() < 250;
+    m_seqNavClock.restart();
+    if (fastRapid) {
+        jumpTo(path);
+    } else {
+        loadAsync(path);
+    }
+}
+
 void MainWindow::onPrev()
 {
     if (!m_dir->isValid()) {
@@ -9471,7 +9484,7 @@ void MainWindow::onPrev()
         if (m_toast) m_toast->showMessage(tr("已经是第一张图片"));
         return;
     }
-    loadAsync(p);
+    loadPageStep(p);
     playPageturnTone();
     if (before - step < 0 && m_dir->count() > 1 && m_toast) {
         m_toast->showMessage(tr("已回到最后一张图片"));
@@ -9502,7 +9515,7 @@ void MainWindow::onNext()
         if (m_toast) m_toast->showMessage(tr("已经是最后一张图片"));
         return;
     }
-    loadAsync(p);
+    loadPageStep(p);
     playPageturnTone();
     if (before + step >= m_dir->count() && m_dir->count() > 1 && m_toast) {
         m_toast->showMessage(tr("已回到第一张图片"));

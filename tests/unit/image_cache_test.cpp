@@ -12,6 +12,7 @@
 #include "BootPreloader.h"
 #include "LoadError.h"
 #include "PerfProbe.h"
+#include "RawImageLoader.h"
 
 #include <QApplication>
 #include <QDir>
@@ -542,6 +543,52 @@ int main(int argc, char **argv)
         cache.requestFull(huge, QSize(), false);   // 不生成预览，只验全量拒绝路径
         CHECK_MSG(waitUntil(cache, [&]() { return failed; }), "等待 TooLarge 拒绝超时");
         CHECK(failedCat == LoadErrorCategory::TooLarge);
+    }
+
+    // —— 用例 15：S1.5 连翻（deferFull=true）停手不补播中间旧图，最终仅交付末张 ——
+    {
+        ImageCache cache;
+        Collector col;
+        col.attach(cache);
+        QStringList previewPaths;
+        QObject::connect(&cache, &ImageCache::previewReady, &cache,
+                         [&](const QString &p, const QImage &) { previewPaths.append(p); });
+
+        QStringList imgs;
+        for (int i = 0; i < 5; ++i) {
+            QImage im(QSize(160, 120), QImage::Format_RGB32);
+            im.fill(i % 2 == 0 ? Qt::red : Qt::blue);
+            const QString p = tmp.filePath(QStringLiteral("rapid-%1.jpg").arg(i));
+            CHECK_MSG(im.save(p, "JPEG"), "连翻测试 JPEG 保存失败");
+            imgs.append(p);
+        }
+
+        // 先发起一张非延后的全量解码让全图车道进入忙碌，再连续快速发起 4 次 deferFull=true。
+        cache.requestFull(imgs.at(0), QSize(80, 60), false, false);
+        for (int i = 1; i < imgs.size(); ++i) {
+            cache.requestFull(imgs.at(i), QSize(80, 60), false, true);
+        }
+
+        const QString &last = imgs.last();
+        CHECK_MSG(waitUntil(cache, [&]() {
+                      return (previewPaths.contains(last) || col.fullPaths.contains(last))
+                             && cache.isIdle();
+                  }), "等待连翻末张上屏或空闲超时");
+        // 中间页（1, 2, 3）不得在停手后被当作最终画面补播出来。
+        for (int i = 1; i < imgs.size() - 1; ++i) {
+            CHECK(!col.fullPaths.contains(imgs.at(i)));
+            CHECK(!previewPaths.contains(imgs.at(i)));
+        }
+    }
+
+    // —— 用例 16：loadRawImage 传入已取消回调时立刻中止且不写损坏错误 ——
+    {
+        const QString fakeRaw = writePng(tmp, QStringLiteral("cancel-dummy.raf"),
+                                         QSize(16, 16), Qt::white);
+        QString err;
+        const QImage out = loadRawImage(fakeRaw, &err, false, []() { return true; });
+        CHECK(out.isNull());
+        CHECK(err.isEmpty());
     }
 
     BootPreloader::reset();

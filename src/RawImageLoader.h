@@ -4,12 +4,16 @@
 #include <QString>
 #include <QStringList>
 
+#include <functional>
+
 // 相机 RAW 解码（libraw）。QImageReader 不认 RAW，这里用 libraw 兜底。
 // 返回空 QImage 表示该文件不是支持的 RAW 或解码失败。
 // toneMapSdr：16bit RAW 不再 >>8 截断，改为 ToneMap ACES 曲线映射出 8bit
 //（HDR 显示开关）；8bit RAW 两条路径逐字节相同。
+// isCancelled：可选取消轮询；返回 true 时通过 libraw 进度回调尽快中止并返回空图。
 QImage loadRawImage(const QString &path, QString *errorOut = nullptr,
-                    bool toneMapSdr = false);
+                    bool toneMapSdr = false,
+                    const std::function<bool()> &isCancelled = {});
 
 // libraw 支持的全部相机 RAW 扩展名（不含点、全小写），全仓唯一事实来源。
 const QStringList &rawFileExtensions();
