@@ -1,5 +1,7 @@
 #include "ImageCanvas.h"
 #include "PerfProbe.h"
+#include "PyramidEngine.h"
+#include "TiledImageItem.h"
 #include "UiStyle.h"
 
 #include <QApplication>
@@ -896,7 +898,7 @@ bool ImageCanvas::navigateMinimapNormalized(qreal nx, qreal ny)
     if (!m_item || m_sourcePixmap.isNull()) {
         return false;
     }
-    const QSizeF isz = m_sourcePixmap.deviceIndependentSize();
+    const QSizeF isz = imageDisplaySize();
     if (isz.width() <= 0.0 || isz.height() <= 0.0) {
         return false;
     }
@@ -923,7 +925,7 @@ void ImageCanvas::updateMinimap()
         m_minimap->hide();
         return;
     }
-    const QSizeF isz = m_sourcePixmap.deviceIndependentSize();
+    const QSizeF isz = imageDisplaySize();
     const QRectF visScene = mapToScene(viewport()->rect()).boundingRect();
     const MinimapMath::MinimapLayout layout =
         MinimapMath::computeLayout(isz, visScene, m_zoom, QSizeF(viewport()->size()));
@@ -1233,6 +1235,11 @@ QPixmap ImageCanvas::toMonitorSpace(const QPixmap &src) const
 
 void ImageCanvas::reapplyMonitorIcc()
 {
+    // 瓦片颜色来自 TIFF 原始像素，S3a 不在逐块路径上叠显示器 ICC；
+    // 不能只转总览导致瓦片与垫底异色，这里保持原样。
+    if (m_tiledItem) {
+        return;
+    }
     if (m_item && !m_sourcePixmap.isNull()) {
         m_item->setPixmap(toMonitorSpace(m_sourcePixmap));
     }
@@ -1241,6 +1248,19 @@ void ImageCanvas::reapplyMonitorIcc()
 void ImageCanvas::setPixmap(const QPixmap &pixmap, bool fitAfter)
 {
     stopZoomAnimation();
+    if (m_pendingTiled) {
+        const std::shared_ptr<PyramidEngine> engine = m_pendingTiled;
+        const QSize sourceSize = m_pendingTiledSize;
+        m_pendingTiled.reset();
+        m_pendingTiledSize = QSize();
+        installTiled(pixmap, engine, sourceSize, fitAfter);
+        return;
+    }
+    if (m_tileConn) {
+        QObject::disconnect(m_tileConn);
+        m_tileConn = QMetaObject::Connection();
+    }
+    m_tiledItem = nullptr;
     m_sourcePixmap = pixmap;
     m_sourceImage = pixmap.toImage();   // 隐式共享（raster 后端不复制像素），后台线程只读
     scene()->clear();
@@ -1271,20 +1291,106 @@ void ImageCanvas::setPixmap(const QPixmap &pixmap, bool fitAfter)
     updateMinimap();
 }
 
+void ImageCanvas::setPendingTiled(const std::shared_ptr<PyramidEngine> &engine,
+                                  const QSize &sourceSize)
+{
+    m_pendingTiled = engine;
+    m_pendingTiledSize = sourceSize;
+}
+
+void ImageCanvas::setTiledImage(const QPixmap &overview,
+                                const std::shared_ptr<PyramidEngine> &engine,
+                                const QSize &sourceSize, bool fitAfter)
+{
+    installTiled(overview, engine, sourceSize, fitAfter);
+}
+
+// S3a 瓦片安装：场景坐标 = 原图像素，与普通 pixmap 路径共用 fit/100%/平移。
+// m_sourcePixmap 只保存总览（最小图，约 1–2 MP），不参与 SampleTask 重采样。
+void ImageCanvas::installTiled(const QPixmap &overview,
+                               const std::shared_ptr<PyramidEngine> &engine,
+                               const QSize &sourceSize, bool fitAfter)
+{
+    stopZoomAnimation();
+    if (m_tileConn) {
+        QObject::disconnect(m_tileConn);
+        m_tileConn = QMetaObject::Connection();
+    }
+    scene()->clear();
+    m_item = nullptr;
+    m_tiledItem = nullptr;
+    m_rubber = nullptr;
+    if (!engine || !sourceSize.isValid()) {
+        return;
+    }
+    auto *item = new TiledImageItem(engine, sourceSize, PerfProbe::currentSeq());
+    scene()->addItem(item);
+    item->setOverview(overview.toImage());
+    m_item = item;
+    m_tiledItem = item;
+    m_sourcePixmap = overview;
+    m_sourceImage = overview.toImage();
+    invalidateSampling();
+    m_previewPixmap = QPixmap();
+    m_previewSourceKey = 0;
+    m_zoom = 1.0;
+    resetTransform();
+    m_pendingLongStripFitWidth = false;
+    updateSceneRect();
+    m_tileConn = connect(engine.get(), &PyramidEngine::tileReady, this,
+                         [this](int, int, int) {
+        if (m_tiledItem) {
+            m_tiledItem->update();
+        }
+    });
+    if (fitAfter) {
+        fitToWindow();
+    }
+    if (m_logo) {
+        m_logo->hide();
+    }
+    refreshEdgeHover();
+    updateMinimap();
+}
+
+QSizeF ImageCanvas::imageDisplaySize() const
+{
+    if (m_tiledItem) {
+        return QSizeF(m_tiledItem->sourceSize());
+    }
+    if (!m_item) {
+        return QSizeF();
+    }
+    return m_item->pixmap().deviceIndependentSize();
+}
+
 void ImageCanvas::setPixmapPreservingView(const QPixmap &pixmap, const QPointF &anchorNorm,
                                           qreal zoom, bool fitWindow, bool fitWidth)
 {
     stopZoomAnimation();
     const bool hadItem = (m_item != nullptr);
-    m_sourcePixmap = pixmap;
-    m_sourceImage = pixmap.toImage();   // 隐式共享，同 setPixmap
-    scene()->clear();
-    m_item = scene()->addPixmap(toMonitorSpace(pixmap));
-    m_item->setTransformationMode(Qt::SmoothTransformation);
-    m_rubber = nullptr;
-    invalidateSampling();   // 换图后旧的目标尺寸命中必是假命中（源都换了）
-    resetTransform();
-    updateSceneRect();   // 同 setPixmap：防止沿用旧矩形（含可拖 padding）
+    if (m_pendingTiled) {
+        const std::shared_ptr<PyramidEngine> engine = m_pendingTiled;
+        const QSize sourceSize = m_pendingTiledSize;
+        m_pendingTiled.reset();
+        m_pendingTiledSize = QSize();
+        installTiled(pixmap, engine, sourceSize, /*fitAfter=*/false);
+    } else {
+        if (m_tileConn) {
+            QObject::disconnect(m_tileConn);
+            m_tileConn = QMetaObject::Connection();
+        }
+        m_tiledItem = nullptr;
+        m_sourcePixmap = pixmap;
+        m_sourceImage = pixmap.toImage();   // 隐式共享，同 setPixmap
+        scene()->clear();
+        m_item = scene()->addPixmap(toMonitorSpace(pixmap));
+        m_item->setTransformationMode(Qt::SmoothTransformation);
+        m_rubber = nullptr;
+        invalidateSampling();   // 换图后旧的目标尺寸命中必是假命中（源都换了）
+        resetTransform();
+        updateSceneRect();   // 同 setPixmap：防止沿用旧矩形（含可拖 padding）
+    }
     if (!hadItem || fitWindow) {
         fitToWindow();
         refreshEdgeHover();   // 空态→有图：按当前光标位置重算箭头
@@ -1310,7 +1416,14 @@ void ImageCanvas::setPixmapPreservingView(const QPixmap &pixmap, const QPointF &
 
 void ImageCanvas::replacePixmapInPlace(const QPixmap &pixmap, bool animated)
 {
-    // 空态（无 item）：直接走保视图路径装图；hadItem=false 时其内部会按 fit 装图。
+    // 瓦片模式下的旋转/调色/效果来自「总览帧」；一旦替换就退回普通位图，
+    // 保证画面与几何一致（S3a 只承诺浏览，不承诺在瓦片模式内继续编辑巨图）。
+    if (m_tiledItem) {
+        setPixmapPreservingView(pixmap, viewCenterNormalized(), zoom(),
+                                m_fitToWindow, m_fitWidth);
+        return;
+    }
+    // 空态（无 item）：直接走保视图路径装图；hadItem=false 时其内部会按 fit 装图
     if (!m_item || pixmap.isNull()) {
         setPixmapPreservingView(pixmap, viewCenterNormalized(), zoom(),
                                 m_fitToWindow, m_fitWidth);
@@ -1374,8 +1487,15 @@ void ImageCanvas::centerImageAt(const QPointF &normalized)
 void ImageCanvas::clear()
 {
     stopZoomAnimation();
+    if (m_tileConn) {
+        QObject::disconnect(m_tileConn);
+        m_tileConn = QMetaObject::Connection();
+    }
     scene()->clear();
     m_item = nullptr;
+    m_tiledItem = nullptr;
+    m_pendingTiled.reset();
+    m_pendingTiledSize = QSize();
     m_rubber = nullptr;
     if (m_logo) {
         m_logo->show();
@@ -1506,6 +1626,9 @@ void ImageCanvas::invalidateSampling()
 
 void ImageCanvas::doRefreshSampling()
 {
+    if (m_tiledItem) {
+        return;   // S3a：瓦片由 TiledImageItem 自绘，绕开整图重采样
+    }
     if (!m_item || m_sourcePixmap.isNull()) {
         return;
     }
@@ -1701,7 +1824,7 @@ void ImageCanvas::fitToWindowGeom()
     if (!m_item) {
         return;
     }
-    const QSizeF isz = m_item->pixmap().deviceIndependentSize();
+    const QSizeF isz = imageDisplaySize();
     const qreal iw = isz.width();
     const qreal ih = isz.height();
     if (iw <= 0.0 || ih <= 0.0) {
@@ -1749,7 +1872,7 @@ void ImageCanvas::fitToWidthGeom()
     if (!m_item) {
         return;
     }
-    const QSizeF isz = m_item->pixmap().deviceIndependentSize();
+    const QSizeF isz = imageDisplaySize();
     const qreal iw = isz.width();
     const qreal ih = isz.height();
     if (iw <= 0) {
@@ -1809,7 +1932,7 @@ void ImageCanvas::applyAlignTopIfLarge()
     if (!m_alignTopWhenLarge || !m_item) {
         return;
     }
-    const QSizeF isz = m_item->pixmap().deviceIndependentSize();
+    const QSizeF isz = imageDisplaySize();
     if (isz.height() * transform().m11() > viewport()->height()) {
         // padding 后滚动条 0 不是图片顶：把图片顶边对齐到视口顶边
         // （场景点 = 图片顶 + 半个视口的高度 / 缩放，centerOn 送它到视口中心）
@@ -1824,7 +1947,7 @@ void ImageCanvas::applyAlignTopWhenLargeLive(bool on)
     if (!m_item) {
         return;   // 还没有图：只记住新值，下一次适配按它走
     }
-    const QSizeF isz = m_item->pixmap().deviceIndependentSize();
+    const QSizeF isz = imageDisplaySize();
     const bool larger = isz.height() * transform().m11() > viewport()->height();
     if (on) {
         applyAlignTopIfLarge();
@@ -2035,7 +2158,7 @@ bool ImageCanvas::longStripLock() const
     if (!m_item || m_cropMode) {
         return false;
     }
-    const QSizeF isz = m_item->pixmap().deviceIndependentSize();
+    const QSizeF isz = imageDisplaySize();
     if (isz.width() <= 0.0 || isz.height() <= 0.0) {
         return false;
     }

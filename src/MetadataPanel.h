@@ -46,7 +46,8 @@ public:
     // knownBytes / knownModified：包内条目没有磁盘 stat 可读，由调用方（ArchiveStore）
     // 从 zip 中央目录注入；knownBytes < 0 表示走 QFileInfo（普通文件路径）。
     void showImage(const QString &path, const QImage &image,
-                   qint64 knownBytes = -1, const QDateTime &knownModified = QDateTime());
+                   qint64 knownBytes = -1, const QDateTime &knownModified = QDateTime(),
+                   const QSize &declaredSize = QSize());
 
     // 与信息浮层同源的键值文本（多行，组间空行）；供「复制 EXIF 数据」使用，
     // 口径与浮层「复制参数」按钮完全一致，不另搞一套字段。
@@ -142,6 +143,7 @@ private:
     bool m_contentPending = false;
     QString m_lastPath;          // 最近一次 showImage 的入参（字号切换时重建用）
     QImage m_lastImage;
+    QSize m_lastDeclaredSize;   // S3a 巨图：垫底总览不是原图，尺寸由调用方声明
     qint64 m_lastKnownBytes = -1;          // 包内条目的字节数（-1 = 无注入）
     QDateTime m_lastKnownModified;
 };

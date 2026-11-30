@@ -485,10 +485,12 @@ void MetadataPanel::addGroupGap()
 }
 
 void MetadataPanel::showImage(const QString &path, const QImage &image,
-                              qint64 knownBytes, const QDateTime &knownModified)
+                              qint64 knownBytes, const QDateTime &knownModified,
+                              const QSize &declaredSize)
 {
     m_lastPath = path;
     m_lastImage = image;
+    m_lastDeclaredSize = declaredSize;
     m_lastKnownBytes = knownBytes;
     m_lastKnownModified = knownModified;
     m_contentPending = true;
@@ -517,6 +519,7 @@ void MetadataPanel::ensureContent()
         return;
     }
     const QImage &image = m_lastImage;
+    const QSize declaredSize = m_lastDeclaredSize;
     const qint64 knownBytes = m_lastKnownBytes;
     const QDateTime &knownModified = m_lastKnownModified;
     const QFileInfo info(path);
@@ -550,9 +553,10 @@ void MetadataPanel::ensureContent()
     } else {
         colorSpaceText = QStringLiteral("sRGB");  // 无 ICC 时按 sRGB 解释
     }
+    const QSize imageSize = declaredSize.isValid() ? declaredSize : image.size();
     QString imageInfo = image.isNull()
         ? tr("未知")
-        : tr("%1 × %2 (%3, %4)").arg(image.width()).arg(image.height())
+        : tr("%1 × %2 (%3, %4)").arg(imageSize.width()).arg(imageSize.height())
               .arg(info.suffix().toUpper(), colorSpaceText);
     fileRows.append({ tr("图片信息"), imageInfo });
 
