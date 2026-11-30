@@ -7,8 +7,10 @@
 #include <libraw/libraw.h>
 #endif
 
+#include <QBuffer>
 #include <QByteArray>
 #include <QFileInfo>
+#include <QImageReader>
 #include <QStringList>
 
 #include <climits>
@@ -115,22 +117,52 @@ QImage toneMap16ToRgb888(const ushort *src, int w, int h, int srcChannels)
     return img;
 }
 
+int rawProgressCallback(void *data, enum LibRaw_progress, int, int)
+{
+    const auto *fn = static_cast<const std::function<bool()> *>(data);
+    return (fn && *fn && (*fn)()) ? 1 : 0;
+}
+
 } // namespace
 
-QImage loadRawImage(const QString &path, QString *errorOut, bool toneMapSdr)
+QImage loadRawImage(const QString &path, QString *errorOut, bool toneMapSdr,
+                    const std::function<bool()> &isCancelled)
 {
+    if (isCancelled && isCancelled()) {
+        return QImage();
+    }
     LibRaw raw;
+    // 强制使用机身白平衡（As-Shot WB）与 sRGB 输出色彩空间：LibRaw 默认
+    // use_camera_wb=0 会退回传感器日光矩阵，导致富士 RAF 等机种严重偏绿/偏色，
+    // 且全图落地时与内嵌缩略图发生明显色差跳变。
+    raw.imgdata.params.use_camera_wb = 1;
+    raw.imgdata.params.use_auto_wb = 0;
+    raw.imgdata.params.output_color = 1;
+    if (isCancelled) {
+        raw.set_progress_handler(rawProgressCallback,
+                                 const_cast<std::function<bool()> *>(&isCancelled));
+    }
     if (openRawFile(raw, path) != LIBRAW_SUCCESS) {
-        if (errorOut) *errorOut = QCoreApplication::translate("RawImageLoader", "libraw 打开失败");
+        if (errorOut && !(isCancelled && isCancelled())) {
+            *errorOut = QCoreApplication::translate("RawImageLoader", "libraw 打开失败");
+        }
         return QImage();
     }
     if (raw.unpack() != LIBRAW_SUCCESS) {
-        if (errorOut) *errorOut = QCoreApplication::translate("RawImageLoader", "libraw 解包失败");
+        if (errorOut && !(isCancelled && isCancelled())) {
+            *errorOut = QCoreApplication::translate("RawImageLoader", "libraw 解包失败");
+        }
         raw.recycle();
         return QImage();
     }
     if (raw.dcraw_process() != LIBRAW_SUCCESS) {
-        if (errorOut) *errorOut = QCoreApplication::translate("RawImageLoader", "libraw 处理失败");
+        if (errorOut && !(isCancelled && isCancelled())) {
+            *errorOut = QCoreApplication::translate("RawImageLoader", "libraw 处理失败");
+        }
+        raw.recycle();
+        return QImage();
+    }
+    if (isCancelled && isCancelled()) {
         raw.recycle();
         return QImage();
     }
@@ -205,7 +237,8 @@ QImage loadRawImage(const QString &path, QString *errorOut, bool toneMapSdr)
     return img;
 }
 #else
-QImage loadRawImage(const QString &, QString *errorOut, bool)
+QImage loadRawImage(const QString &, QString *errorOut, bool,
+                    const std::function<bool()> &)
 {
     if (errorOut) *errorOut = QCoreApplication::translate("RawImageLoader", "当前构建未启用 libraw，无法解码 RAW");
     return QImage();
@@ -254,8 +287,18 @@ QImage loadRawThumbnail(const QString &path)
             if (err == LIBRAW_SUCCESS) {
                 if (thumb->type == LIBRAW_IMAGE_JPEG) {
                     if (thumb->data_size > 0 && thumb->data_size <= quint32(INT_MAX)) {
-                        img.loadFromData(reinterpret_cast<const uchar *>(thumb->data),
-                                         static_cast<int>(thumb->data_size), "JPG");
+                        QByteArray jpegBytes = QByteArray::fromRawData(
+                            reinterpret_cast<const char *>(thumb->data),
+                            static_cast<int>(thumb->data_size));
+                        QBuffer buf(&jpegBytes);
+                        buf.open(QIODevice::ReadOnly);
+                        QImageReader reader(&buf, "jpg");
+                        reader.setAutoTransform(true);
+                        img = reader.read();
+                        if (img.isNull()) {
+                            img.loadFromData(reinterpret_cast<const uchar *>(thumb->data),
+                                             static_cast<int>(thumb->data_size), "JPG");
+                        }
                     }
                 } else if (thumb->type == LIBRAW_IMAGE_BITMAP) {
                     img = thumbBitmapToQImage(thumb);

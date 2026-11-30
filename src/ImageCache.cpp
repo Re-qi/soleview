@@ -265,6 +265,7 @@ void ImageCache::requestFull(const QString &path, const QSize &previewSize, bool
 {
     m_previewSize = previewSize;
     m_lastRequestedPath = path;
+    m_previewSeq.fetch_add(1, std::memory_order_acq_rel);
     // #40：启动预解码结果只在「图源 + 选项」全一致时才收；收下后直接进缓存，
     // 下面的命中路径照常走，不会出现第二次全量解码，也不改变上屏时序。
     if (!cacheFresh(path)) {
@@ -333,6 +334,16 @@ void ImageCache::requestFull(const QString &path, const QSize &previewSize, bool
             m_queue.push(path, true, ++m_queueOrder);
         }
         return;
+    }
+    // S1.5 视口档顺序翻页：最新目标永远优先。若前一张全量/预读还在跑，或待解队列里
+    // 已有积压，立即清队并推进代次作废旧全图任务——否则 previewSafe 会变 false，
+    // 后续所有图被迫退回全量队列并触发 8 张 FIFO 惯性补播，停手后仍在加载旧图。
+    if (deferFull) {
+        m_queue.clear();
+        m_deferredFull.clear();
+        if (hasCurrentGenWork()) {
+            bumpGeneration();
+        }
     }
     const bool busy = hasCurrentGenWork() || !m_queue.isEmpty();
     if (fresh && !busy) {
@@ -657,11 +668,14 @@ bool ImageCache::startPreviewDecode(const QString &path, const QSize &previewSiz
         return true;   // 同代次已有预览在飞：调用方可以安全地只等它
     }
     m_previewInFlight.insert(path, generation);
+    const quint64 previewSeq = m_previewSeq.load(std::memory_order_acquire);
 
-    QtConcurrent::run(&m_previewPool, [this, path, previewSize, generation, cancel,
+    QtConcurrent::run(&m_previewPool, [this, path, previewSize, generation, previewSeq, cancel,
                                        rawThumb]() {
-        const auto stale = [this, generation, cancel]() {
-            return cancel->load() || generation != m_generation.load();
+        const auto stale = [this, generation, previewSeq, cancel]() {
+            return cancel->load()
+                || generation != m_generation.load()
+                || previewSeq != m_previewSeq.load(std::memory_order_acquire);
         };
         QImage img;
         if (ArchiveStore::isEntryPath(path)) {
@@ -1015,7 +1029,12 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
         // 「不打开 RAW」时 requestFull 已拦截，这里是并发/在飞任务的兜底。
         if (rawFile && !noRaw) {
             QString rawErr;
-            rawImg = loadRawImage(path, &rawErr, hdrTonemap);
+            rawImg = loadRawImage(path, &rawErr, hdrTonemap,
+                                  [&stillCurrent]() { return !stillCurrent(); });
+            if (!stillCurrent()) {
+                abandon();
+                return;
+            }
             if (rawImg.isNull() && !rawErr.isEmpty())
                 readerError = rawErr;   // RAW 自己的失败原因比一句「无法解码」有用
         }
@@ -1091,6 +1110,7 @@ void ImageCache::cancelPending()
     // 进入新代次：在飞任务收到取消令牌后会在下一个检查点放弃剩余重活；即使
     // loader 内部停不下来，结果到达时也会因代次不符只入缓存不上屏（A→B→A 往返
     // 靠代次区分「哪一代的 A」）。
+    m_previewSeq.fetch_add(1, std::memory_order_acq_rel);
     bumpGeneration();
     m_queue.clear();
     // 旧页面的邻居预读在新位置已经没意义：待预读清掉
@@ -1381,6 +1401,7 @@ void ImageCache::clear()
 
 void ImageCache::clearFull()
 {
+    m_previewSeq.fetch_add(1, std::memory_order_acq_rel);
     m_fullInFlight.clear();
     bumpGeneration();   // 已清掉的任务即使回来也不再被认作当前结果
     m_fullCache.clear();

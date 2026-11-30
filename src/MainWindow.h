@@ -265,6 +265,7 @@ private slots:
     // 背景重铺当前帧并走统一渲染管线，缩放/平移保持不动。
     void redrawGifBackdrop();
     // 异步加载
+    void loadPageStep(const QString &path);
     void onFullReady(const QString &path, const QImage &image, bool preview);
     // 拖动滑杆跟手预览（只换画布与标题，索引/元数据等松手后由 jumpTo 走全图）
     void onDragPreviewReady(const QString &path, const QImage &image);
@@ -740,6 +741,7 @@ private:
     // S1.5 视口档：当前画布上是「预览档」而非全量的路径；空 = 已是全量。
     QString m_previewOnlyPath;
     QSize m_lastPreviewSize;   // 最近一次 loadAsync 的视口目标尺寸（升清时复用）
+    QElapsedTimer m_seqNavClock;   // 关闭 S1.5 时的连续翻页节奏统计（高频连按转抢占）
     QTimer *m_loadWaitTimer = nullptr;   // 200ms 未出画面 → 页码旁等待提示
     QLabel *m_loadStatus = nullptr;      // 浮动状态标签（页码旁 / 空状态共用文案）
     QImage m_sourceImage;      // 文件原始像素，不做任何旋转/翻转/效果（「不旋转」的基准）
