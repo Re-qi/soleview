@@ -43,6 +43,7 @@ class QMenu;
 class CtxMenu;
 class QMouseEvent;
 class QResizeEvent;
+class QShowEvent;
 class QKeyEvent;
 class QGraphicsOpacityEffect;
 class HudEffect;
@@ -77,6 +78,9 @@ public:
     // 打开文件并按图片尺寸调窗（仅「启动带文件 / 文件→打开」两条路径用；
     // 见 fitWindowToImage()，受设置「根据图片大小调节窗口大小」控制）
     void openFileFitting(const QString &path);
+    // 冷开首绘策略：当前目标是否有「快速视口预览」通道（JPEG/PNG/WebP 等）。
+    // true 时 main() 才在 show() 期间暂停重绘等首帧；其它格式保持原节奏。
+    bool startupPaintDeferralWanted() const { return m_startupFastPreview; }
     // 窗口几何恢复（窗口几何持久化单）：在 main() 的 show() 之前调用。
     // 读 config 的整数键，离屏 clamp 后 setGeometry；最大化态先摆普通态再最大化。
     // 空 ini（无记录）直接返回，保持构造默认——即「无记录=现行为不变」。
@@ -153,6 +157,7 @@ protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
     void contextMenuEvent(QContextMenuEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
+    void showEvent(QShowEvent *event) override;
     void paintEvent(QPaintEvent *event) override;
     bool nativeEvent(const QByteArray &eventType, void *message,
                      qint64 *result) override;
@@ -714,6 +719,12 @@ private:
     // 后主动重扫当前目录，扫描是异步的，文案要等结果回来才算得准张数。
     QString m_dirRefreshNote;
     bool m_loadFailed = false;      // 目标图最终打开失败：状态保留到换图/重试
+    // S0 冷开去阻塞：首图加载期间先不画空状态（它的首帧 paint 会卡住 window.show）。
+    bool m_firstLoadPending = false;
+    bool m_startupFastPreview = false;   // 当前目标支持 ScaledSize 快预览（冷开暂停重绘用）
+    // S1.5 视口档：当前画布上是「预览档」而非全量的路径；空 = 已是全量。
+    QString m_previewOnlyPath;
+    QSize m_lastPreviewSize;   // 最近一次 loadAsync 的视口目标尺寸（升清时复用）
     QTimer *m_loadWaitTimer = nullptr;   // 200ms 未出画面 → 页码旁等待提示
     QLabel *m_loadStatus = nullptr;      // 浮动状态标签（页码旁 / 空状态共用文案）
     QImage m_sourceImage;      // 文件原始像素，不做任何旋转/翻转/效果（「不旋转」的基准）

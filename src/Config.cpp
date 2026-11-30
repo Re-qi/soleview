@@ -581,6 +581,12 @@ bool Config::previewMode() const
     return m_settings.value(QStringLiteral("config/imageproc/preview_mode"), true).toBool();
 }
 
+bool Config::decodeViewportScaled() const
+{
+    // S1.5：默认开启（顺序翻页先视口档）；置 0 回退逐张全量解码。
+    return m_settings.value(QStringLiteral("config/decode/viewport_scaled"), true).toBool();
+}
+
 QString Config::interpolation() const
 {
     const QString v = m_settings.value(QStringLiteral("config/interpolation"),

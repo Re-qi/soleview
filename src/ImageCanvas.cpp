@@ -990,6 +990,11 @@ void ImageCanvas::setPixmapAnimated(const QPixmap &pixmap, int mode, bool fitAft
 
 void ImageCanvas::paintEvent(QPaintEvent *event)
 {
+    // 冷开拆解：画布第一次 paint（可能还没有图片）与「图片 first-paint」分开记。
+    static std::atomic<bool> firstCanvasPaintLogged{false};
+    if (!firstCanvasPaintLogged.exchange(true, std::memory_order_acq_rel)) {
+        PerfProbe::mark(PerfProbe::StartupSequence, "startup-canvas-paint", "");
+    }
     PerfProbe::firstPaint();
     QGraphicsView::paintEvent(event);
     // 边框画在视口 1px 内沿：位置只和视口尺寸有关（与 scene 的缩放/平移无关），

@@ -45,8 +45,10 @@ public:
     // preempt=true：显式跳转（打开/换目录/滑杆落点/缩略图/书签/首尾/快速反向）。
     // 进入新代次并允许在旧任务仍在解码时立刻启动新目标，旧结果只入缓存不上屏。
     // preempt=false：顺序翻页，保持 FIFO 单飞、逐张按序上屏（连按体感不变）。
+    // deferFull=true（S1.5 顺序翻页）：只让预览快车道按视口尺寸出帧，不排全量解码；
+// 停手/放大后由 MainWindow 再以 deferFull=false 请求全分辨率。
     void requestFull(const QString &path, const QSize &previewSize = QSize(),
-                     bool preempt = false);
+                     bool preempt = false, bool deferFull = false);
     // 缩略图优先级（D2-3）：当前可见区域用 Visible，预取/未可见用 Prefetch。
     // 同一 key 已在队列里时，Visible 会把 Prefetch 提前；在飞任务不受影响。
     enum class ThumbPriority { Visible = 0, Prefetch = 1 };
@@ -191,6 +193,8 @@ private:
     std::shared_ptr<std::atomic<bool>> m_cancelToken;
     // 本代次已经发过全量的路径：迟到的预览帧必须丢弃，否则会用低清图盖掉全图。
     QSet<QString> m_fullEmitted;
+    // S1.5：已用视口档预览、尚未请求全量的路径（停手/放大后由 MainWindow 升级）。
+    QSet<QString> m_deferredFull;
     // 预览在飞：路径 → 提交代次。同一路径允许新代次重新提交（快速 A→B→A），
     // 旧预览回来时按代次丢弃，不会把新代次的在飞标记提前清掉。
     QHash<QString, quint64> m_previewInFlight;

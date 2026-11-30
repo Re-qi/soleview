@@ -68,6 +68,7 @@
 #include <QStyleHints>
 #include <cmath>
 #include <QResizeEvent>
+#include <QShowEvent>
 #include <QTextStream>
 #include <QTimer>
 #include <QToolTip>
@@ -640,6 +641,11 @@ MainWindow::MainWindow(QWidget *parent)
         if (m_zoomBadge && !m_currentImage.isNull() && showZoom) {
             refreshZoomBadge(z);
         }
+        // S1.5：放大到 ≥95% 时若屏上还是视口档，立刻补全分辨率（100% 标尺必须逐像素）。
+        if (z >= 0.95 && !m_zoomSaveGuard && m_cache && !m_previewOnlyPath.isEmpty()
+            && m_previewOnlyPath == m_currentPath) {
+            m_cache->requestFull(m_previewOnlyPath, m_lastPreviewSize, false, false);
+        }
         // 底岛缩放胶囊独立显示（与目录进度无关）：文案与下一步语义跟画布真实状态走。
         if (m_control) {
             syncZoomCapsule();
@@ -800,6 +806,12 @@ void MainWindow::applyChromeLayout()
     if (!m_canvas || !m_topBar) {
         return;
     }
+    // 冷开拆解：只记第一次布局（后续 resize 走同一路径，但不在启动关键路径）。
+    static std::atomic<bool> firstLayoutLogged{false};
+    const bool firstLayout = !firstLayoutLogged.exchange(true, std::memory_order_acq_rel);
+    if (firstLayout) {
+        PerfProbe::mark(PerfProbe::StartupSequence, "applychrome-begin", "");
+    }
     const bool full = isFullScreen();
     const int fw = full || m_pictureBorderless ? 0 : 1;
     const int x = fw;
@@ -906,6 +918,9 @@ void MainWindow::applyChromeLayout()
     if (m_loadStatus && m_loadStatus->isVisible())
         positionLoadStatus();   // 页码旁状态标签跟胶囊/窗口几何走
     updateStatusBottomInset();
+    if (firstLayout) {
+        PerfProbe::mark(PerfProbe::StartupSequence, "applychrome-end", "");
+    }
 }
 
 // 画布可视区：21:15 交办——图片客户区上下恒为 0，画布直接通顶通底，
@@ -1779,8 +1794,23 @@ void MainWindow::resizeEvent(QResizeEvent *event)
     placeNameOverlay();   // 浮层按视口顶部居中，窗口尺寸一变就重新摆
 }
 
+void MainWindow::showEvent(QShowEvent *event)
+{
+    // 冷开拆解：showEvent 在 QWidget::show() 内部触发；用它区分 show 的耗时
+    // 是在 showEvent 里，还是在之后的首轮 polish/layout/child-show。
+    PerfProbe::mark(PerfProbe::StartupSequence, "mainwindow-showevent-begin", "");
+    QMainWindow::showEvent(event);
+    PerfProbe::mark(PerfProbe::StartupSequence, "mainwindow-showevent-end", "");
+}
+
 void MainWindow::paintEvent(QPaintEvent *event)
 {
+    // 冷开拆解：主窗口第一次 paint 相对 startup-before-show 的位置，用来区分
+    // 「窗口 show/layout 本身慢」还是「首次绘制慢」。
+    static std::atomic<bool> firstPaintLogged{false};
+    if (!firstPaintLogged.exchange(true, std::memory_order_acq_rel)) {
+        PerfProbe::mark(PerfProbe::StartupSequence, "startup-window-paint", "");
+    }
     QMainWindow::paintEvent(event);
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing, true);
@@ -4066,6 +4096,13 @@ void MainWindow::openFile(const QString &path, bool transient)
     }
     const QString canonical = fi.absoluteFilePath();
 
+    // 冷开去阻塞：首图加载期间不画空状态。EmptyState 的首帧 paint 实测 164 ms，
+    // 且发生在 QWidget::show() 内部，会把 decode 回调与首帧一起推后。
+    if (m_currentImage.isNull() && m_emptyState) {
+        m_firstLoadPending = true;
+        m_emptyState->hide();
+    }
+
     // D1-4：切目录时回收上一目录缓存——整路清拖动预览、定向淘汰旧目录全图条目，
     // 旧图不再长期占全图字节预算，新图反复解码的概率下降。
     // 上一张在压缩包内时按「整包」淘汰：包内条目（包路径/条目名）不属于任何磁盘
@@ -4139,11 +4176,16 @@ void MainWindow::openFile(const QString &path, bool transient)
         if (gen != m_openGeneration) {
             return;
         }
+        // 冷开拆解：本回调被 GUI 事件队列排到什么时候，决定 open→decode-start
+        // 的等待归谁（window.show / 前一个回调）。
+        PerfProbe::mark(PerfProbe::currentSeq(), "index-callback-begin", "file");
         const bool ok = m_dir->applyIndex(idx);
         PerfProbe::mark(PerfProbe::currentSeq(), "index-ready", "");
         m_browser->setFiles(m_dir->files(), m_dir->index());
+        PerfProbe::mark(PerfProbe::currentSeq(), "browser-set-done", "");
         if (m_overview) {
             m_overview->setFiles(m_dir->files(), m_dir->index());
+            PerfProbe::mark(PerfProbe::currentSeq(), "overview-set-done", "");
         }
         PerfProbe::mark(PerfProbe::currentSeq(), "filmstrip-set", "");
         if (ok) {
@@ -4277,6 +4319,11 @@ void MainWindow::openArchive(const QString &archivePath, bool transient)
         return;
     }
     const QString canonical = fi.absoluteFilePath();
+    // 冷开去阻塞：首图/首包加载期间不画空状态（同 openFile）。
+    if (m_currentImage.isNull() && m_emptyState) {
+        m_firstLoadPending = true;
+        m_emptyState->hide();
+    }
     // D1-4 补：从上一个包/目录切过来时先回收，避免旧包条目长期占全图预算。
     // 打开另一个包时按包路径整包淘汰；上一张是普通文件时按目录淘汰。
     if (!m_currentPath.isEmpty()) {
@@ -4328,11 +4375,14 @@ void MainWindow::openArchive(const QString &archivePath, bool transient)
         }
         // 包已解析成功：登记为当前包，后续解码按它取条目
         ArchiveStore::setActive(canonical);
+        PerfProbe::mark(PerfProbe::currentSeq(), "index-callback-begin", "archive");
         const bool ok = m_dir->applyIndex(idx);
         PerfProbe::mark(PerfProbe::currentSeq(), "index-ready", "");
         m_browser->setFiles(m_dir->files(), m_dir->index());
+        PerfProbe::mark(PerfProbe::currentSeq(), "browser-set-done", "");
         if (m_overview) {
             m_overview->setFiles(m_dir->files(), m_dir->index());
+            PerfProbe::mark(PerfProbe::currentSeq(), "overview-set-done", "");
         }
         PerfProbe::mark(PerfProbe::currentSeq(), "filmstrip-set", "");
         if (!ok) {
@@ -4380,6 +4430,25 @@ void MainWindow::loadAsync(const QString &path, bool preempt)
     m_hdrRefreshPath.clear();
     m_currentPath = path;
     m_frames->clear();
+    // 冷开首绘策略：只信 JPEG/PNG/WebP 这类 ScaledSize 稳定可用的格式；
+    // TIFF 等虽可能报支持，实际常退回整图解码（预览空帧），若也暂停重绘
+    // 就会多等一次铬件首绘。HDR/EXR/RAW/PSD/SVG/HEIC/压缩包一律保持原节奏。
+    m_startupFastPreview = false;
+    const QString startupSuffix = QFileInfo(path).suffix().toLower();
+    const bool fastSuffix = startupSuffix == QLatin1String("jpg")
+                            || startupSuffix == QLatin1String("jpeg")
+                            || startupSuffix == QLatin1String("png")
+                            || startupSuffix == QLatin1String("webp");
+    if (fastSuffix && !ArchiveStore::isEntryPath(path) && !ArchiveStore::isArchiveFile(path)
+        && !isRawFilePath(path) && !ExtraImageLoader::isExtraPath(path)
+        && !PsdLoader::isPsdPath(path) && !SvgLoader::isSvgPath(path)
+        && !isHeifPath(path)) {
+        QImageReader probe(path);
+        const QSize probeSize = probe.size();
+        m_startupFastPreview = probeSize.isValid() && probeSize.width() > 0
+                               && probeSize.height() > 0
+                               && probe.supportsOption(QImageIOHandler::ScaledSize);
+    }
     // 切换目标即收起旧播放栏、清零旧帧状态；新图 showImage 时再按新图重置。
     syncPlayBarState();
     // 探针：记录「输入时刻」与目标文件名（mode 由 burst 命令设置，默认 load）。
@@ -4396,7 +4465,11 @@ void MainWindow::loadAsync(const QString &path, bool preempt)
             previewSize = m_canvas->viewport()->size();
         }
     }
-    m_cache->requestFull(path, previewSize, preempt);
+    m_lastPreviewSize = previewSize;
+    // S1.5：顺序翻页（preempt=false）先只出视口档预览，不排全量；停手 260ms
+    // 或切 100%/放大后由 showImage/zoomChanged 再请求全分辨率。显式跳转仍全量。
+    const bool deferFull = !preempt && Config::instance().decodeViewportScaled();
+    m_cache->requestFull(path, previewSize, preempt, deferFull);
     if (m_preloadTimer) {
         m_preloadTimer->start();   // 又有输入：空闲预读重新计时
     }
@@ -4888,6 +4961,9 @@ void MainWindow::onLoadFailed(const QString &path, const QString &error,
 
     // 失败文案统一落到既有持久提示（空状态 / 页码旁浮标签），不加新控件。
     auto showFailure = [this](const QString &text) {
+        if (!updatesEnabled()) {
+            setUpdatesEnabled(true);   // 冷开失败：把暂停的首绘放出来
+        }
         m_loadFailed = true;
         m_lastFailureText = text;   // 验收探针读真实上屏文案，不去猜
         hideLoadStatus();
@@ -4896,7 +4972,10 @@ void MainWindow::onLoadFailed(const QString &path, const QString &error,
         syncPlayBarState();
         applyChromeLayout();
         if (m_currentImage.isNull()) {
+            m_firstLoadPending = false;   // 失败要重新露出空状态与原因
             if (m_emptyState) {
+                m_emptyState->setVisible(true);
+                m_emptyState->raise();
                 m_emptyState->setStatus(text, true);
                 m_emptyState->update();
             }
@@ -5079,6 +5158,10 @@ void MainWindow::positionLoadStatus()
 
 void MainWindow::showImage(const QImage &image, const QString &path, bool preview)
 {
+    // 冷开去阻塞：show() 期间暂停了重绘（见 main.cpp），首帧到达先把整窗放出来。
+    if (!updatesEnabled()) {
+        setUpdatesEnabled(true);
+    }
     m_topBar->setLayerButtonVisible(PsdLoader::isPsdPath(path));
     m_topBar->setLayerState(path == m_psdPath && m_psdDoc.valid(),
                             path == m_psdPath && m_layerPanel->isVisible() && !m_layerPanel->isClosing());
@@ -5101,6 +5184,20 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
         m_canvas->setPixmap(QPixmap::fromImage(image));
         setWindowTitle(ArchiveStore::displayName(path) + QStringLiteral(" - SoleView"));
         m_topBar->setTitle(ArchiveStore::displayName(path));
+        m_previewOnlyPath = path;
+        if (m_emptyState) {
+            m_emptyState->hide();
+        }
+        // S1.5 升清：停手 260ms 仍是这张，就把全分辨率补上；连续翻页时
+        // m_currentPath 已经变了，直接作废（不产生多余的全量解码）。
+        const QString upgradePath = path;
+        QTimer::singleShot(260, this, [this, upgradePath]() {
+            if (!m_cache || upgradePath != m_currentPath
+                || m_previewOnlyPath != upgradePath) {
+                return;
+            }
+            m_cache->requestFull(upgradePath, m_lastPreviewSize, false, false);
+        });
         m_zoomSaveGuard = false;
         return;
     }
@@ -5112,6 +5209,11 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
     // 的图原样直通，普通截图的像素不受影响。
     // 成功上屏即清空上一次的失败记录，loadreport 才不会被旧错误污染。
     m_lastLoadError.clear();
+    // 全量帧到达：视口档标记清掉，空状态抑制也结束（后续换图恢复常规逻辑）。
+    if (path == m_previewOnlyPath) {
+        m_previewOnlyPath.clear();
+    }
+    m_firstLoadPending = false;
     const bool hdrRefresh = path == m_hdrRefreshPath && path == m_displayedPath;
     if (path == m_hdrRefreshPath) {
         m_hdrRefreshPath.clear();
@@ -5531,7 +5633,7 @@ void MainWindow::applyWindowSizeLock()
 
 void MainWindow::updateCanvasLogo()
 {
-    const bool empty = m_currentImage.isNull();
+    const bool empty = m_currentImage.isNull() && !m_firstLoadPending;
     if (empty && m_pictureBorderless) {
         leavePictureBorderless();
         return;
@@ -5742,6 +5844,11 @@ void MainWindow::syncOverviewZoomCapsule()
 // 缩放维度统一入口：0=原始 1=适合窗口 2=适合宽度。只改缩放，不动双页。
 void MainWindow::setZoomMode(int mode)
 {
+    // S1.5：切 100%（mode=0）时，若屏上还是视口档，立刻补全分辨率。
+    if (mode == 0 && m_cache && !m_previewOnlyPath.isEmpty()
+        && m_previewOnlyPath == m_currentPath) {
+        m_cache->requestFull(m_previewOnlyPath, m_lastPreviewSize, false, false);
+    }
     m_zoomMode = mode;
     applyCurrentZoom();
     syncViewModeActions();
