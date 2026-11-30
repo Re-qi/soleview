@@ -696,6 +696,9 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
                                  quint64 generation)
 {
     // 本车道只解全量；预览快帧由独立预览池先发（D2-1），这里不再重复解一遍。
+    // S0：序号必须在 GUI 线程入口捕获一次带进 worker。连翻时 worker 里再读
+    // currentSeq() 会拿到后一张的号，CSV 里各阶段就会串到别的图上。
+    const int seq = PerfProbe::currentSeq();
     const bool noRaw = Config::instance().noRawLoad();
     const bool hdrTonemap = Config::instance().hdrTonemap();
     const auto cancel = m_cancelToken;
@@ -705,11 +708,11 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
     const float hdrEv = m_hdrEv;
     m_fullInFlight.insert(path, generation);
     QtConcurrent::run(&m_decodePool, [this, path, previewSize, generation, noRaw,
-                                      hdrTonemap, imageIcc, hdrEv, cancel]() {
+                                      hdrTonemap, imageIcc, hdrEv, cancel, seq]() {
         // 后台帧准备：与基线主线程旧路径同一操作、同一顺序（先 toneMap 再 ICC→sRGB）。
         const DisplayFrame::PrepareOptions frameOpt{imageIcc, hdrTonemap};
-        auto prepareFrame = [&frameOpt](const QImage &im) {
-            return DisplayFrame::prepare(im, frameOpt);
+        auto prepareFrame = [&frameOpt, seq](const QImage &im) {
+            return DisplayFrame::prepare(im, frameOpt, seq);
         };
         // D1-5 / D2-2：取消令牌 + 代次双判。令牌在换代时立刻置真，worker 在进入
         // 每一道重活之前先看它：已被作废的任务不再继续解码与后处理，结果回主线程
@@ -717,8 +720,9 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
         const auto stillCurrent = [this, generation, cancel]() {
             return !cancel->load() && generation == m_generation.load();
         };
-        const auto abandon = [this, path, generation]() {
-            QMetaObject::invokeMethod(this, [this, path, generation]() {
+        const auto abandon = [this, path, generation, seq]() {
+            QMetaObject::invokeMethod(this, [this, path, generation, seq]() {
+                PerfProbe::mark(seq, "decode-full", "abandoned");
                 finishFullDecode(path, QImage(), generation, QString(),
                                  LoadErrorCategory::None);
             }, Qt::QueuedConnection);
@@ -728,7 +732,15 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
         // BMP 已知残留（BUG-20261127-03 选 A）：Qt BMP 插件在 20000² 及以上连
         // 文件头都不认，reader.size() 返回 -1×-1，会落到「文件损坏」文案。这里自己
         // 读 BITMAPINFOHEADER 判尺寸：超限就报「图片过大」，不去解码。
-        QSize probeSize = QImageReader(path).size();
+        // S0：探测只做一次。旧代码在下面内层又写了一次
+        //   const QSize probeSize = QImageReader(path).size();
+        // 把这里 BMP 手工读到的尺寸遮蔽掉，超大 BMP 因此绕过 estimateMemory 预检，
+        // 白做一次头部探测还可能把「图片过大」误判成「文件损坏」。
+        QSize probeSize;
+        {
+            QImageReader probeReader(path);
+            probeSize = probeReader.size();
+        }
         if (!probeSize.isValid()) {
             const QString suffix = QFileInfo(path).suffix().toLower();
             if (suffix == QLatin1String("bmp") || suffix == QLatin1String("dib")) {
@@ -751,25 +763,35 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
                 }
             }
         }
+        // 探测段（含 BMP 手工读头）到此结束；detail 记下探测尺寸，便于基线核对。
+        {
+            const QByteArray probeDetail =
+                probeSize.isValid()
+                    ? QStringLiteral("%1x%2").arg(probeSize.width()).arg(probeSize.height()).toUtf8()
+                    : QByteArrayLiteral("invalid");
+            PerfProbe::mark(seq, "probe-done", probeDetail.constData());
+        }
         // GB 级大图「不卡死」兜底：解码前按可用物理内存预检。Windows 允许超量提交，
         // 申请成功后会疯狂换页把界面冻住——放不下就直接失败，绝不去申请。
-        {
-        // BMP 探到的尺寸若已超门限，直接走 TooLarge（文案由 UI 统一给），不去解码。
+        // 预检必须使用上面这一次探测到的尺寸（含 BMP 手工头），不得重新探测覆盖。
         if (probeSize.isValid() && DecodeLimits::exceeds(probeSize)) {
-            QMetaObject::invokeMethod(this, [this, path, generation]() {
+            // BMP 探到的尺寸若已超门限，直接走 TooLarge（文案由 UI 统一给），不去解码。
+            QMetaObject::invokeMethod(this, [this, path, generation, seq]() {
+                PerfProbe::mark(seq, "decode-full", "too-large");
                 finishFullDecode(path, QImage(), generation, QString(),
                                  LoadErrorCategory::TooLarge);
             }, Qt::QueuedConnection);
             return;
         }
-            const QSize probeSize = QImageReader(path).size();
+        {
             const auto est = DecodeLimits::estimateMemory(probeSize);
             if (est.short_) {
                 const QString msg = QCoreApplication::translate(
                     "ImageCache", "图片约需 %1 GB 内存，当前可用 %2 GB，已跳过解码")
                     .arg(est.needBytes / double(1 << 30), 0, 'f', 1)
                     .arg(est.availBytes / double(1 << 30), 0, 'f', 1);
-                QMetaObject::invokeMethod(this, [this, path, msg, generation]() {
+                QMetaObject::invokeMethod(this, [this, path, msg, generation, seq]() {
+                    PerfProbe::mark(seq, "decode-full", "short-memory");
                     finishFullDecode(path, QImage(), generation, msg,
                                      LoadErrorCategory::None);
                 }, Qt::QueuedConnection);
@@ -786,7 +808,9 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
                     abandon();
                     return;
                 }
-                QMetaObject::invokeMethod(this, [this, path, bootImg, generation]() {
+                PerfProbe::mark(seq, "read-decode-done", "boot-reuse");
+                QMetaObject::invokeMethod(this, [this, path, bootImg, generation, seq]() {
+                    PerfProbe::mark(seq, "decode-full", "boot-reuse");
                     finishFullDecode(path, bootImg, generation, QString(),
                                      LoadErrorCategory::None);
                 }, Qt::QueuedConnection);
@@ -802,9 +826,13 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
             }
             QString entryError;
             LoadErrorCategory entryCategory = LoadErrorCategory::None;
-            const QImage img = prepareFrame(ArchiveStore::decode(path, QSize(), &entryError, &entryCategory));
+            const QImage decoded =
+                ArchiveStore::decode(path, QSize(), &entryError, &entryCategory);
+            PerfProbe::mark(seq, "read-decode-done", "archive");
+            const QImage img = prepareFrame(decoded);
             QMetaObject::invokeMethod(this, [this, path, img, entryError, entryCategory,
-                                             generation]() {
+                                             generation, seq]() {
+                PerfProbe::mark(seq, "decode-full", "archive");
                 finishFullDecode(path, img, generation, entryError, entryCategory);
             }, Qt::QueuedConnection);
             return;
@@ -817,11 +845,13 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
                 return;
             }
             const PsdDocument psdDoc = PsdLoader::load(path, false);
+            PerfProbe::mark(seq, "read-decode-done", "psd");
             const QImage img = prepareFrame(psdDoc.composite);
             const QString err = psdDoc.error;   // 例如「ZIP 压缩的 PSD 暂不支持」
             // 类别由 PsdLoader 判定（含 PSD 专属的 NoCompatPreview），UI 只取文案
             const LoadErrorCategory cat = psdDoc.errorCategory;
-            QMetaObject::invokeMethod(this, [this, path, img, err, cat, generation]() {
+            QMetaObject::invokeMethod(this, [this, path, img, err, cat, generation, seq]() {
+                PerfProbe::mark(seq, "decode-full", "psd");
                 finishFullDecode(path, img, generation, err, cat);
             }, Qt::QueuedConnection);
             return;
@@ -837,8 +867,11 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
             }
             QString svgErr;
             LoadErrorCategory svgCat = LoadErrorCategory::None;
-            const QImage img = prepareFrame(SvgLoader::render(path, previewSize, true, &svgErr, &svgCat));
-            QMetaObject::invokeMethod(this, [this, path, img, svgErr, svgCat, generation]() {
+            const QImage decoded = SvgLoader::render(path, previewSize, true, &svgErr, &svgCat);
+            PerfProbe::mark(seq, "read-decode-done", "svg");
+            const QImage img = prepareFrame(decoded);
+            QMetaObject::invokeMethod(this, [this, path, img, svgErr, svgCat, generation, seq]() {
+                PerfProbe::mark(seq, "decode-full", "svg");
                 finishFullDecode(path, img, generation, svgErr, svgCat);
             }, Qt::QueuedConnection);
             return;
@@ -852,8 +885,12 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
             }
             QString extraErr;
             LoadErrorCategory extraCat = LoadErrorCategory::None;
-            const QImage img = prepareFrame(ExtraImageLoader::load(path, previewSize, &extraErr, &extraCat, hdrTonemap, hdrEv));
-            QMetaObject::invokeMethod(this, [this, path, img, extraErr, extraCat, generation]() {
+            const QImage decoded = ExtraImageLoader::load(path, previewSize, &extraErr,
+                                                          &extraCat, hdrTonemap, hdrEv);
+            PerfProbe::mark(seq, "read-decode-done", "extra");
+            const QImage img = prepareFrame(decoded);
+            QMetaObject::invokeMethod(this, [this, path, img, extraErr, extraCat, generation, seq]() {
+                PerfProbe::mark(seq, "decode-full", "extra");
                 finishFullDecode(path, img, generation, extraErr, extraCat);
             }, Qt::QueuedConnection);
             return;
@@ -868,10 +905,11 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
             }
             QString heifErr;
             const QImage decoded = loadHeifImage(path, &heifErr, hdrTonemap);
+            PerfProbe::mark(seq, "read-decode-done", "heif");
             // >8bit 的 tone map / 抖动已在 loader 内完成（它拿得到原始 16bit 平面），
             // 这里只补 ICC→sRGB，传 false 避免二次映射。
             const DisplayFrame::PrepareOptions heifOpt{imageIcc, false};
-            const QImage img = DisplayFrame::prepare(decoded, heifOpt);
+            const QImage img = DisplayFrame::prepare(decoded, heifOpt, seq);
             LoadErrorCategory heifCat = LoadErrorCategory::None;
             if (decoded.isNull()) {
                 heifCat = heifDecodingAvailable() ? LoadErrorCategory::Corrupt
@@ -880,7 +918,8 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
                     heifErr = QCoreApplication::translate("ImageCache", "HEIC/AVIF 解码失败");
                 }
             }
-            QMetaObject::invokeMethod(this, [this, path, img, heifErr, heifCat, generation]() {
+            QMetaObject::invokeMethod(this, [this, path, img, heifErr, heifCat, generation, seq]() {
+                PerfProbe::mark(seq, "decode-full", "heif");
                 finishFullDecode(path, img, generation, heifErr, heifCat);
             }, Qt::QueuedConnection);
             return;
@@ -891,7 +930,8 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
         // libraw，结果开关打开仍然上屏，等于没关。这里不给任何解码路径留口子，
         // 直接按失败回主线程 → onLoadFailed 给「已在设置中禁用 RAW 解码」。
         if (rawFile && noRaw) {
-            QMetaObject::invokeMethod(this, [this, path, generation]() {
+            QMetaObject::invokeMethod(this, [this, path, generation, seq]() {
+                PerfProbe::mark(seq, "decode-full", "raw-disabled");
                 finishFullDecode(path, QImage(), generation, QString(),
                                  LoadErrorCategory::None);
             }, Qt::QueuedConnection);
@@ -948,9 +988,12 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
         }
         // 全图解码完成：后台一次性做完 ICC→sRGB / tone map，就绪帧再回主线程。
         // libheif 已在解码层做过 tone map / 抖动，只补 ICC。
-        const QImage img = viaHeif ? DisplayFrame::prepare(rawImg, {imageIcc, false})
+        PerfProbe::mark(seq, "read-decode-done",
+                        rawFile ? "raw" : (viaHeif ? "heif-sniff" : "qimagereader"));
+        const QImage img = viaHeif ? DisplayFrame::prepare(rawImg, {imageIcc, false}, seq)
                                    : prepareFrame(rawImg);
-        QMetaObject::invokeMethod(this, [this, path, img, readerError, loadCategory, generation]() {
+        QMetaObject::invokeMethod(this, [this, path, img, readerError, loadCategory, generation, seq]() {
+            PerfProbe::mark(seq, "decode-full", "");
             finishFullDecode(path, img, generation, readerError, loadCategory);
         }, Qt::QueuedConnection);
     });
@@ -976,7 +1019,8 @@ void ImageCache::finishFullDecode(const QString &path, const QImage &img,
         return;
     }
     m_fullInFlight.remove(path);
-    PerfProbe::mark(PerfProbe::currentSeq(), "decode-full", "");
+    // decode-full 由调用方在回调 lambda 里用捕获的 seq 记录：本函数拿不到序号，
+    // 用 currentSeq() 在连翻时会把「上一张解完」记到刚打开的下一张头上。
     // 唯一的上屏判据：结果仍属于当前代次。显式跳转在 cancelPending 里自增代次，
     // 「跳走后旧图才解完」自然被拦下；不再依赖会被多次跳转互相覆盖的布尔标志。
     const bool stale = (generation != m_generation.load());

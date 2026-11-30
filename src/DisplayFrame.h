@@ -29,7 +29,10 @@ struct PrepareOptions {
 QImage legacyPrepare(const QImage &raw, const PrepareOptions &opt);
 
 // 新路径：解码后处理，产出显示就绪帧。后台解码链路调用。
-QImage prepare(const QImage &raw, const PrepareOptions &opt);
+// seq > 0 时在 toneMap 与 ICC 之间/之后各打一条 tonemap-done / icc-done，
+// 序号由 GUI 线程提交任务时捕获传入（worker 不得自行取号）；默认 0 = 不打点，
+// 旧调用点（启动预解码、主线程回退路径）保持零开销。
+QImage prepare(const QImage &raw, const PrepareOptions &opt, int seq = 0);
 
 // 就绪帧缓存键：图源路径 + 文件 mtime + imageIcc + hdrTonemap + 显示器
 // profile 标识。切 ICC/HDR 开关、换屏、profile 更新、文件改动都不会取到错帧。
