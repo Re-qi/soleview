@@ -453,6 +453,14 @@ if(BUILD_TESTING)
     add_test(NAME decodelimits.pure COMMAND soleview-decodelimits-test)
     soleview_reset_integrity_label(soleview-decodelimits-test)
 
+    # S3a 收尾：PyramidEngine 纯逻辑（层级选择/瓦片边界/资格/总览尺寸/LRU），
+    # 不打开 TIFF，只依赖 Qt6::Gui 的 QImage。
+    add_executable(soleview-pyramid-engine-test tests/unit/pyramid_engine_test.cpp)
+    target_include_directories(soleview-pyramid-engine-test PRIVATE src)
+    target_link_libraries(soleview-pyramid-engine-test PRIVATE Qt6::Gui)
+    add_test(NAME pyramid-engine.pure COMMAND soleview-pyramid-engine-test)
+    soleview_reset_integrity_label(soleview-pyramid-engine-test)
+
     # HDR/EXR SDR 预览曲线纯逻辑单测（需求池 I3-2）：不依赖 Qt，只测曝光计量与曲线。
     add_executable(soleview-hdrpreview-test
         tests/unit/hdr_preview_test.cpp

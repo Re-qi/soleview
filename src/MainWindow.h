@@ -587,6 +587,7 @@ private:
     std::shared_ptr<PyramidEngine> m_pyramid;
     QString m_pyramidPath;
     quint64 m_pyramidToken = 0;
+    QString m_iccFallbackPath;   // 带 ICC 的 TIFF：已提示并回退普通解码
     bool pyramidActive() const;
     QSize currentImageLogicalSize() const;
     void startPyramidLoad(const QString &path, const std::shared_ptr<PyramidEngine> &engine);

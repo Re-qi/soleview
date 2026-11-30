@@ -4473,9 +4473,19 @@ void MainWindow::loadAsync(const QString &path, bool preempt)
     // 条带 TIFF、非 TIFF、压缩包条目一律不碰，继续走原有安全路径。
     m_pyramid.reset();
     m_pyramidPath.clear();
+    m_iccFallbackPath.clear();
     if (PyramidEngine::isTiffPath(path) && !ArchiveStore::isEntryPath(path)) {
         QString pyramidError;
         auto engine = PyramidEngine::create(path, &pyramidError);
+        if (engine && engine->info().hasIcc && engine->isEligibleIgnoringIcc()) {
+            // S3a ICC 口径 A：瓦片缓存不烘焙色彩管理，带 ICC 的 TIFF 不接管，
+            // 明确提示后回退原有安全路径（超大图会按原 TooLarge 拒绝）。
+            // 理由：逐块 ICC 会引入缓存键/总览与瓦片色彩不一致，S3a 不冒险半套色彩管理。
+            m_iccFallbackPath = path;
+            m_toast->showMessage(
+                tr("该 TIFF 带 ICC 色彩配置，瓦片模式暂不接管，已按原安全路径解码（保留 ICC 处理）"),
+                Chrome::Toast::Tone::Warning);
+        }
         if (engine && engine->isEligible()) {
             startPyramidLoad(path, engine);
             return;
@@ -4558,6 +4568,11 @@ void MainWindow::startPyramidLoad(const QString &path,
         }
         m_canvas->setPendingTiled(engine, sourceSize);
         showImage(overview, path, false);
+        if (!engine->info().hasReduced) {
+            m_toast->showMessage(
+                tr("该 TIFF 无缩略层，总览为抽样示意；放大可查看原图细节"),
+                Chrome::Toast::Tone::Warning);
+        }
         updateInfoOverlay();
     });
     watcher->setFuture(QtConcurrent::run([engine, seq]() {
@@ -5062,7 +5077,11 @@ void MainWindow::onLoadFailed(const QString &path, const QString &error,
         }
     };
 
-    const QString advice = loadErrorAdvice(category);
+    QString advice = loadErrorAdvice(category);
+    if (m_iccFallbackPath == path && category == LoadErrorCategory::TooLarge) {
+        // ICC 回退后仍超限：把「为什么没走瓦片」和「为什么没整图解码」一起说清。
+        advice = tr("该 TIFF 带 ICC 色彩配置，瓦片模式暂不接管；") + advice;
+    }
 
     // 包内条目：失败原因由 ArchiveStore 给出（加密 / 超限 / CRC / 解码失败），
     // 不再走 libraw / libheif 兜底——它们只接受磁盘文件路径，对虚拟路径必然失败，
@@ -5778,6 +5797,12 @@ void MainWindow::updateInfoOverlay()
     }
     if (!suffix.isEmpty()) {
         parts << suffix;
+    }
+    if (m_pyramid && m_pyramidPath == m_currentPath && !m_pyramid->info().hasReduced) {
+        parts << tr("无缩略层·总览为抽样");
+    }
+    if (!m_iccFallbackPath.isEmpty() && m_iccFallbackPath == m_currentPath) {
+        parts << tr("ICC·已回退安全解码");
     }
     // 多帧文件：信息行追加当前帧 / 总帧。图片序号（1/6）在 setCounter，
     // 帧号（12/48）只进这里，两个计数不能混。

@@ -41,27 +41,7 @@ int TiledImageItem::chooseLevel(qreal viewScale) const
     if (!m_engine) {
         return 0;
     }
-    const auto &levels = m_engine->info().levels;
-    if (levels.isEmpty() || viewScale <= 0.0) {
-        return 0;
-    }
-    // 选「每个层像素最接近 1 个屏幕像素」的一层：100% 必用 L0（不放大），
-    // 缩小到 50% 用 L1、25% 用 L2……避免把 L1 在 100% 下拉成 2× 的糊图。
-    int chosen = 0;
-    qreal bestScore = std::numeric_limits<qreal>::max();
-    for (int i = 0; i < levels.size(); ++i) {
-        const qreal ratio = viewScale * qreal(m_sourceSize.width())
-                            / qreal(levels.at(i).width);
-        if (ratio <= 0.0) {
-            continue;
-        }
-        const qreal score = std::abs(std::log2(ratio));
-        if (score < bestScore - 1e-6) {
-            bestScore = score;
-            chosen = i;
-        }
-    }
-    return chosen;
+    return PyramidMath::chooseLevel(m_engine->info().levels, m_sourceSize.width(), viewScale);
 }
 
 void TiledImageItem::paint(QPainter *painter, const QStyleOptionGraphicsItem *option, QWidget *)
@@ -119,15 +99,11 @@ void TiledImageItem::paint(QPainter *painter, const QStyleOptionGraphicsItem *op
 
     const qreal sx = qreal(m_sourceSize.width()) / qreal(level.width);
     const qreal sy = qreal(m_sourceSize.height()) / qreal(level.height);
-    const QRectF levelRect(exposed.left() / sx, exposed.top() / sy,
-                           exposed.width() / sx, exposed.height() / sy);
-
-    const int tx0 = qMax(0, int(std::floor(levelRect.left() / level.tileW)));
-    const int ty0 = qMax(0, int(std::floor(levelRect.top() / level.tileH)));
-    const int tx1 = qMin((level.width + level.tileW - 1) / level.tileW - 1,
-                         int(std::floor(levelRect.right() / level.tileW)));
-    const int ty1 = qMin((level.height + level.tileH - 1) / level.tileH - 1,
-                         int(std::floor(levelRect.bottom() / level.tileH)));
+    const PyramidMath::TileSpan span = PyramidMath::visibleTileSpan(level, exposed, m_sourceSize);
+    const int tx0 = span.tx0;
+    const int ty0 = span.ty0;
+    const int tx1 = span.tx1;
+    const int ty1 = span.ty1;
 
     int missing = 0;
     int requests = 0;

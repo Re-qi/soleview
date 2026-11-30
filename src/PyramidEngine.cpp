@@ -260,6 +260,13 @@ bool PyramidEngine::scanDirectories()
     m_info.levels = levels;
     m_info.hasReduced = levels.size() > 1;
     m_info.multiPage = topLevelFullPages > 1;
+    m_info.hasIcc = false;
+    for (const PyramidLevel &lv : levels) {
+        if (lv.hasIcc) {
+            m_info.hasIcc = true;
+            break;
+        }
+    }
     m_info.valid = m_info.width > 0 && m_info.height > 0;
     return m_info.valid;
 }
@@ -280,6 +287,13 @@ bool PyramidEngine::readCurrentLevel(PyramidLevel *level) const
     level->height = int(h);
     level->tileW = 0;
     level->tileH = 0;
+    level->hasIcc = false;
+    uint32_t iccCount = 0;
+    void *iccData = nullptr;
+    if (TIFFGetField(m_tif, TIFFTAG_ICCPROFILE, &iccCount, &iccData)
+        && iccCount > 0 && iccData) {
+        level->hasIcc = true;
+    }
     if (TIFFIsTiled(m_tif)) {
         uint32_t tw = 0;
         uint32_t th = 0;
@@ -295,12 +309,12 @@ bool PyramidEngine::readCurrentLevel(PyramidLevel *level) const
 
 bool PyramidEngine::isEligible() const
 {
-    if (!m_info.valid || !m_info.tiled || m_info.levels.isEmpty() || !m_sampleOk
-        || m_info.multiPage) {
-        return false;
-    }
-    const quint64 pixels = quint64(m_info.width) * quint64(m_info.height);
-    return DecodeLimits::exceeds(m_info.size()) || pixels >= kMinPixels;
+    return PyramidMath::isEligibleInfo(m_info, m_sampleOk);
+}
+
+bool PyramidEngine::isEligibleIgnoringIcc() const
+{
+    return PyramidMath::isEligibleInfo(m_info, m_sampleOk, true);
 }
 
 quint64 PyramidEngine::tileKey(int level, int tx, int ty)
@@ -378,10 +392,13 @@ QImage PyramidEngine::buildOverview(int maxDim, int seq) const
         const PyramidLevel &lv = m_info.levels.first();
         const int tilesX = (lv.width + lv.tileW - 1) / lv.tileW;
         const int tilesY = (lv.height + lv.tileH - 1) / lv.tileH;
+        constexpr int kMaxSampleTiles = 100;
         const int gridX = qMin(tilesX, 10);
-        int gridY = qMin(tilesY, qMax(1, qRound(10.0 * double(tilesY) / double(tilesX))));
-        const int outW = qMin(clampDim, 1200);
-        const int outH = qMax(1, qRound(double(outW) * double(lv.height) / double(lv.width)));
+        const int gridY = qMin(tilesY, qMax(1, kMaxSampleTiles / gridX));
+        const QSize outSize = PyramidMath::overviewTargetSize(QSize(lv.width, lv.height),
+                                                              qMin(clampDim, 1200));
+        const int outW = outSize.width();
+        const int outH = outSize.height();
         QImage composed(outW, outH, QImage::Format_RGBA8888);
         composed.fill(Qt::black);
         QPainter painter(&composed);
@@ -463,11 +480,9 @@ QImage PyramidEngine::cachedTile(int level, int tx, int ty)
         return {};
     }
     const quint64 key = tileKey(level, tx, ty);
-    const auto it = m_cache.constFind(key);
-    if (it != m_cache.constEnd()) {
-        m_lru.removeOne(key);
-        m_lru.append(key);
-        return it.value();
+    const QImage cached = m_cache.find(key);
+    if (!cached.isNull()) {
+        return cached;
     }
     requestTile(level, tx, ty);
     return {};
@@ -503,27 +518,11 @@ void PyramidEngine::requestTile(int level, int tx, int ty)
 
 void PyramidEngine::insertTile(quint64 key, const QImage &image)
 {
-    if (image.isNull() || m_cache.contains(key)) {
-        return;
-    }
     constexpr qint64 kCacheLimit = 96LL << 20;   // 96 MB，约 384 块 256² RGBA
-    m_cache.insert(key, image);
-    m_lru.append(key);
-    m_cacheBytes += qint64(image.sizeInBytes());
-    while (m_cacheBytes > kCacheLimit && !m_lru.isEmpty()) {
-        const quint64 old = m_lru.takeFirst();
-        const auto it = m_cache.find(old);
-        if (it == m_cache.end()) {
-            continue;
-        }
-        m_cacheBytes -= qint64(it.value().sizeInBytes());
-        m_cache.erase(it);
-    }
+    m_cache.insert(key, image, kCacheLimit);
 }
 
 void PyramidEngine::clearCache()
 {
     m_cache.clear();
-    m_lru.clear();
-    m_cacheBytes = 0;
 }
