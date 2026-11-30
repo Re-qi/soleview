@@ -1,5 +1,6 @@
 #include "DisplayFrame.h"
 
+#include "PerfProbe.h"
 #include "ToneMap.h"
 
 #include <QColorSpace>
@@ -25,25 +26,29 @@ QImage convertToSrgb(const QImage &img, bool enabled)
 }
 
 // 基线顺序：先 toneMap（高位深 → SDR），再 ICC→sRGB。
-QImage prepareImpl(const QImage &raw, const PrepareOptions &opt)
+// S0 分段打点：seq>0 时在两道后处理之间/之后各记一条，定位「读解码 / 调色」占比。
+QImage prepareImpl(const QImage &raw, const PrepareOptions &opt, int seq)
 {
     if (raw.isNull()) {
         return raw;
     }
     const QImage sdr = opt.hdrTonemap ? ToneMap::toneMapToSdr(raw) : raw;
-    return convertToSrgb(sdr, opt.imageIcc);
+    PerfProbe::mark(seq, "tonemap-done", opt.hdrTonemap ? "on" : "off");
+    const QImage out = convertToSrgb(sdr, opt.imageIcc);
+    PerfProbe::mark(seq, "icc-done", opt.imageIcc ? "on" : "off");
+    return out;
 }
 
 } // namespace
 
 QImage legacyPrepare(const QImage &raw, const PrepareOptions &opt)
 {
-    return prepareImpl(raw, opt);
+    return prepareImpl(raw, opt, 0);
 }
 
-QImage prepare(const QImage &raw, const PrepareOptions &opt)
+QImage prepare(const QImage &raw, const PrepareOptions &opt, int seq)
 {
-    return prepareImpl(raw, opt);
+    return prepareImpl(raw, opt, seq);
 }
 
 QString monitorTag(const QString &screenName, const QRect &geometry,
