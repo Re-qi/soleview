@@ -424,8 +424,7 @@ private:
     // 只走 1 张（封面单独成页），其余跨页仍走 2 张。返回值用于 m_dir->advance()。
     int spreadForwardStep() const;
     int spreadBackwardStep() const;
-    QImage readImageSync(const QString &path) const;   // 同步解码（双页拼图用）
-    void refreshSpread();                    // 按当前索引重新拼接跨页
+    void requestSpreadSecond(const QString &first, const QString &second);
     void composePendingSpread(const QImage &second); // 第二页后台就绪后补拼跨页
     void updateCanvasLogo();
     void updateInfoOverlay();
@@ -588,8 +587,12 @@ private:
     QString m_pyramidPath;
     quint64 m_pyramidToken = 0;
     QString m_iccFallbackPath;   // 带 ICC 的 TIFF：已提示并回退普通解码
+    quint64 m_pyramidProbeToken = 0;
+    QString m_pyramidProbePath;
     bool pyramidActive() const;
     QSize currentImageLogicalSize() const;
+    void startPyramidProbe(const QString &path, const QSize &previewSize, bool preempt,
+                           bool deferFull, quint64 token);
     void startPyramidLoad(const QString &path, const std::shared_ptr<PyramidEngine> &engine);
     DirectoryLoader *m_dir = nullptr;
     MetadataPanel *m_metadata = nullptr;
@@ -717,6 +720,8 @@ private:
     // P0-c：双页第二页后台解码期间，登记等待补拼的第一/第二页路径；代次不符即丢弃。
     QString m_pendingSpreadFirst;
     QString m_pendingSpreadSecond;
+    QSet<QString> m_spreadSinglePages;
+    bool m_displayedPyramid = false;
     // 目录监视（外部增删）：防抖后的后台重扫状态与取证计数。
     bool m_dirRefreshInFlight = false;
     bool m_dirRefreshDirty = false;

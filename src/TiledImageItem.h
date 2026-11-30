@@ -19,12 +19,14 @@ class TiledImageItem : public QGraphicsPixmapItem
 public:
     TiledImageItem(std::shared_ptr<PyramidEngine> engine, const QSize &sourceSize,
                    int perfSeq, QGraphicsItem *parent = nullptr);
+    ~TiledImageItem() override;
 
     QRectF boundingRect() const override;
     void paint(QPainter *painter, const QStyleOptionGraphicsItem *option,
                QWidget *widget) override;
 
     void setOverview(const QImage &overview);
+    void onTileReady(int level);
     QSize sourceSize() const { return m_sourceSize; }
     PyramidEngine *engine() const { return m_engine.get(); }
 

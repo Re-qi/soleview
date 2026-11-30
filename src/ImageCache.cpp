@@ -342,6 +342,7 @@ void ImageCache::requestFull(const QString &path, const QSize &previewSize, bool
         emit fullReady(path, *m_fullCache.object(path), false);
         return;
     }
+    bool previewStarted = false;
     if (!fresh) {
         // D2-1：全量之前先让预览快车道出一张降采样帧。预览只写自己的在飞集合，
         // 不占全量队列；全量先到也没关系，finishPreview 会按 m_fullEmitted 丢弃。
@@ -350,14 +351,15 @@ void ImageCache::requestFull(const QString &path, const QSize &previewSize, bool
         // 旧结果全部作废，可以立刻发预览。
         const bool previewSafe = preempt || (m_queue.isEmpty() && !hasCurrentGenWork());
         if (previewSafe) {
-            startPreviewDecode(path, previewSize, m_generation.load(), m_cancelToken);
+            previewStarted = startPreviewDecode(path, previewSize, m_generation.load(),
+                                               m_cancelToken);
         }
     }
     // S1.5 视口档：顺序翻页只要预览帧，不排全量（每张 17MP 全解是 P90 的主因）。
     // 全量在 MainWindow 停手 250ms / 切 100% / 裁剪时再请求（deferFull=false）。
     m_deferredFull.remove(path);
-    if (deferFull && !fresh && Config::instance().decodeViewportScaled()
-        && previewSize.isValid()) {
+    if (deferFull && !fresh && previewStarted
+        && Config::instance().decodeViewportScaled() && previewSize.isValid()) {
         m_deferredFull.insert(path);
         return;
     }
@@ -631,28 +633,28 @@ bool ImageCache::hasCurrentGenWork() const
     return !m_preloadPath.isEmpty() && m_preloadGeneration == m_generation.load();
 }
 
-void ImageCache::startPreviewDecode(const QString &path, const QSize &previewSize,
+bool ImageCache::startPreviewDecode(const QString &path, const QSize &previewSize,
                                     quint64 generation,
                                     const std::shared_ptr<std::atomic<bool>> &cancel)
 {
     if (path.isEmpty() || !previewSize.isValid() || !cancel) {
-        return;
+        return false;
     }
     // 提交时在 GUI 线程读一次配置（跨线程读 QSettings 不安全），与全量车道同口径。
     const bool previewLive = m_previewLiveKnown.load();
     const bool previewOn = previewLive ? m_previewLiveOn.load()
                                        : Config::instance().previewMode();
     if (!previewOn) {
-        return;
+        return false;
     }
     const bool noRaw = Config::instance().noRawLoad();
     const bool rawThumb = Config::instance().rawThumbnail();
     if (isRawFilePath(path) && (noRaw || !rawThumb)) {
-        return;
+        return false;
     }
     // 同一代次内去重；旧代次的在飞条目允许被新代次覆盖（A→B→A 快速回跳）。
     if (m_previewInFlight.value(path, 0) == generation) {
-        return;
+        return true;   // 同代次已有预览在飞：调用方可以安全地只等它
     }
     m_previewInFlight.insert(path, generation);
 
@@ -687,6 +689,7 @@ void ImageCache::startPreviewDecode(const QString &path, const QSize &previewSiz
             finishPreview(path, img, generation);
         }, Qt::QueuedConnection);
     });
+    return true;
 }
 
 void ImageCache::finishPreview(const QString &path, const QImage &img, quint64 generation)

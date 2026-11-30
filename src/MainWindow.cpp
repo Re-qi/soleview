@@ -101,7 +101,6 @@
 #include "LayerPanel.h"
 #include "ImageEffects.h"
 #include "MetadataPanel.h"
-#include "ToneMap.h"
 #include "DisplayFrame.h"
 #include "RawImageLoader.h"
 #include "RotateLossless.h"
@@ -4117,11 +4116,13 @@ void MainWindow::openFile(const QString &path, bool transient)
                                  || newPath.startsWith(oldArchive + QLatin1Char('/'),
                                                        Qt::CaseInsensitive);
             if (!staying) {
+                m_spreadSinglePages.clear();
                 m_cache->evictArchive(oldArchive);
             }
         } else {
             const QString oldDir = QFileInfo(previousPath).absolutePath();
             if (!oldDir.isEmpty() && oldDir != fi.absolutePath()) {
+                m_spreadSinglePages.clear();
                 m_cache->evictDirectory(oldDir);
             }
         }
@@ -4320,6 +4321,9 @@ void MainWindow::openArchive(const QString &archivePath, bool transient)
         return;
     }
     const QString canonical = fi.absoluteFilePath();
+    if (ArchiveStore::archivePathOf(m_currentPath) != canonical) {
+        m_spreadSinglePages.clear();
+    }
     // 冷开去阻塞：首图/首包加载期间不画空状态（同 openFile）。
     if (m_currentImage.isNull() && m_emptyState) {
         m_firstLoadPending = true;
@@ -4366,6 +4370,11 @@ void MainWindow::openArchive(const QString &archivePath, bool transient)
                                     : idx.archiveError;
             m_loadFailed = true;
             if (m_currentImage.isNull() && m_emptyState) {
+                // 打开空包/全加密包/坏包时，入口处已把空状态隐藏并置 pending；
+                // 这里必须把 pending 清掉并重新露出空状态，否则只剩空白画布。
+                m_firstLoadPending = false;
+                m_emptyState->setVisible(true);
+                m_emptyState->raise();
                 m_emptyState->setStatus(why, true);
                 m_emptyState->update();
             } else {
@@ -4428,6 +4437,15 @@ void MainWindow::jumpTo(const QString &path)
 
 void MainWindow::loadAsync(const QString &path, bool preempt)
 {
+    m_canvas->setTileRequestsEnabled(false);
+    if (!m_pendingSpreadSecond.isEmpty()) {
+        m_cache->cancelPending();
+        m_pendingSpreadFirst.clear();
+        m_pendingSpreadSecond.clear();
+    }
+    // 每次加载都作废上一次的 TIFF 后台探测：探测完成时只认最新路径。
+    const quint64 probeToken = ++m_pyramidProbeToken;
+    m_pyramidProbePath.clear();
     m_hdrRefreshPath.clear();
     m_currentPath = path;
     m_frames->clear();
@@ -4440,7 +4458,10 @@ void MainWindow::loadAsync(const QString &path, bool preempt)
                             || startupSuffix == QLatin1String("jpeg")
                             || startupSuffix == QLatin1String("png")
                             || startupSuffix == QLatin1String("webp");
-    if (fastSuffix && !ArchiveStore::isEntryPath(path) && !ArchiveStore::isArchiveFile(path)
+    // 这次探测只服务 main.cpp 冷开 show() 前的首绘延迟决策；窗口已可见后的每次
+    // 翻页不应再同步打开文件（UNC/OneDrive 上会卡 GUI），故只在首显前跑。
+    if (!isVisible() && fastSuffix && !ArchiveStore::isEntryPath(path)
+        && !ArchiveStore::isArchiveFile(path)
         && !isRawFilePath(path) && !ExtraImageLoader::isExtraPath(path)
         && !PsdLoader::isPsdPath(path) && !SvgLoader::isSvgPath(path)
         && !isHeifPath(path)) {
@@ -4474,26 +4495,15 @@ void MainWindow::loadAsync(const QString &path, bool preempt)
     m_pyramid.reset();
     m_pyramidPath.clear();
     m_iccFallbackPath.clear();
-    if (PyramidEngine::isTiffPath(path) && !ArchiveStore::isEntryPath(path)) {
-        QString pyramidError;
-        auto engine = PyramidEngine::create(path, &pyramidError);
-        if (engine && engine->info().hasIcc && engine->isEligibleIgnoringIcc()) {
-            // S3a ICC 口径 A：瓦片缓存不烘焙色彩管理，带 ICC 的 TIFF 不接管，
-            // 明确提示后回退原有安全路径（超大图会按原 TooLarge 拒绝）。
-            // 理由：逐块 ICC 会引入缓存键/总览与瓦片色彩不一致，S3a 不冒险半套色彩管理。
-            m_iccFallbackPath = path;
-            m_toast->showMessage(
-                tr("该 TIFF 带 ICC 色彩配置，瓦片模式暂不接管，已按原安全路径解码（保留 ICC 处理）"),
-                Chrome::Toast::Tone::Warning);
-        }
-        if (engine && engine->isEligible()) {
-            startPyramidLoad(path, engine);
-            return;
-        }
-    }
     // S1.5：顺序翻页（preempt=false）先只出视口档预览，不排全量；停手 260ms
     // 或切 100%/放大后由 showImage/zoomChanged 再请求全分辨率。显式跳转仍全量。
     const bool deferFull = !preempt && Config::instance().decodeViewportScaled();
+    // S3a：TIFF 的打开/目录扫描/首块试解不能压在 GUI 线程（UNC/OneDrive 会卡）。
+    // 先提交后台探测，回调里再决定装瓦片引擎还是回普通解码。
+    if (PyramidEngine::isTiffPath(path) && !ArchiveStore::isEntryPath(path)) {
+        startPyramidProbe(path, previewSize, preempt, deferFull, probeToken);
+        return;
+    }
     m_cache->requestFull(path, previewSize, preempt, deferFull);
     if (m_preloadTimer) {
         m_preloadTimer->start();   // 又有输入：空闲预读重新计时
@@ -4527,10 +4537,67 @@ QSize MainWindow::currentImageLogicalSize() const
     return m_currentImage.size();
 }
 
+void MainWindow::startPyramidProbe(const QString &path, const QSize &previewSize,
+                                   bool preempt, bool deferFull, quint64 token)
+{
+    m_pyramidProbePath = path;
+    // 探测期间保持上一张画面；只更新等待提示，不阻塞 GUI。
+    m_loadFailed = false;
+    hideLoadStatus();
+    if (m_currentImage.isNull() && m_emptyState) {
+        m_emptyState->setStatus(tr("正在打开 %1 …").arg(QFileInfo(path).fileName()), false);
+        m_emptyState->update();
+    } else if (path != m_displayedPath) {
+        startLoadWaitTimer();
+    }
+
+    auto *watcher = new QFutureWatcher<std::shared_ptr<PyramidEngine>>(this);
+    connect(watcher, &QFutureWatcher<std::shared_ptr<PyramidEngine>>::finished, this,
+            [this, watcher, token, path, previewSize, preempt, deferFull]() {
+        const std::shared_ptr<PyramidEngine> engine = watcher->result();
+        watcher->deleteLater();
+        if (token != m_pyramidProbeToken || path != m_currentPath) {
+            return;   // 已切到别的图
+        }
+        m_pyramidProbePath.clear();
+        if (engine && engine->info().hasIcc && engine->isEligibleIgnoringIcc()) {
+            // S3a ICC 口径 A：瓦片缓存不烘焙色彩管理，带 ICC 的 TIFF 不接管，
+            // 明确提示后回退原有安全路径（超大图会按原 TooLarge 拒绝）。
+            m_iccFallbackPath = path;
+            m_toast->showMessage(
+                tr("该 TIFF 带 ICC 色彩配置，瓦片模式暂不接管，已按原安全路径解码（保留 ICC 处理）"),
+                Chrome::Toast::Tone::Warning);
+        }
+        if (engine && engine->isEligible()) {
+            startPyramidLoad(path, engine);
+            return;
+        }
+        // 非分块 / 未达阈值 / 探测失败：回原有普通解码路径。
+        m_cache->requestFull(path, previewSize, preempt, deferFull);
+        if (m_preloadTimer) {
+            m_preloadTimer->start();
+        }
+    });
+    watcher->setFuture(QtConcurrent::run([path]() -> std::shared_ptr<PyramidEngine> {
+        auto engine = PyramidEngine::create(path);
+        if (engine) {
+            // 引擎在 worker 里创建；移到 GUI 线程，tileReady 才能排队到主线程。
+            engine->moveToThread(QCoreApplication::instance()->thread());
+        }
+        return engine;
+    }));
+}
+
 void MainWindow::startPyramidLoad(const QString &path,
                                   const std::shared_ptr<PyramidEngine> &engine)
 {
     const quint64 token = ++m_pyramidToken;
+    // 瓦片页绕过 ImageCache::requestFull：必须在这里作废旧图的在飞预览/全量，
+    // 否则普通图 A 的解码晚到会盖回瓦片页 B（目录位与画面错位）。
+    m_cache->cancelPending();
+    m_pendingSpreadFirst.clear();
+    m_pendingSpreadSecond.clear();
+    m_previewOnlyPath.clear();
     m_pyramid = engine;
     m_pyramidPath = path;
     const QSize sourceSize = engine->info().size();
@@ -4956,15 +5023,19 @@ void MainWindow::onFullReady(const QString &path, const QImage &image, bool prev
 {
     // P0-c：第二页后台就绪，且仍对应等待中的第一页、仍在双页模式 → 补拼跨页上屏，
     // 不走单图 showImage；代次/路径/模式任一不符就丢弃这帧，避免串页。
-    if (!preview && !m_pendingSpreadSecond.isEmpty()
-        && path == m_pendingSpreadSecond
-        && m_currentPath == m_pendingSpreadFirst) {
-        m_pendingSpreadFirst.clear();
-        m_pendingSpreadSecond.clear();
-        if (isSpreadMode() && !image.isNull()) {
-            composePendingSpread(image);
+    if (!m_pendingSpreadSecond.isEmpty() && path == m_pendingSpreadSecond
+        && path != m_currentPath) {
+        if (preview) {
             return;
         }
+        const bool currentSpread = m_currentPath == m_pendingSpreadFirst
+                                   && m_displayedPath == m_pendingSpreadFirst;
+        m_pendingSpreadFirst.clear();
+        m_pendingSpreadSecond.clear();
+        if (currentSpread && isSpreadMode() && !image.isNull()) {
+            composePendingSpread(image);
+        }
+        return;
     }
     // 探针：只记录「当前目标」的画面。连按时中间过渡帧 path != m_currentPath，
     // 不计入目标响应，否则测到的是别人的帧而非最终要看的这张。
@@ -5038,6 +5109,13 @@ QString loadErrorAdvice(LoadErrorCategory category)
 void MainWindow::onLoadFailed(const QString &path, const QString &error,
                               LoadErrorCategory category)
 {
+    if (!m_pendingSpreadSecond.isEmpty() && path == m_pendingSpreadSecond
+        && path != m_currentPath) {
+        m_spreadSinglePages.insert(path);
+        m_pendingSpreadFirst.clear();
+        m_pendingSpreadSecond.clear();
+        return;
+    }
     if (path != m_currentPath) {
         return;
     }
@@ -5047,6 +5125,7 @@ void MainWindow::onLoadFailed(const QString &path, const QString &error,
     if (m_cache->isFullPending(path)) {
         return;
     }
+    m_canvas->setTileRequestsEnabled(true);
     // 例如 ZIP 压缩 PSD 解码失败：收起上一次 PSD 残留的入口与面板
     if (!m_psdPath.isEmpty()) {
         clearPsdDocument();
@@ -5192,7 +5271,8 @@ void MainWindow::updateLoadWait()
     if (m_loadFailed || m_currentPath.isEmpty() || m_currentPath == m_displayedPath) {
         return;
     }
-    if (!m_cache->isFullPending(m_currentPath)) {
+    if (!m_cache->isFullPending(m_currentPath) && m_pyramidProbePath != m_currentPath
+        && !pyramidActive()) {
         return;
     }
     const int n = m_dir->files().indexOf(m_currentPath);
@@ -5318,17 +5398,16 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
     // P0-a：image 已是后台解码链路产出的显示就绪帧（ICC→sRGB / HDR tone map 已在
     // worker 线程完成，顺序与旧路径一致）；主线程这里只剩双页合成与上屏，不再整图转换。
     QImage base = image;
-    if (isSpreadMode()) {
+    // S3a：瓦片页首版按单页显示，不把第二页拼进总览坐标（否则瓦片会按错位覆盖）。
+    if (!pyramidActive() && isSpreadMode() && path == m_currentPath) {
         const QString secondPath = spreadSecondPath();
         if (!secondPath.isEmpty()) {
-            QImage second = m_cache ? m_cache->cachedFull(secondPath) : QImage();
+            // 分块 TIFF 即使已有普通解码的缓存，也须先判定是否应单独成页。
+            const QImage second = PyramidEngine::isTiffPath(secondPath)
+                                          && !ArchiveStore::isEntryPath(secondPath)
+                                      ? QImage() : m_cache->cachedFull(secondPath);
             if (second.isNull()) {
-                // P0-c：第二页不再 readImageSync 阻塞主线程；后台请求，先顶第一页单图，
-                // 帧到齐后由 onFullReady → composePendingSpread 补拼跨页。
-                if (m_cache)
-                    m_cache->requestFull(secondPath, QSize(), false);
-                m_pendingSpreadFirst = path;
-                m_pendingSpreadSecond = secondPath;
+                requestSpreadSecond(path, secondPath);
             } else {
                 m_pendingSpreadFirst.clear();
                 m_pendingSpreadSecond.clear();
@@ -5369,6 +5448,10 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
         display = applyGifBackdrop(base);
     }
     m_currentImage = display;
+    m_displayedPyramid = pyramidActive() && path == m_pyramidPath;
+    if (m_displayedPyramid) {
+        m_spreadSinglePages.insert(path);
+    }
     m_originalImage = display;
     // 透明图像阴影资格（§3.8.3）：GIF 恒不参与；非 GIF 的 32 位 alpha 图由
     // 画布按 pixmap 实际 alpha 再判一次。旋转/翻转/效果重绘沿用同一资格。
@@ -10660,118 +10743,87 @@ bool MainWindow::isSpreadMode() const
     return m_spreadMode == 3 || m_spreadMode == 4;
 }
 
-// 同步解码：双页拼图需要立刻拿到另一页，异步缓存那条链路来不及。
-QImage MainWindow::readImageSync(const QString &path) const
-{
-    if (path.isEmpty()) {
-        return QImage();
-    }
-    // 包内条目：双页拼图的第二页同样从内存流解，不走 libraw/libheif
-    if (ArchiveStore::isEntryPath(path)) {
-        QString ignored;
-        const QImage viaArchive = ArchiveStore::decode(path, QSize(), &ignored);
-        return m_hdrTonemap ? ToneMap::toneMapToSdr(viaArchive) : viaArchive;
-    }
-    if (PsdLoader::isPsdPath(path)) {
-        return PsdLoader::load(path, false).composite;
-    }
-    if (SvgLoader::isSvgPath(path)) {
-        return SvgLoader::render(path, QSize(), false);
-    }
-    if (ExtraImageLoader::isExtraPath(path)) {
-        return ExtraImageLoader::load(path);
-    }
-    QString err;
-    QImage img = loadRawImage(path, &err, m_hdrTonemap);
-    if (!img.isNull()) {
-        return img;
-    }
-    img = loadHeifImage(path, &err, m_hdrTonemap);
-    if (!img.isNull()) {
-        return img;
-    }
-    QImageReader reader(path);
-    reader.setAutoTransform(true);
-    QImage viaReader = reader.read();
-    return m_hdrTonemap ? ToneMap::toneMapToSdr(viaReader) : viaReader;
-}
-
 QString MainWindow::spreadSecondPath() const
 {
-    if (!m_dir || !m_dir->isValid()) {
-        return QString();
+    if (!m_dir || !m_dir->isValid() || pyramidActive()) {
+        return {};
     }
     const int i = m_dir->index();
-    // 封面模式（config/two_page_cover）：索引 0 是封面，单独成页不拼右侧；
-    // 之后从索引 1 起两两配对（1+2、3+4…）。默认模式仍按 0+1、2+3… 配对。
-    // 封面模式下遇到偶数索引（正常翻页路径不可达）也按「无右侧」处理，
-    // 防止状态被外部改坏时拼出半张跨页。
-    if (Config::instance().twoPageCover() && i % 2 == 0) {
-        return QString();
+    if (Config::instance().twoPageCover()
+        && (i == 0 || (i % 2 == 0 && m_spreadSinglePages.isEmpty()))) {
+        return {};
     }
     const int n = i + 1;
-    return n < m_dir->count() ? m_dir->files().at(n) : QString();
+    if (n >= m_dir->count()) {
+        return {};
+    }
+    const QString second = m_dir->files().at(n);
+    return m_spreadSinglePages.contains(second) ? QString() : second;
 }
 
 int MainWindow::spreadForwardStep() const
 {
-    if (!isSpreadMode()) {
+    const QString second = isSpreadMode() ? spreadSecondPath() : QString();
+    if (second.isEmpty() || m_pyramidProbePath == m_currentPath) {
         return 1;
     }
-    if (!Config::instance().twoPageCover()) {
-        return 2;
+    // 第二页尚未判明为可合成的 TIFF 时，先让它成为下一次打开的目标。
+    if (PyramidEngine::isTiffPath(second)
+        && (m_pendingSpreadFirst == m_currentPath || m_displayedPath != m_currentPath)) {
+        return 1;
     }
-    // 封面页（索引 0）的下一落点是索引 1，即「第 2+3 张」跨页的左页。
-    return (m_dir && m_dir->isValid() && m_dir->index() == 0) ? 1 : 2;
+    return 2;
 }
 
 int MainWindow::spreadBackwardStep() const
 {
-    if (!isSpreadMode()) {
+    if (!isSpreadMode() || !m_dir || !m_dir->isValid() || pyramidActive()) {
         return 1;
     }
-    if (!Config::instance().twoPageCover()) {
-        return 2;
+    const int i = m_dir->index();
+    if (i > 0 && (m_spreadSinglePages.contains(m_dir->files().at(i - 1))
+                  || m_spreadSinglePages.contains(m_dir->files().at(i)))) {
+        return 1;
     }
-    // 索引 1 是「第 2+3 张」跨页，往回是封面页（索引 0），只退 1 张。
-    return (m_dir && m_dir->isValid() && m_dir->index() == 1) ? 1 : 2;
+    return Config::instance().twoPageCover() && i == 1 ? 1 : 2;
 }
 
-namespace {
-
-} // namespace
-
-void MainWindow::refreshSpread()
+void MainWindow::requestSpreadSecond(const QString &first, const QString &second)
 {
-    if (!m_canvas || m_currentPath.isEmpty() || !isSpreadMode()) {
+    m_pendingSpreadFirst = first;
+    m_pendingSpreadSecond = second;
+    if (!PyramidEngine::isTiffPath(second) || ArchiveStore::isEntryPath(second)) {
+        m_cache->requestFull(second, QSize(), false);
         return;
     }
-    const QImage first = readImageSync(m_currentPath);
-    if (first.isNull()) {
-        return;
-    }
-    const QImage second = readImageSync(spreadSecondPath());
-    // 左←右（漫画式）：第一页在右边、第二页在左边
-    m_sourceImage = (m_spreadMode == 3) ? composeSpread(first, second)
-                                        : composeSpread(second, first);
-    m_netRotation = 0;
-    m_flipH = false;
-    m_flipV = false;
-    m_originalImage = m_sourceImage;
-    m_effect = 0;
-    if (actEffectNone) {
-        actEffectNone->setChecked(true);
-    }
-    applyAdjustments(QPointF(0.5, 0.5));
-    applyCurrentZoom();   // 拼图完成后按 m_zoomMode 适配（0/1/2 都由这一条决定）
-    updateInfoOverlay();
+    const quint64 token = m_pyramidProbeToken;
+    auto *watcher = new QFutureWatcher<bool>(this);
+    connect(watcher, &QFutureWatcher<bool>::finished, this,
+            [this, watcher, first, second, token]() {
+        watcher->deleteLater();
+        if (token != m_pyramidProbeToken || !isSpreadMode() || first != m_currentPath
+            || first != m_pendingSpreadFirst || second != m_pendingSpreadSecond) {
+            return;
+        }
+        if (watcher->result()) {
+            m_spreadSinglePages.insert(second);
+            m_pendingSpreadFirst.clear();
+            m_pendingSpreadSecond.clear();
+            return;
+        }
+        m_cache->requestFull(second, QSize(), false);
+    });
+    watcher->setFuture(QtConcurrent::run([second]() {
+        const auto engine = PyramidEngine::create(second);
+        return engine && engine->isEligible();
+    }));
 }
 
 // P0-c：第二页后台解码完成后的补拼。first 取当前已上屏的第一页就绪帧，second 为
 // 后台回传帧；代次/路径校验在 onFullReady 入口已做，这里只负责合成与上屏。
 void MainWindow::composePendingSpread(const QImage &second)
 {
-    if (!isSpreadMode() || m_currentPath.isEmpty() || second.isNull())
+    if (pyramidActive() || !isSpreadMode() || m_currentPath.isEmpty() || second.isNull())
         return;
     const QImage first = m_sourceImage;
     if (first.isNull())
@@ -10804,26 +10856,18 @@ void MainWindow::setSpreadMode(int mode)
         updateShowModeIcon();
         return;
     }
-    const int old = m_spreadMode;
     m_spreadMode = mode;
-    if (mode != 0) {
-        // 开双页：重新拼跨页，然后按当前缩放方式适配（不再硬编码适合窗口）
-        if (!m_currentPath.isEmpty()) {
-            refreshSpread();
-        }
-        if (m_toast) {
-            m_toast->showMessage(mode == 3 ? tr("智能双页阅览（左→右）")
-                                           : tr("智能双页阅览（左←右）"));
-        }
-    } else if (old != 0 && !m_currentPath.isEmpty()) {
-        // 关双页：画面必须还原成单图（以前只改状态，画面留着拼图 → 状态/画面互相矛盾）。
-        // 走 showImage 走一次完整流程：重置旋转/效果、按 m_zoomMode 适配、元数据与标题一致。
-        const QImage single = readImageSync(m_currentPath);
-        if (!single.isNull()) {
-            showImage(single, m_currentPath);
-        } else {
-            applyCurrentZoom();
-        }
+    if (mode != 0 && m_toast) {
+        m_toast->showMessage(mode == 3 ? tr("智能双页阅览（左→右）")
+                                       : tr("智能双页阅览（左←右）"));
+    }
+    // 加载中的目标会按最新模式上屏。已显示的普通图走统一的缓存/后台解码入口。
+    if (!m_currentPath.isEmpty() && m_currentPath == m_displayedPath && !m_displayedPyramid
+        && m_pyramidProbePath != m_currentPath && !pyramidActive()
+        && !m_cache->isFullPending(m_currentPath)) {
+        m_pendingSpreadFirst.clear();
+        m_pendingSpreadSecond.clear();
+        m_cache->requestFull(m_currentPath, QSize(), true);
     } else {
         applyCurrentZoom();
     }
@@ -11387,7 +11431,7 @@ void MainWindow::onCopyToClipboard()
     if (m_currentImage.isNull()) {
         return;
     }
-    if (pyramidActive()) {
+    if (m_displayedPyramid) {
         m_toast->showMessage(tr("巨图瓦片浏览模式暂不支持该操作"), Chrome::Toast::Tone::Error);
         return;
     }
@@ -11694,16 +11738,18 @@ void MainWindow::onSaveAs()
     if (m_currentImage.isNull()) {
         return;
     }
-    if (pyramidActive()) {
+    if (m_displayedPyramid) {
         m_toast->showMessage(tr("巨图瓦片浏览模式暂不支持该操作"), Chrome::Toast::Tone::Error);
         return;
     }
     // 包内条目：另存为是「导出」的正路，默认文件名取条目名、目录取包所在目录
-    QString suggested = m_currentPath;
-    if (ArchiveStore::isEntryPath(m_currentPath)) {
-        const QFileInfo archive(ArchiveStore::archivePathOf(m_currentPath));
+    const QImage image = m_currentImage;
+    const QString displayedPath = m_displayedPath;
+    QString suggested = displayedPath;
+    if (ArchiveStore::isEntryPath(displayedPath)) {
+        const QFileInfo archive(ArchiveStore::archivePathOf(displayedPath));
         suggested = archive.dir().filePath(
-            QFileInfo(ArchiveStore::entryNameOf(m_currentPath)).completeBaseName()
+            QFileInfo(ArchiveStore::entryNameOf(displayedPath)).completeBaseName()
             + QStringLiteral(".png"));
     }
     const QString out = QFileDialog::getSaveFileName(
@@ -11712,7 +11758,7 @@ void MainWindow::onSaveAs()
     if (out.isEmpty()) {
         return;
     }
-    if (m_currentImage.save(out)) {
+    if (image.save(out)) {
         m_toast->showMessage(tr("已保存：%1").arg(out), Chrome::Toast::Tone::Success);
     } else {
         m_toast->showMessage(tr("保存失败"), Chrome::Toast::Tone::Error);
@@ -11739,6 +11785,12 @@ void MainWindow::onPrint()
     if (m_currentImage.isNull()) {
         return;
     }
+    if (m_displayedPyramid) {
+        // 瓦片模式下 m_currentImage 是低清总览，不能当原图打印/导出 PDF。
+        m_toast->showMessage(tr("巨图瓦片浏览模式暂不支持原图打印"), Chrome::Toast::Tone::Error);
+        return;
+    }
+    const QImage image = m_currentImage;
     QPrinter printer(QPrinter::HighResolution);
     QPrintDialog dlg(&printer, this);
     if (dlg.exec() != QDialog::Accepted) {
@@ -11746,13 +11798,13 @@ void MainWindow::onPrint()
     }
     QPainter painter(&printer);
     const QRect page = painter.viewport();
-    const QSize size = m_currentImage.size();
+    const QSize size = image.size();
     const QSize fit = size.scaled(page.size(), Qt::KeepAspectRatio);
     const int x = page.x() + (page.width() - fit.width()) / 2;
     const int y = page.y() + (page.height() - fit.height()) / 2;
     painter.setViewport(x, y, fit.width(), fit.height());
-    painter.setWindow(m_currentImage.rect());
-    painter.drawImage(0, 0, m_currentImage);
+    painter.setWindow(image.rect());
+    painter.drawImage(0, 0, image);
     painter.end();
 }
 

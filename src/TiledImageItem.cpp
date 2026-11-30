@@ -17,14 +17,31 @@ TiledImageItem::TiledImageItem(std::shared_ptr<PyramidEngine> engine, const QSiz
     , m_perfSeq(perfSeq)
 {
     setTransformationMode(Qt::SmoothTransformation);
+    if (m_engine) {
+        m_engine->setTileRequestsEnabled(true);
+    }
     // 关键：不开这个 flag 时 option->exposedRect 恒等于整张 boundingRect，
     // 放大后会把「左上角」当成可见区，视口内反而只剩总览垫底。
     setFlag(QGraphicsItem::ItemUsesExtendedStyleOption, true);
 }
 
+TiledImageItem::~TiledImageItem()
+{
+    if (m_engine) {
+        m_engine->setTileRequestsEnabled(false);
+    }
+}
+
 QRectF TiledImageItem::boundingRect() const
 {
     return QRectF(0.0, 0.0, qreal(m_sourceSize.width()), qreal(m_sourceSize.height()));
+}
+
+void TiledImageItem::onTileReady(int level)
+{
+    if (level == m_markedLevel) {
+        update();   // 旧层结果不触发重绘
+    }
 }
 
 void TiledImageItem::setOverview(const QImage &overview)
@@ -87,6 +104,9 @@ void TiledImageItem::paint(QPainter *painter, const QStyleOptionGraphicsItem *op
     }
     if (levelIndex != m_markedLevel) {
         m_markedLevel = levelIndex;
+        if (m_engine) {
+            m_engine->setActiveLevel(levelIndex);   // 换层即丢弃未开始的旧层请求
+        }
         m_markedFirstTile = false;
         m_markedComplete = false;
         if (m_perfSeq != 0) {

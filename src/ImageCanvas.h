@@ -42,6 +42,7 @@ public:
     // 直接安装（内部使用；pending 路径也会走这里）。overview 只做垫底总览。
     void setTiledImage(const QPixmap &overview, const std::shared_ptr<PyramidEngine> &engine,
                        const QSize &sourceSize, bool fitAfter = true);
+    void setTileRequestsEnabled(bool enabled);
     // 「翻页效果」：从当前 pixmap 过渡到新 pixmap。mode 0 无 / 1 淡入淡出 /
     // 2 Alpha 滑动 / 3 滑动；时长固定 140ms。只在翻页路径调用，滑块跟手预览
     // 与平滑缩放不经过这里。

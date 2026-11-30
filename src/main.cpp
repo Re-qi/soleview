@@ -314,13 +314,9 @@ int main(int argc, char *argv[])
     {
         const QStringList bootFiles = parser.positionalArguments();
         if (!bootFiles.isEmpty()) {
-            // S3a：原生分块金字塔 TIFF 由瓦片引擎按需读，启动预解码不要先整图展开。
-            bool pyramidBoot = false;
-            if (PyramidEngine::isTiffPath(bootFiles.first())) {
-                const auto probe = PyramidEngine::create(bootFiles.first());
-                pyramidBoot = probe && probe->isEligible();
-            }
-            if (!pyramidBoot) {
+            // S3a：TIFF 一律交给 MainWindow 的后台探测决定瓦片/普通路径；
+            // 启动预解码不在这里同步开 TIFF（网络盘会卡住建窗前的主线程）。
+            if (!PyramidEngine::isTiffPath(bootFiles.first())) {
                 BootPreloader::start(bootFiles.first());
             }
         }

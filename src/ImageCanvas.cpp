@@ -1298,6 +1298,16 @@ void ImageCanvas::setPendingTiled(const std::shared_ptr<PyramidEngine> &engine,
     m_pendingTiledSize = sourceSize;
 }
 
+void ImageCanvas::setTileRequestsEnabled(bool enabled)
+{
+    if (m_tiledItem) {
+        m_tiledItem->engine()->setTileRequestsEnabled(enabled);
+        if (enabled) {
+            m_tiledItem->update();
+        }
+    }
+}
+
 void ImageCanvas::setTiledImage(const QPixmap &overview,
                                 const std::shared_ptr<PyramidEngine> &engine,
                                 const QSize &sourceSize, bool fitAfter)
@@ -1338,9 +1348,9 @@ void ImageCanvas::installTiled(const QPixmap &overview,
     m_pendingLongStripFitWidth = false;
     updateSceneRect();
     m_tileConn = connect(engine.get(), &PyramidEngine::tileReady, this,
-                         [this](int, int, int) {
+                         [this](int level, int, int) {
         if (m_tiledItem) {
-            m_tiledItem->update();
+            m_tiledItem->onTileReady(level);
         }
     });
     if (fitAfter) {

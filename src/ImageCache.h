@@ -117,7 +117,9 @@ private:
                              LoadErrorCategory category = LoadErrorCategory::None);
     // D2-1：预览快车道。独立单线程池 + 每代次至多一条在飞，只发 previewReady，
     // 不写全图缓存；全量先到时由 m_fullEmitted 把迟到的预览拦掉。
-    void startPreviewDecode(const QString &path, const QSize &previewSize,
+    // 返回 true = 已投递（或同代次已有在飞），调用方可安全地只等预览；
+    // 返回 false = 不会再有人调 finishPreview，调用方必须自己排全量。
+    bool startPreviewDecode(const QString &path, const QSize &previewSize,
                             quint64 generation,
                             const std::shared_ptr<std::atomic<bool>> &cancel);
     void finishPreview(const QString &path, const QImage &img, quint64 generation);

@@ -16,6 +16,7 @@
 #include <QHash>
 #include <QImage>
 #include <QMutex>
+#include <QList>
 #include <QRectF>
 #include <QObject>
 #include <QSet>
@@ -221,6 +222,9 @@ public:
     // GUI 线程调用：命中缓存直接返回；未命中则排队并返回空图。
     QImage cachedTile(int level, int tx, int ty);
     void requestTile(int level, int tx, int ty);
+    // 当前视口使用的层：换层时丢弃未开始的旧请求，旧层结果不再缓存/触发重绘。
+    void setActiveLevel(int level);
+    void setTileRequestsEnabled(bool enabled);
     void clearCache();
     qint64 cacheBytes() const { return m_cache.bytes(); }
 
@@ -235,8 +239,15 @@ private:
     bool scanDirectories();
     bool readCurrentLevel(PyramidLevel *level) const;
     void insertTile(quint64 key, const QImage &image);
+    void pumpTileQueue();
 
     static quint64 tileKey(int level, int tx, int ty);
+
+    struct TileRequest {
+        int level = 0;
+        int tx = 0;
+        int ty = 0;
+    };
 
     PyramidInfo m_info;
     QByteArray m_name;   // TIFFClientOpen 会保存 name 指针，必须活到 TIFFClose
@@ -248,5 +259,10 @@ private:
 
     // 瓦片缓存只在 GUI 线程访问（cachedTile / insertTile）。
     PyramidTileCache m_cache;
-    QSet<quint64> m_inflight;
+    QSet<quint64> m_inflight;      // 实际正在读的块（每引擎最多 1 个）
+    QList<TileRequest> m_pending;  // 待读栈：最新视口先读，满时丢最旧
+    QSet<quint64> m_queued;        // 待读去重
+    bool m_reading = false;
+    bool m_tileRequestsStopped = false;
+    int m_activeLevel = -1;
 };

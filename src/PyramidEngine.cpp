@@ -400,6 +400,9 @@ QImage PyramidEngine::buildOverview(int maxDim, int seq) const
         const int outW = outSize.width();
         const int outH = outSize.height();
         QImage composed(outW, outH, QImage::Format_RGBA8888);
+        if (composed.isNull()) {
+            return QImage();
+        }
         composed.fill(Qt::black);
         QPainter painter(&composed);
         int ok = 0;
@@ -441,6 +444,9 @@ QImage PyramidEngine::buildOverview(int maxDim, int seq) const
     } else {
         const PyramidLevel &lv = m_info.levels.at(best);
         QImage composed(lv.width, lv.height, QImage::Format_RGBA8888);
+        if (composed.isNull()) {
+            return {};
+        }
         composed.fill(Qt::black);
         QPainter painter(&composed);
         const int tilesX = (lv.width + lv.tileW - 1) / lv.tileW;
@@ -479,6 +485,9 @@ QImage PyramidEngine::cachedTile(int level, int tx, int ty)
     if (!m_tif || level < 0 || level >= m_info.levels.size()) {
         return {};
     }
+    if (m_activeLevel >= 0 && level != m_activeLevel) {
+        return {};   // 旧层不再排队，避免拖动时堆积过期块
+    }
     const quint64 key = tileKey(level, tx, ty);
     const QImage cached = m_cache.find(key);
     if (!cached.isNull()) {
@@ -488,29 +497,82 @@ QImage PyramidEngine::cachedTile(int level, int tx, int ty)
     return {};
 }
 
+void PyramidEngine::setActiveLevel(int level)
+{
+    if (level == m_activeLevel) {
+        return;
+    }
+    m_activeLevel = level;
+    m_pending.clear();
+    m_queued.clear();
+}
+
 void PyramidEngine::requestTile(int level, int tx, int ty)
 {
-    if (!m_tif || level < 0 || level >= m_info.levels.size()) {
+    if (m_tileRequestsStopped || !m_tif || level < 0 || level >= m_info.levels.size()) {
+        return;
+    }
+    if (m_activeLevel >= 0 && level != m_activeLevel) {
         return;
     }
     const quint64 key = tileKey(level, tx, ty);
-    if (m_inflight.contains(key) || m_cache.contains(key)) {
+    if (m_inflight.contains(key) || m_queued.contains(key) || m_cache.contains(key)) {
         return;
     }
+    // 待读栈按最新视口优先：新请求前插，满时丢最旧（队尾）。
+    // 这样快速平移时当前屏幕的块先读，旧视口只在空闲后补。
+    constexpr int kMaxQueued = 256;
+    while (m_pending.size() >= kMaxQueued && !m_pending.isEmpty()) {
+        const TileRequest old = m_pending.takeLast();
+        m_queued.remove(tileKey(old.level, old.tx, old.ty));
+    }
+    m_pending.prepend(TileRequest{level, tx, ty});
+    m_queued.insert(key);
+    pumpTileQueue();
+}
+
+void PyramidEngine::setTileRequestsEnabled(bool enabled)
+{
+    m_tileRequestsStopped = !enabled;
+    if (!enabled) {
+        m_pending.clear();
+        m_queued.clear();
+    }
+}
+
+void PyramidEngine::pumpTileQueue()
+{
+    if (m_reading || m_pending.isEmpty()) {
+        return;
+    }
+    const TileRequest req = m_pending.takeFirst();
+    const quint64 key = tileKey(req.level, req.tx, req.ty);
+    m_queued.remove(key);
     m_inflight.insert(key);
+    m_reading = true;
+
     auto self = shared_from_this();
     QThreadPool::globalInstance()->start(QRunnable::create(
-        [self, level, tx, ty, key]() {
-            const QImage image = self->readTile(level, tx, ty);
+        [self, req, key]() {
+            const QImage image = self->readTile(req.level, req.tx, req.ty);
             QMetaObject::invokeMethod(self.get(),
-                                      [self, level, tx, ty, key, image]() {
+                                      [self, req, key, image]() {
+                self->m_reading = false;
                 self->m_inflight.remove(key);
-                if (image.isNull()) {
-                    emit self->tileFailed(level, tx, ty);
+                if (self->m_tileRequestsStopped) {
                     return;
                 }
-                self->insertTile(key, image);
-                emit self->tileReady(level, tx, ty);
+                const bool stillActive = self->m_activeLevel < 0
+                                         || req.level == self->m_activeLevel;
+                if (image.isNull()) {
+                    if (stillActive) {
+                        emit self->tileFailed(req.level, req.tx, req.ty);
+                    }
+                } else if (stillActive) {
+                    self->insertTile(key, image);
+                    emit self->tileReady(req.level, req.tx, req.ty);
+                }
+                self->pumpTileQueue();
             },
                                       Qt::QueuedConnection);
         }));
@@ -525,4 +587,6 @@ void PyramidEngine::insertTile(quint64 key, const QImage &image)
 void PyramidEngine::clearCache()
 {
     m_cache.clear();
+    m_pending.clear();
+    m_queued.clear();
 }
