@@ -527,6 +527,43 @@
 
   var FALLBACK_RELEASES = [
     {
+      tag: "v0.7.0",
+      version: "0.7.0",
+      title: "SoleView 0.7.0",
+      subtitle: "显示与色彩收口 · 底栏三档与拖放排序 · 旋转无损保存",
+      date: "2026-12-01",
+      url: REPO_URL + "/releases/tag/v0.7.0",
+      prerelease: false,
+      unreleased: false,
+      assets: [
+        { name: "SoleView-0.7.0-setup.exe", size: 32981426, url: REPO_URL + "/releases/download/v0.7.0/SoleView-0.7.0-setup.exe" },
+        { name: "soleview-0.7.0-win64.zip", size: 47071485, url: REPO_URL + "/releases/download/v0.7.0/soleview-0.7.0-win64.zip" },
+        { name: "soleview-pano-0.7.0.zip", size: 79308, url: REPO_URL + "/releases/download/v0.7.0/soleview-pano-0.7.0.zip" },
+        { name: "SHA256SUMS.txt", size: 0, url: REPO_URL + "/releases/download/v0.7.0/SHA256SUMS.txt" }
+      ],
+      markdown: [
+        "> 0.6.2 从未单独发布，本版把它一并发出去：从 0.6.1 或更早版本升级，改名 SoleView、109 种格式、HDR 与底栏贴边等内容一次拿全。",
+        "",
+        "### 显示与色彩",
+        "- **AdobeRGB 编码的 JPEG 不再发灰**：EXIF 标了色彩空间但没带 ICC 的图，此前一律按 sRGB 上屏。",
+        "- **JXL 的 Display P3 图按 P3 上屏**；HEIC / AVIF 缩略图改后台解码，13MP 首帧 489ms → 368ms。",
+        "- **HDR 浮层按验收意见重做**：深色主题下不再是白卡，描边与分隔线不再变黄线。",
+        "",
+        "### 底栏",
+        "- **三档样式**（悬浮 / 长胶囊 / 贴边）用预览卡切换，翻页键统一相邻并排在滑条左侧。",
+        "- **按钮可以拖动排序**，「恢复默认」一键回出厂；修掉恢复默认后四个按钮被抹掉的问题。",
+        "",
+        "### 旋转与打开",
+        "- **旋转 / 翻转改为无损方向元数据写回**，提供仅预览 / 手动 / 自动三档。",
+        "- **快帧预览按视口铺满**，不再先小一圈再弹大；TIFF 里套 RAW 的照片直接能开。",
+        "- **快速连翻更稳**：解码调度统一到同一套车道，内存账本跨线程重派淘汰。",
+        "",
+        "### 其他",
+        "- 中文输入法开着时字母快捷键不再被组词吞掉；界面字体按语言点名，中文界面不出日文字形。",
+        "- 便携 ZIP 的配置固定落程序目录；RAR4 / RAR5 压缩包可直接浏览包内图片。"
+      ].join("\n")
+    },
+    {
       tag: "v0.6.1",
       version: "0.6.1",
       title: "SoleView 0.6.1",
