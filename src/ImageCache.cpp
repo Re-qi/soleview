@@ -170,6 +170,21 @@ struct MemoryReserve
     ~MemoryReserve() { if (bytes > 0) DecodeService::instance().ledger().releaseInFlight(bytes); }
 };
 
+// TIFF 容器套 RAW（Kodak DCS 等）：Qt 的 tiff 插件会按内容嗅探读出内嵌小缩略图
+//（常见 156×104 / 160×120）并「成功」返回，全尺寸图永远上不了屏。判「文件大但
+// 读出的图过小」即视为内嵌预览。门限取短边<200px 且文件>1MB，全尺寸图短边动辄
+// 上千、正常小图文件通常<1MB，两边都泾渭分明，不会误伤。
+bool isEmbeddedPreview(const QString &path, const QSize &size)
+{
+    if (size.width() <= 0 || size.height() <= 0) {
+        return false;
+    }
+    if (qMin(size.width(), size.height()) >= 200) {
+        return false;
+    }
+    return QFileInfo(path).size() > 1024 * 1024;
+}
+
 } // namespace
 
 ImageCache::ImageCache(QObject *parent)
@@ -1210,6 +1225,23 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
                                       .arg(reader.errorString(),
                                            QString::fromLatin1(reader.format()),
                                            formats);
+                }
+                // TIFF 容器套 RAW（Kodak DCS 等）：QImageReader 读出内嵌小缩略图并
+                // 「成功」返回（见 isEmbeddedPreview），全尺寸图永远上不了屏。这里
+                // 回落 libraw 解全尺寸；libraw 解不出（比如普通 TIFF）就保留原图。
+                if (!rawImg.isNull() && isEmbeddedPreview(path, rawImg.size())) {
+                    QString rawErr;
+                    QImage rawTry = loadRawImage(path, &rawErr, hdrTonemap,
+                                                 [&stillCurrent]() { return !stillCurrent(); });
+                    if (!stillCurrent()) {
+                        abandon();
+                        return;
+                    }
+                    if (!rawTry.isNull()) {
+                        rawImg = rawTry;
+                        readerError.clear();
+                        loadCategory = LoadErrorCategory::None;
+                    }
                 }
             }
         }

@@ -9,9 +9,11 @@
 
 #include <QBuffer>
 #include <QByteArray>
+#include <QFile>
 #include <QFileInfo>
 #include <QImageReader>
 #include <QStringList>
+#include <QTransform>
 
 #include <climits>
 #include <cmath>
@@ -123,6 +125,88 @@ int rawProgressCallback(void *data, enum LibRaw_progress, int, int)
     return (fn && *fn && (*fn)()) ? 1 : 0;
 }
 
+// 读 TIFF 头里 IFD0 的 Orientation(0x0112) 原始值，容忍非标值（如 Kodak DCS 的 9）。
+// RAW 绝大多数是 TIFF 容器（NEF/CR2/DNG/ARW/DCS），文件头即 TIFF 块；不是 TIFF 或
+// 读不到就返回 0（未知）。返回 1..8 为 EXIF 标准方向，9 为 Kodak DCS 非标值。
+int readTiffOrientation(const QString &path)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) {
+        return 0;
+    }
+    const QByteArray hdr = f.read(8);
+    if (hdr.size() < 8) {
+        return 0;
+    }
+    bool le;
+    if (hdr[0] == 'I' && hdr[1] == 'I') {
+        le = true;
+    } else if (hdr[0] == 'M' && hdr[1] == 'M') {
+        le = false;
+    } else {
+        return 0;   // 不是 TIFF 头
+    }
+    auto rd16 = [&](const char *p) -> quint16 {
+        const uchar *b = reinterpret_cast<const uchar *>(p);
+        return le ? quint16(b[0] | (b[1] << 8)) : quint16((b[0] << 8) | b[1]);
+    };
+    auto rd32 = [&](const char *p) -> quint32 {
+        const uchar *b = reinterpret_cast<const uchar *>(p);
+        return le ? quint32(b[0] | (b[1] << 8) | (b[2] << 16) | (quint32(b[3]) << 24))
+                  : quint32((quint32(b[0]) << 24) | (quint32(b[1]) << 16)
+                            | (quint32(b[2]) << 8) | b[3]);
+    };
+    if (rd16(hdr.constData() + 2) != 42) {
+        return 0;
+    }
+    const quint32 ifd0 = rd32(hdr.constData() + 4);
+    if (ifd0 < 8 || !f.seek(qint64(ifd0))) {
+        return 0;
+    }
+    const QByteArray cnt = f.read(2);
+    if (cnt.size() < 2) {
+        return 0;
+    }
+    const quint16 count = rd16(cnt.constData());
+    if (count == 0 || count > 4096) {
+        return 0;   // 异常条目数，别硬读
+    }
+    const QByteArray entries = f.read(int(count) * 12);
+    if (entries.size() < int(count) * 12) {
+        return 0;
+    }
+    for (quint16 i = 0; i < count; ++i) {
+        const char *e = entries.constData() + int(i) * 12;
+        if (rd16(e) != 0x0112) {
+            continue;
+        }
+        const quint16 type = rd16(e + 2);
+        if (type == 3) {
+            return int(rd16(e + 8));   // SHORT，值内联在 value 字段
+        }
+        if (type == 4) {
+            return int(rd32(e + 8));   // LONG
+        }
+    }
+    return 0;
+}
+
+// 按 EXIF Orientation 翻到正确显示方向。相机只会产生 1/3/6/8 四种物理方向，9 是
+// Kodak DCS 的非标值、等同 8；镜像类（2/4/5/7）相机不产生，未知/无效一律不翻，避免瞎转。
+QImage applyExifOrientation(const QImage &img, int orientation)
+{
+    if (img.isNull()) {
+        return img;
+    }
+    switch (orientation) {
+    case 3: return img.transformed(QTransform().rotate(180));
+    case 6: return img.transformed(QTransform().rotate(90));   // 顺时针 90°
+    case 8:
+    case 9: return img.transformed(QTransform().rotate(270));  // 逆时针 90°
+    default: return img;
+    }
+}
+
 } // namespace
 
 QImage loadRawImage(const QString &path, QString *errorOut, bool toneMapSdr,
@@ -230,6 +314,13 @@ QImage loadRawImage(const QString &path, QString *errorOut, bool toneMapSdr,
                 }
             }
         }
+    }
+
+    // 方向补翻：libraw 对个别机型的非标 Orientation（Kodak DCS 的 9）不认，
+    // sizes.flip 仍为 0、dcraw_process 没翻，解码结果横置。flip!=0 表示 libraw
+    // 已在内部翻过，这里绝不重复翻；只有 flip==0 时按 TIFF Orientation 自己补。
+    if (!img.isNull() && raw.imgdata.sizes.flip == 0) {
+        img = applyExifOrientation(img, readTiffOrientation(path));
     }
 
     LibRaw::dcraw_clear_mem(proc);
