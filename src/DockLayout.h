@@ -69,6 +69,9 @@ QStringList sanitize(const QString &joined);
 QString serialize(const QStringList &order);
 
 bool isDefault(const QStringList &order);
+// 顺序表里是否含至少一个普通动作。只剩「翻页组 + 锁」的骨架不是有效自定义布局：
+// 它只可能是「空表被 sanitize」的产物，启动时应按未自定义处理。
+bool hasAnyAction(const QStringList &order);
 bool isAction(const QString &key);
 bool isSeparator(const QString &key);
 bool isLockedTail(const QString &key);

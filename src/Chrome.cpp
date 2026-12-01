@@ -1923,6 +1923,18 @@ ControlBar::Action ControlBar::actionForKey(const QString &key)
 
 void ControlBar::setButtonLayout(const QStringList &keys)
 {
+    // 空表 = 未自定义，必须留在出厂分支。注意 DockLayout::sanitize({}) 只返回
+    // 「翻页组 + 锁」的骨架，若直接套用，首启（配置为空）或「恢复默认」后重启
+    // 会把四钮与整组缩放抹掉，底栏只剩翻页和锁。
+    if (keys.isEmpty()) {
+        if (m_layoutKeys.isEmpty())
+            return;
+        m_layoutKeys.clear();
+        m_hiddenCache.clear();
+        recomputeWidth();
+        update();
+        return;
+    }
     const QStringList clean = DockLayout::sanitize(keys);
     // 与出厂序相同 = 未自定义：存空，让 itemsFor 继续走现行分支。
     const QStringList want = DockLayout::isDefault(clean) ? QStringList() : clean;

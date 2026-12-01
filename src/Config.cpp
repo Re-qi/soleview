@@ -387,6 +387,10 @@ QStringList Config::dockButtons() const
     if (raw.trimmed().isEmpty())
         return QStringList();
     const QStringList clean = DockLayout::sanitize(raw);
+    // 只剩「翻页组 + 锁」的骨架按未自定义处理：这是旧版把空表直接 sanitize 后
+    // 落盘的坏值，若原样返回，启动时底栏会被抹成只有翻页和锁（#4 验收问题）。
+    if (!DockLayout::hasAnyAction(clean))
+        return QStringList();
     return DockLayout::isDefault(clean) ? QStringList() : clean;
 }
 

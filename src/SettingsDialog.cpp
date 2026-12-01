@@ -8097,16 +8097,18 @@ void SettingsDialog::applyDockLayout(const QStringList &keys, bool persist)
 {
     if (!m_dockPreview)
         return;
-    QStringList clean = DockLayout::sanitize(keys);
+    QStringList clean = keys.isEmpty() ? DockLayout::defaultOrder()
+                                       : DockLayout::sanitize(keys);
     const QString joined = DockLayout::serialize(clean);
     MainWindow *host = qobject_cast<MainWindow *>(parentWidget());
     QString error;
     if (host && !host->applyLiveSetting(QStringLiteral("dock/buttons"), joined, &error)) {
         // 运行态没接受：列表退回当前生效顺序，不留半套状态。
-        clean = DockLayout::sanitize(
-            Config::instance().settings()
-                .value(QStringLiteral("config/dock/buttons"), QString())
-                .toString());
+        const QString rawBase = Config::instance().settings()
+                                    .value(QStringLiteral("config/dock/buttons"), QString())
+                                    .toString();
+        clean = rawBase.trimmed().isEmpty() ? DockLayout::defaultOrder()
+                                            : DockLayout::sanitize(rawBase);
         if (DockLayout::isDefault(clean))
             clean = DockLayout::defaultOrder();
         m_dockKeys = clean;
@@ -8294,7 +8296,9 @@ void SettingsDialog::rollbackImgProcBaseline()
         if (key == QLatin1String("dock/style"))
             refreshDockStyleCards();   // 阻断器下卡片高亮跟随基线回刷
         if (key == QLatin1String("dock/buttons") && m_dockPreview) {
-            QStringList baseKeys = DockLayout::sanitize(base);
+            // 空配置 = 出厂布局：回填出厂序，不能拿 sanitize("") 的骨架当用户布局。
+            QStringList baseKeys = base.trimmed().isEmpty() ? DockLayout::defaultOrder()
+                                                            : DockLayout::sanitize(base);
             if (DockLayout::isDefault(baseKeys))
                 baseKeys = DockLayout::defaultOrder();
             m_dockKeys = baseKeys;

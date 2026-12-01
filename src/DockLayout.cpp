@@ -184,4 +184,13 @@ bool isDefault(const QStringList &order)
     return sanitize(order) == defaultOrder();
 }
 
+bool hasAnyAction(const QStringList &order)
+{
+    for (const QString &key : order) {
+        if (kindOf(key) == Kind::Action)
+            return true;
+    }
+    return false;
+}
+
 } // namespace DockLayout

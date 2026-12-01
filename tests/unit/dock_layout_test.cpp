@@ -87,6 +87,13 @@ int main(int argc, char **argv)
           == QStringList({ k(DockLayout::Key::Pager), k(DockLayout::Key::Lock) }));
     CHECK(!DockLayout::isDefault({ k(DockLayout::Key::Open) }));
 
+    // —— 1b. 骨架识别：只剩「翻页组 + 锁」不是有效自定义，配置层按未自定义处理 ——
+    // 旧版把空表直接 sanitize 后落盘成 skeleton，启动时会把四钮抹掉（#4 验收问题）。
+    CHECK(DockLayout::hasAnyAction(DockLayout::defaultOrder()));
+    CHECK(!DockLayout::hasAnyAction(DockLayout::sanitize(QStringList())));
+    CHECK(!DockLayout::hasAnyAction({ k(DockLayout::Key::Pager), k(DockLayout::Key::Lock) }));
+    CHECK(DockLayout::hasAnyAction({ k(DockLayout::Key::Rotate) }));
+
     // —— 2. 规范化：未知键丢弃、动作去重、分隔线清理、翻页组补齐、锁固定末尾 ——
     {
         const QStringList messy = DockLayout::sanitize(
@@ -166,6 +173,30 @@ int main(int argc, char **argv)
         // 默认分支不带 key：按 key 的取证接口在默认态应返回空，避免误判。
         CHECK(bar.buttonLayoutDump().isEmpty());
         CHECK(bar.itemRectFor(k(DockLayout::Key::Open)).isNull());
+    }
+
+    // —— 5b. 启动契约：空表 = 未自定义（配置为空时 MainWindow 直接喂 setButtonLayout({})）——
+    {
+        Chrome::ControlBar fresh;
+        fresh.setPage(3, 10);
+        fresh.setButtonLayout(QStringList());
+        CHECK(!fresh.hasCustomLayout());
+        fresh.setAvailableWidth(1600);
+        const QVector<int> freshIds = actionIds(fresh.layoutDump());
+        // 出厂分支必须把四钮（打开 1 / 总览 4 / 缩略图 2 / 旋转 8）和缩放都留在岛上。
+        CHECK(freshIds.contains(1));
+        CHECK(freshIds.contains(2));
+        CHECK(freshIds.contains(4));
+        CHECK(freshIds.contains(8));
+        CHECK(freshIds.contains(5) && freshIds.contains(7));
+
+        // 已自定义后再次喂空表 = 回到出厂，不是「只剩骨架」。
+        Chrome::ControlBar back;
+        back.setPage(3, 10);
+        back.setButtonLayout({ k(DockLayout::Key::Rotate), k(DockLayout::Key::Open) });
+        CHECK(back.hasCustomLayout());
+        back.setButtonLayout(QStringList());
+        CHECK(!back.hasCustomLayout());
     }
 
     // —— 6. 应用自定义顺序：可见顺序与落点都跟着走 ——
