@@ -1,12 +1,20 @@
 #pragma once
 
 #include <QElapsedTimer>
+#include <QFuture>
 #include <QObject>
+#include <QPromise>
+#include <QQueue>
 #include <QThreadPool>
 #include <QTimer>
 
 #include <array>
 #include <atomic>
+#include <exception>
+#include <functional>
+#include <memory>
+#include <type_traits>
+#include <utility>
 
 #include "MemoryBudgetLedger.h"
 
@@ -57,6 +65,32 @@ public:
     bool tryAcquire(Lane lane);
     void release(Lane lane);
 
+    // Required work waits for its lane instead of bypassing the quota.
+    template <typename Work>
+    auto submit(Lane lane, Work work) -> QFuture<std::invoke_result_t<Work &>>
+    {
+        using Result = std::invoke_result_t<Work &>;
+        auto promise = std::make_shared<QPromise<Result>>();
+        promise->start();
+        auto future = promise->future();
+        m_pending[int(lane)].enqueue([promise, work = std::move(work)]() mutable {
+            if (!promise->isCanceled()) {
+                try {
+                    if constexpr (std::is_void_v<Result>) {
+                        work();
+                    } else {
+                        promise->addResult(work());
+                    }
+                } catch (...) {
+                    promise->setException(std::current_exception());
+                }
+            }
+            promise->finish();
+        });
+        dispatch();
+        return future;
+    }
+
     // 前台优先：进入/退出前台交互（看图/翻图/缩放）。活跃 >0 即冻结 Background。
     void beginInteractive();
     void endInteractive();
@@ -73,11 +107,15 @@ public:
 signals:
     // 空闲 250ms 到点、Background 解冻。ImageProbe / 预读 / 缩略图据此重泵积压。
     void backgroundResumed();
+    void capacityAvailable();
 
 private slots:
     void onIdleTimeout();
 
 private:
+    void dispatch();
+
+    std::array<QQueue<std::function<void()>>, 3> m_pending;
     QThreadPool m_pool;
     MemoryBudgetLedger m_ledger;
     int m_cores = 1;

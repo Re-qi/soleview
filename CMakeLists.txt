@@ -467,6 +467,14 @@ if(BUILD_TESTING)
     add_test(NAME memorybudget.pure COMMAND soleview-memorybudget-test)
     soleview_reset_integrity_label(soleview-memorybudget-test)
 
+    add_executable(soleview-decodeservice-test
+        tests/unit/decode_service_test.cpp
+        src/DecodeService.cpp src/MemoryBudgetLedger.cpp)
+    target_include_directories(soleview-decodeservice-test PRIVATE src)
+    target_link_libraries(soleview-decodeservice-test PRIVATE Qt6::Core)
+    add_test(NAME decodeservice.pure COMMAND soleview-decodeservice-test)
+    soleview_reset_integrity_label(soleview-decodeservice-test)
+
     # S3a 收尾：PyramidEngine 纯逻辑（层级选择/瓦片边界/资格/总览尺寸/LRU），
     # 不打开 TIFF，只依赖 Qt6::Gui 的 QImage。
     add_executable(soleview-pyramid-engine-test tests/unit/pyramid_engine_test.cpp)

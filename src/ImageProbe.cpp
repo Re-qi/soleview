@@ -315,6 +315,11 @@ public:
         setAutoDelete(true);
     }
 
+    ~ProbeTask() override
+    {
+        DecodeService::instance().release(DecodeService::Lane::Background);
+    }
+
     void run() override
     {
         const ImageProbeResult result = ImageProbe::probeFile(m_path);
@@ -352,6 +357,8 @@ ImageProbe::ImageProbe(QObject *parent)
     // S2.5：探测统一走 DecodeService 共享工作池的 Background 车道；前台活跃时冻结，
     // 解冻后 backgroundResumed 重泵 m_pending。
     connect(&DecodeService::instance(), &DecodeService::backgroundResumed,
+            this, &ImageProbe::pumpPending);
+    connect(&DecodeService::instance(), &DecodeService::capacityAvailable,
             this, &ImageProbe::pumpPending);
 }
 
@@ -405,10 +412,13 @@ void ImageProbe::pumpPending()
     if (DecodeService::instance().backgroundFrozen() || m_pending.isEmpty()) {
         return;
     }
-    const QList<QString> paths = m_pending.values();
-    m_pending.clear();
-    for (const QString &path : paths) {
+    while (!m_pending.isEmpty()) {
+        const QString path = *m_pending.begin();
+        m_pending.erase(m_pending.begin());
         request(path);
+        if (m_pending.contains(path)) {
+            break;
+        }
     }
 }
 
@@ -430,8 +440,6 @@ void ImageProbe::forget(const QString &path)
 void ImageProbe::deliver(const QString &path, qint64 mtimeMs, qint64 size, quint64 gen,
                          const ImageProbeResult &result)
 {
-    // S2.5：无论结果是否被采纳（forget 作废 / 正常交付），车道名额都归还。
-    DecodeService::instance().release(DecodeService::Lane::Background);
     if (gen != m_gen.value(path)) {
         return;   // forget() 之后回来的旧结果：不落缓存，也不通知（调用方已不再关心）
     }
