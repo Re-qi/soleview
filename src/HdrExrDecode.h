@@ -19,6 +19,10 @@ namespace HdrExrDecode {
 bool isHdrSuffix(const QString &suffixLower);
 bool isExrSuffix(const QString &suffixLower);
 
+// 只读文件头拿真实宽高（不解码像素），供主窗 2:1 全景识别使用。
+// 走最短路径：HDR 读分辨率行，EXR 读 dataWindow 属性；失败返回 false。
+bool probeHeader(const QString &path, int *widthOut, int *heightOut);
+
 // 解析失败时 *errOut / *catOut 与 ExtraImageLoader 既有口径一致。
 // exposureEv：曝光补偿（每 ±1 档线性值 ×2 / ×0.5），在色调映射前生效；
 // 0 与自动预览（I3-2 验收基线）逐像素一致（H1-8）。
