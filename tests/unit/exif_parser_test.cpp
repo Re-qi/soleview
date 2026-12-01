@@ -113,6 +113,66 @@ QByteArray rational(quint32 num, quint32 den)
     return b;
 }
 
+// 三段 IFD 的 TIFF（#51）：IFD0 → Exif IFD（0x8769）→ Interop IFD（0xA005）。
+// colorSpace < 0 表示省略 0xA001；interopIndex 为空表示省略 Interop IFD。
+//   offset 0..7    TIFF 头
+//   offset 8       IFD0（1 条：ExifIFDPointer）
+//   offset 26      Exif IFD（0xA001 + 0xA005，最少 1 条）
+//   offset 56      Interop IFD（1 条：InteropIndex）
+QByteArray buildTiffColored(int colorSpace, const QByteArray &interopIndex)
+{
+    const bool hasInterop = !interopIndex.isEmpty();
+    const int exifIfd = 26;
+    const int ifd0Entries = 1;
+    const int exifEntries = (colorSpace >= 0 ? 1 : 0) + (hasInterop ? 1 : 0);
+    const int exifIfdLen = 2 + 12 * exifEntries + 4;
+    const int interopIfd = exifIfd + exifIfdLen;
+
+    QByteArray tiff;
+    tiff.append("II", 2);
+    wrLE16(tiff, 42);
+    wrLE32(tiff, 8);
+
+    // IFD0
+    wrLE16(tiff, quint16(ifd0Entries));
+    wrLE16(tiff, 0x8769);
+    wrLE16(tiff, 4);
+    wrLE32(tiff, 1);
+    wrLE32(tiff, quint32(exifIfd));
+    wrLE32(tiff, 0);
+
+    // Exif IFD
+    wrLE16(tiff, quint16(exifEntries));
+    if (colorSpace >= 0) {
+        wrLE16(tiff, 0xA001);
+        wrLE16(tiff, 3);            // SHORT
+        wrLE32(tiff, 1);
+        wrLE16(tiff, quint16(colorSpace));
+        tiff.append(char(0));
+        tiff.append(char(0));       // 内联值高位补零
+    }
+    if (hasInterop) {
+        wrLE16(tiff, 0xA005);
+        wrLE16(tiff, 4);            // LONG
+        wrLE32(tiff, 1);
+        wrLE32(tiff, quint32(interopIfd));
+    }
+    wrLE32(tiff, 0);
+
+    // Interop IFD
+    if (hasInterop) {
+        wrLE16(tiff, 1);
+        wrLE16(tiff, 0x0001);
+        wrLE16(tiff, 2);            // ASCII
+        wrLE32(tiff, quint32(interopIndex.size()));
+        QByteArray inlineVal = interopIndex.left(4);
+        inlineVal.append(QByteArray(4 - inlineVal.size(), char(0)));
+        tiff.append(inlineVal);
+        wrLE32(tiff, 0);
+    }
+    return tiff;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -258,6 +318,52 @@ int main(int argc, char **argv)
         const ExifParser::Dpi d = ExifParser::dpi(dir.path() + QStringLiteral("/unit_cm.jpg"));
         CHECK(std::fabs(d.x - 254.0) < 0.01);
         CHECK(std::fabs(d.y - 508.0) < 0.01);
+    }
+
+    // 用例 6（#51）：EXIF 声明色彩空间——AdobeRGB tagged（0xFFFF + R03）必须认成
+    // AdobeRgb；sRGB（1 或 R98）认成 SRgb；Uncalibrated 但 InteropIndex 不认识时
+    // 只能给 Uncalibrated（调用方据此不做转换）；没有相关标签就是 Unknown。
+    {
+        auto taggedOf = [&dir](const QString &name, const QByteArray &tiff) {
+            if (!writeBytes(dir, name, wrapApp1(tiff))) {
+                return ExifParser::TaggedColorSpace::Unknown;
+            }
+            return ExifParser::taggedColorSpace(dir.path() + QLatin1Char('/') + name);
+        };
+        CHECK(taggedOf(QStringLiteral("cs_adobe.jpg"),
+                       buildTiffColored(0xFFFF, QByteArray("R03\0", 4)))
+              == ExifParser::TaggedColorSpace::AdobeRgb);
+        CHECK(taggedOf(QStringLiteral("cs_srgb.jpg"),
+                       buildTiffColored(1, QByteArray()))
+              == ExifParser::TaggedColorSpace::SRgb);
+        // 1 = sRGB 且 Interop R03 自相矛盾：以 0xA001 为准（R03 不推翻显式声明）
+        CHECK(taggedOf(QStringLiteral("cs_conflict.jpg"),
+                       buildTiffColored(1, QByteArray("R03\0", 4)))
+              == ExifParser::TaggedColorSpace::SRgb);
+        CHECK(taggedOf(QStringLiteral("cs_uncal.jpg"),
+                       buildTiffColored(0xFFFF, QByteArray("R99\0", 4)))
+              == ExifParser::TaggedColorSpace::Uncalibrated);
+        CHECK(taggedOf(QStringLiteral("cs_r98.jpg"),
+                       buildTiffColored(0xFFFF, QByteArray("R98\0", 4)))
+              == ExifParser::TaggedColorSpace::SRgb);
+        // 省略 0xA001，只给 InteropIndex R03：仍按 AdobeRGB 认
+        CHECK(taggedOf(QStringLiteral("cs_onlyinterop.jpg"),
+                       buildTiffColored(-1, QByteArray("R03\0", 4)))
+              == ExifParser::TaggedColorSpace::AdobeRgb);
+
+        // 既有正常样本（无 ColorSpace/Interop）→ Unknown，不凭空标注
+        CHECK(ExifParser::taggedColorSpace(dir.path() + QStringLiteral("/good.jpg"))
+              == ExifParser::TaggedColorSpace::Unknown);
+        // 非 EXIF 文件 / 不存在的路径：Unknown，不崩溃
+        QFile plain(dir.path() + QStringLiteral("/plain.jpg"));
+        if (plain.open(QIODevice::WriteOnly)) {
+            plain.write(QByteArray("\xFF\xD8\xFF\xD9", 4));
+            plain.close();
+        }
+        CHECK(ExifParser::taggedColorSpace(dir.path() + QStringLiteral("/plain.jpg"))
+              == ExifParser::TaggedColorSpace::Unknown);
+        CHECK(ExifParser::taggedColorSpace(dir.path() + QStringLiteral("/nope.jpg"))
+              == ExifParser::TaggedColorSpace::Unknown);
     }
 
     if (g_failures == 0) {

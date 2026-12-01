@@ -34,6 +34,13 @@ QImage legacyPrepare(const QImage &raw, const PrepareOptions &opt);
 // 旧调用点（启动预解码、主线程回退路径）保持零开销。
 QImage prepare(const QImage &raw, const PrepareOptions &opt, int seq = 0);
 
+// 带源文件路径的版本（#51）：解码器没给内嵌 ICC 时，用 EXIF 声明的色彩空间
+// （0xA001 + InteropIndex R03/R98）补一次标注，再走同一套 ICC→sRGB。
+// 典型场景：相机直出的 AdobeRGB tagged JPEG（无 ICC），此前被当 sRGB 上屏而发灰。
+// 已带内嵌 ICC 的图完全不受影响（先判 colorSpace().isValid()）。
+QImage prepare(const QString &sourcePath, const QImage &raw, const PrepareOptions &opt,
+               int seq = 0);
+
 // 就绪帧缓存键：图源路径 + 文件 mtime + imageIcc + hdrTonemap + 显示器
 // profile 标识。切 ICC/HDR 开关、换屏、profile 更新、文件改动都不会取到错帧。
 QString cacheKey(const QString &path, qint64 mtimeSec,
