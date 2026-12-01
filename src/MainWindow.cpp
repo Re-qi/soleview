@@ -3259,9 +3259,14 @@ QMenu *MainWindow::buildHamburgerMenu()
     auto *menu = makeHamburgerMenu(this, 256);
 
     // —— 文件 ——
+    // 打印固定在汉堡菜单**根级**的文件段：三横菜单的显隐不读 config/appmenu/*
+    // （与右键菜单独立），所以这里天然不受 group_file 等开关影响；此前它挂在
+    // 二级「编辑与转换」里，用户逐行扫顶层菜单完全看不到，视为入口缺失。
+    // 与 Ctrl+P 共用同一个 QAction，菜单点击与快捷键行为一致。
     addHamburgerAction(menu, actOpen, "image", "open_image");
     addHamburgerAction(menu, actSaveAs, "save-edit");
     addHamburgerAction(menu, actRename, "pencil");
+    addHamburgerAction(menu, actPrint, "printer", "print");
     menu->addSeparator();
 
     // —— 幻灯片播放 › ——
@@ -3299,7 +3304,7 @@ QMenu *MainWindow::buildHamburgerMenu()
     edit->setActionIcon(addMenuItem(edit, tr("转换图片 (旋转/裁剪)"), QStringLiteral("Ctrl+T"),
                                    [this]() { onBatchConvert(); }), "imageproc");
     addHamburgerAction(edit, actWallpaper, "monitor", "wallpaper");
-    addHamburgerAction(edit, actPrint, "printer", "print");
+    // 打印已提升到汉堡菜单根级文件段（见 buildHamburgerMenu），此处不再重复挂。
     addHamburgerAction(edit, actOpenWithEditor, "pencil", "open_editor");
 
     // —— 复制到 › ——
@@ -6980,6 +6985,89 @@ void MainWindow::runSmokeCommand(const QString &cmd)
             ts << "commands=" << seq << '\n';
         }
         menu->deleteLater();
+    }
+    // printprobe:<menu|key> —— 打印入口端到端探针：menu 从汉堡菜单根级行触发，
+    // key 注入真实 Ctrl+P 按键；随后抓当前模态 QPrintDialog 落证据并主动关闭，
+    // 证明两条入口都能弹原生打印对话框且不卡死。报告里的 hamburgerPrintDepth
+    // 是 print 在汉堡菜单里的层级（0=根级，>0=被折进子菜单）。
+    else if (c.startsWith(QLatin1String("printprobe:"))) {
+        const QString mode = c.mid(11);
+        // 证据落绝对路径，不依赖进程 CWD；冒烟用独立配置路径天然指向用例目录。
+        const QString cfgPath = qEnvironmentVariable("SOLEVIEW_CONFIG_PATH");
+        const QString outDir = cfgPath.isEmpty()
+                               ? QDir::current().absoluteFilePath(QStringLiteral("Temp"))
+                               : QFileInfo(cfgPath).absolutePath()
+                                     + QStringLiteral("/Temp");
+        QDir().mkpath(outDir);
+        QMenu *root = buildHamburgerMenu();
+        const std::function<int(QMenu *, int)> findPrint =
+            [&findPrint](QMenu *m, int depth) -> int {
+            for (QAction *a : m->actions()) {
+                if (a->property("appmenu.id").toString() == QLatin1String("print")) {
+                    return depth;
+                }
+                if (QMenu *sub = a->menu()) {
+                    const int nested = findPrint(sub, depth + 1);
+                    if (nested >= 0) {
+                        return nested;
+                    }
+                }
+            }
+            return -1;
+        };
+        const int depth = findPrint(root, 0);
+        QAction *printAction = nullptr;
+        for (QAction *a : root->actions()) {
+            if (a->property("appmenu.id").toString() == QLatin1String("print")) {
+                printAction = a;
+                break;
+            }
+        }
+        // 检测定时器必须先挂：onPrint 的 QPrintDialog::exec() 会阻塞当前调用栈，
+        // 若等触发返回后再挂，定时器要排到对话框关闭之后，截图前根本来不及跑。
+        const bool willSend = mode == QLatin1String("key")
+                              || (mode == QLatin1String("menu") && printAction);
+        QTimer::singleShot(1000, this, [this, mode, depth, willSend, outDir]() {
+            QWidget *top = QApplication::activeModalWidget();
+            if (!top) {
+                for (QWidget *w : QApplication::topLevelWidgets()) {
+                    if (w->isVisible() && qobject_cast<QPrintDialog *>(w)) {
+                        top = w;
+                        break;
+                    }
+                }
+            }
+            QPrintDialog *dlg = qobject_cast<QPrintDialog *>(top);
+            QDir().mkpath(outDir);
+            const QString png = outDir + QStringLiteral("/print-dialog-") + mode
+                                + QStringLiteral(".png");
+            if (dlg) {
+                dlg->grab().save(png);
+            }
+            if (QFile f(outDir + QStringLiteral("/print-probe.txt"));
+                f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+                QTextStream ts(&f);
+                ts.setEncoding(QStringConverter::Utf8);
+                ts << "mode=" << mode
+                   << " sent=" << (willSend ? 1 : 0)
+                   << " hamburgerPrintDepth=" << depth
+                   << " dialog=" << (dlg ? 1 : 0)
+                   << " class=" << (top ? QString::fromLatin1(top->metaObject()->className())
+                                        : QStringLiteral("none"))
+                   << " png=" << png << '\n';
+            }
+            if (dlg) {
+                dlg->reject();
+            }
+        });
+
+        if (mode == QLatin1String("key")) {
+            QKeyEvent ev(QEvent::KeyPress, Qt::Key_P, Qt::ControlModifier);
+            QCoreApplication::sendEvent(this, &ev);
+        } else if (mode == QLatin1String("menu") && printAction) {
+            printAction->trigger();
+        }
+        root->deleteLater();
     }
     else if (c.startsWith(QLatin1String("tophover:"))) {
         if (m_topBar) m_topBar->probeHover(c.mid(9).toInt());
