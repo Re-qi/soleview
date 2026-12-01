@@ -444,6 +444,14 @@ if(BUILD_TESTING)
     add_test(NAME zoommotion.pure COMMAND soleview-zoommotion-test)
     soleview_reset_integrity_label(soleview-zoommotion-test)
 
+    # #57 铬件字体族栈：按界面语言给族栈，并在真实字体库里核对「具/信」的出形字体。
+    # 不建窗口（offscreen），只查族名与字形来源——截图看不出该信息。
+    add_executable(soleview-uifont-test tests/unit/ui_font_test.cpp)
+    target_include_directories(soleview-uifont-test PRIVATE src)
+    target_link_libraries(soleview-uifont-test PRIVATE Qt6::Gui)
+    add_test(NAME uifont.pure COMMAND soleview-uifont-test)
+    soleview_reset_integrity_label(soleview-uifont-test)
+
     # D2-2：解码优先级队列纯逻辑（抢占/去重/上限收敛），不依赖线程与解码器。
     add_executable(soleview-decodequeue-test
         tests/unit/decode_queue_test.cpp

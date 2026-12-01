@@ -9,6 +9,7 @@
 #include <QRect>
 #include <QSet>
 #include <QString>
+#include <QStringList>
 #include <QVector>
 #include <QWidget>
 
@@ -31,6 +32,10 @@ namespace Chrome {
 QString skinDir();
 QPixmap skinPixmap(const QString &name);
 QPixmap skinFrame(const QString &name, int idx);
+
+// 铬件字体族栈（按界面语言，见 UiFont.h）。验收探针与单测用这一份，避免取证
+// 口径与实际绘制各说一套。
+QStringList uiFontFamilies();
 
 // ===========================================================================
 // 按钮状态（标题栏 / 命令栏 / 底部胶囊共用的唯一一份状态描述）

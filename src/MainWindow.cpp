@@ -6,10 +6,12 @@
 #include "DockLayout.h"
 #include "DialogShell.h"
 #include "FlipProbe.h"
+#include "LanguageRuntime.h"
 #include "PerfProbe.h"
 #include "PhotoFolderPanel.h"
 #include "RenameDialog.h"
 #include "ThemeProbe.h"
+#include "UiFont.h"
 
 #include <QFutureWatcher>
 
@@ -71,6 +73,9 @@
 #include <QResizeEvent>
 #include <QShowEvent>
 #include <QTextStream>
+#include <QFontInfo>
+#include <QGlyphRun>
+#include <QTextLayout>
 #include <QTimer>
 #include <QToolTip>
 #include <QTransform>
@@ -8573,8 +8578,46 @@ void MainWindow::runSmokeCommand(const QString &cmd)
             }
         }
     }
-    // 验收探针：单独弹出汉堡「浏览与显示」子菜单并自渲染截图（锁定窗口大小
-    // 勾选态取证）。定位语言无关：该子菜单同时含 actPrevFrame/actNextFrame。
+    // 验收探针：铬件字体取证（#57）。写当前界面语言、族栈、主字体，以及
+    // 「具」「信」两个字最终由哪个字体出形（QTextLayout 的字形 rund 的 rawFont，
+    // 这是唯一能证明「拿的是简中还是日文字形来源」的口径，截图看不出族名）。
+    else if (c.startsWith(QLatin1String("fontprobe"))) {
+        QString out = QStringLiteral("Temp/font-report.txt");
+        if (c.startsWith(QLatin1String("fontprobe:"))) {
+            out = c.mid(10).trimmed();
+        }
+        QFile f(out);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            QTextStream ts(&f);
+            const QString lang = LangRuntime::Manager::instance().effectiveCode();
+            const QFont chrome = UiFont::font(12, QFont::Normal, lang);
+            ts << "lang=" << lang << "\n";
+            ts << "families=" << Chrome::uiFontFamilies().join(QLatin1Char('|')) << "\n";
+            ts << "primary=" << QFontInfo(chrome).family() << "\n";
+            for (const QString &ch : {QStringLiteral("具"), QStringLiteral("信")}) {
+                QTextLayout layout(ch, chrome);
+                QTextOption opt;
+                opt.setWrapMode(QTextOption::NoWrap);
+                layout.setTextOption(opt);
+                layout.beginLayout();
+                QTextLine line = layout.createLine();
+                layout.endLayout();
+                QString fam = QStringLiteral("<none>");
+                if (line.isValid()) {
+                    const QList<QGlyphRun> runs = line.glyphRuns();
+                    for (const QGlyphRun &run : runs) {
+                        const QString name = run.rawFont().familyName();
+                        if (!name.isEmpty()) {
+                            fam = name;
+                            break;
+                        }
+                    }
+                }
+                ts << "glyph_" << ch << "=" << fam << "\n";
+            }
+        }
+    }
+    // 验收探针：单独弹出汉堡「浏览与显示」子菜单并自渲染截图（锁定窗口大小    // 勾选态取证）。定位语言无关：该子菜单同时含 actPrevFrame/actNextFrame。
     else if (c.startsWith(QLatin1String("lockmenu"))) {
         QString out = QStringLiteral("Temp/lock-menu.png");
         if (c.startsWith(QLatin1String("lockmenu:"))) {
