@@ -655,6 +655,15 @@ ImageCanvas::ImageCanvas(QWidget *parent)
     m_zoomTimer.setTimerType(Qt::PreciseTimer);
     m_zoomTimer.setInterval(16);
     connect(&m_zoomTimer, &QTimer::timeout, this, &ImageCanvas::stepZoomAnimation);
+
+    // S2.5（#62）：重采样抢 InteractiveFast 名额失败时（预览/可见缩略图占满 2 个名额）
+    // 会静默丢弃、画面停在模糊预览。连接 capacityAvailable：名额释放即重触发一次，
+    // startPendingSample 内部会按「是否仍需重采样 + m_sampleRunning」自行短路，幂等安全。
+    connect(&DecodeService::instance(), &DecodeService::capacityAvailable, this, [this]() {
+        if (!m_sampleRunning) {
+            startPendingSample();
+        }
+    });
 }
 
 void ImageCanvas::setLogoVisible(bool on)

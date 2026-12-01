@@ -119,7 +119,10 @@ signals:
     void loadFailed(const QString &path, const QString &error, LoadErrorCategory category);
 
 private:
-    void startFullDecode(const QString &path, const QSize &previewSize, quint64 generation);
+    // evictRetried=true：本次是「内存预算不足 → 淘汰后重派」的第二轮。此时若再越
+    // 水位就不再重派，直接按「内存预算不足」友好拒绝（防 evict→重派→evict 死循环）。
+    void startFullDecode(const QString &path, const QSize &previewSize, quint64 generation,
+                         bool evictRetried = false);
     void finishFullDecode(const QString &path, const QImage &img,
                              quint64 generation, const QString &error = QString(),
                              LoadErrorCategory category = LoadErrorCategory::None);

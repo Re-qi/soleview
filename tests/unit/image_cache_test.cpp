@@ -595,6 +595,69 @@ int main(int argc, char **argv)
         CHECK(err.isEmpty());
     }
 
+    // —— 用例 17：#61 跨线程 reserve 失败 → GUI 淘汰 → 重派后首次成功出图 ——
+    // 复现根因：reserveInFlight 在解码 worker 线程调用，其内部 evictor 跨线程时异步
+    // 投递淘汰并立即返回 0，导致「淘汰尚未生效就复查」误报预算不足。修复后：首次失败
+    // 且主缓存有可淘汰条目时，投递回 GUI 线程 evictForBudget 后单次重派，最终成功出图。
+    {
+        constexpr qint64 kGiB = qint64(1) << 30;
+        constexpr qint64 kMiB = qint64(1) << 20;
+        auto &ledger = DecodeService::instance().ledger();
+        ledger.configure(4 * kGiB);   // 低档：总水位 192+32+192 = 416 MiB
+
+        ImageCache cache;
+        Collector col;
+        col.attach(cache);
+
+        // 图 A（2500×2500×4 ≈ 23.8 MiB > 16 MiB 预留门限）先入缓存，作为可淘汰的旧条目。
+        const QString a = writePng(tmp, QStringLiteral("evict-a.png"), QSize(2500, 2500), Qt::red);
+        cache.requestFull(a, QSize(), false);
+        CHECK_MSG(waitUntil(cache, [&]() { return col.fullPaths.contains(a); }),
+                  "等待图 A 入缓存超时");
+
+        // 模拟主缓存已被旧图占满：账本主缓存水位推近总水位（400 MiB < 416 MiB）。
+        ledger.setMainCacheBytes(400 * kMiB);
+
+        // 图 B：请求时 reserve(23.8 MiB) 使 400+23.8 > 416 越水位 → 应淘汰图 A + 重派，
+        // 最终成功出图，而不是误报「内存预算不足」。
+        const QString b = writePng(tmp, QStringLiteral("evict-b.png"), QSize(2500, 2500), Qt::blue);
+        bool failedB = false;
+        QObject::connect(&cache, &ImageCache::loadFailed, &cache,
+                         [&](const QString &path, const QString &, LoadErrorCategory) {
+                             if (path == b) {
+                                 failedB = true;
+                             }
+                         });
+        cache.requestFull(b, QSize(), false);
+        CHECK_MSG(waitUntil(cache, [&]() { return col.fullPaths.contains(b) || failedB; }),
+                  "等待图 B 出图或失败超时");
+        CHECK_MSG(col.fullPaths.contains(b),
+                  "图 B 应成功出图（淘汰+重派），不应误报内存预算不足");
+        CHECK_MSG(!failedB, "图 B 不应走 budget-short 失败路径");
+
+        ledger.configure();   // 恢复真实内存选档，避免影响后续用例
+    }
+
+    // —— 用例 18：#61 缩略图 L1 缓存字节回填账本 ——
+    {
+        auto &ledger = DecodeService::instance().ledger();
+        const qint64 before = ledger.thumbCacheBytes();
+        ImageCache cache;
+        const QString p = writePng(tmp, QStringLiteral("thumb-ledger.png"),
+                                   QSize(80, 60), Qt::green);
+        cache.requestThumbnail(p, QSize(40, 30), ImageCache::ThumbPriority::Visible);
+        bool gotThumb = false;
+        QObject::connect(&cache, &ImageCache::thumbnailReady, &cache,
+                         [&](const QString &path, const QImage &img) {
+                             if (path == p && !img.isNull()) {
+                                 gotThumb = true;
+                             }
+                         });
+        CHECK_MSG(waitUntil(cache, [&]() { return gotThumb; }), "等待缩略图就绪超时");
+        CHECK_MSG(ledger.thumbCacheBytes() > before,
+                  "缩略图 L1 缓存字节应回填账本（插入后增大）");
+    }
+
     BootPreloader::reset();
 
     if (g_failures == 0) {

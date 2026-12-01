@@ -909,7 +909,7 @@ void ImageCache::setPreviewModeLive(bool known, bool on)
 }
 
 void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
-                                 quint64 generation)
+                                 quint64 generation, bool evictRetried)
 {
     // 本车道只解全量；预览快帧由独立预览池先发（D2-1），这里不再重复解一遍。
     // S0：序号必须在 GUI 线程入口捕获一次带进 worker。连翻时 worker 里再读
@@ -926,7 +926,7 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
     // 全量解码走 Heavy 车道（RAW/EXR/大图/普通全量统一入重车道，受
     // qBound(1, cores/2, 4) 名额约束，防止多张超大图同时撑爆内存）。
     DecodeService::instance().submit(DecodeService::Lane::Heavy, [this, guard = QPointer<ImageCache>(this), path, previewSize, generation, noRaw,
-                                      hdrTonemap, imageIcc, hdrEv, cancel, seq]() {
+                                      hdrTonemap, imageIcc, hdrEv, cancel, seq, evictRetried]() {
         // 后台帧准备：与基线主线程旧路径同一操作、同一顺序（先 toneMap 再 ICC→sRGB）。
         const DisplayFrame::PrepareOptions frameOpt{imageIcc, hdrTonemap};
         auto prepareFrame = [&frameOpt, seq](const QImage &im) {
@@ -1035,6 +1035,24 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
             if (estBytes > kMinReserveBytes) {
                 if (DecodeService::instance().ledger().reserveInFlight(estBytes)) {
                     memGuard = std::make_shared<MemoryReserve>(MemoryReserve{estBytes});
+                } else if (!evictRetried
+                           && DecodeService::instance().ledger().mainCacheBytes() > 0) {
+                    // #61：reserveInFlight 来自解码 worker，其内部 evictor 跨线程时
+                    // 异步投递淘汰并立即返回 0，导致「淘汰尚未生效就复查」误判预算不足。
+                    // 首次失败且主缓存确有可淘汰条目时，不直接报错：投递回 GUI 线程
+                    // 同步执行 evictForBudget（它只碰 QCache，只能在 GUI 线程跑），随后
+                    // 单次重派本任务（evictRetried=true 防死循环，仍受代次/cancel 保护）。
+                    // 绝不用 BlockingQueuedConnection 等 GUI 线程——会与退出时的
+                    // waitForDone 构成死锁；这里异步投递后直接 return，由重派轮继续。
+                    QMetaObject::invokeMethod(guard,
+                        [this, guard, path, previewSize, generation, estBytes]() {
+                            if (guard.isNull()) {
+                                return;
+                            }
+                            guard->evictForBudget(estBytes);
+                            guard->startFullDecode(path, previewSize, generation, true);
+                        }, Qt::QueuedConnection);
+                    return;
                 } else {
                     const QString msg = QCoreApplication::translate(
                         "ImageCache", "内存预算不足，已跳过解码（约需 %1 MB）")
@@ -1397,6 +1415,8 @@ void ImageCache::forgetPath(const QString &path)
             m_thumbCache.remove(key);
         }
     }
+    // #61：缩略图 L1 缓存按路径淘汰后回填账本（只计 L1，口径同插入处）。
+    DecodeService::instance().ledger().setThumbCacheBytes(m_thumbCache.totalCost());
     const QList<QString> displayKeys = m_thumbDisplay.keys();
     for (const QString &key : displayKeys) {
         if (key.startsWith(prefix)) {
@@ -1607,6 +1627,11 @@ void ImageCache::startThumbJobs()
             if (m_thumbEpoch.value(path) == epoch) {
                 if (!img.isNull()) {
                     m_thumbCache.insert(key, new QImage(img), qMax(1, imageCostBytes(img)));
+                    // #61：缩略图 L1 缓存占用回填账本（供 overBudget / 淘汰决策）。
+                    // 只计 m_thumbCache（L1 解码缩放原图）；m_thumbDisplay 是 L2 上屏
+                    // 格式位图、与 L1 是同一张图的派生副本，若同计会 double-count，
+                    // 且 §4.4 缩略图上限对应 L1 的 64MB 预算口径。
+                    DecodeService::instance().ledger().setThumbCacheBytes(m_thumbCache.totalCost());
                     const QImage display = toDisplayFormat(img);
                     m_thumbDisplay.insert(key, new QImage(display),
                                           qMax(1, imageCostBytes(display)));
@@ -1629,6 +1654,8 @@ void ImageCache::clear()
     m_thumbDisplay.clear();
     m_thumbQueue.clear();
     m_thumbInFlight.clear();
+    // #61：清空后把缩略图 L1 占用归零回填账本（主帧缓存占用由调用方/insertFull 维护）。
+    DecodeService::instance().ledger().setThumbCacheBytes(0);
 }
 
 void ImageCache::clearFull()
