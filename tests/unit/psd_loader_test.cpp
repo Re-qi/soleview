@@ -41,11 +41,12 @@ void wrBE32(QByteArray &b, quint32 v)
 // imagePayload：Image Data 段压缩字之后的通道载荷。
 QByteArray buildPsd(int width, int height, quint16 channels, quint16 depth,
                     quint16 colorMode, const QByteArray &layerMaskBytes,
-                    quint16 compression, const QByteArray &imagePayload)
+                    quint16 compression, const QByteArray &imagePayload,
+                    quint16 version = 1)
 {
     QByteArray b;
     b.append("8BPS", 4);
-    wrBE16(b, 1);                          // 版本 1（PSD）
+    wrBE16(b, version);                    // 1 = PSD，2 = PSB
     b.append(QByteArray(6, char(0)));      // 保留字段必须为 0
     wrBE16(b, channels);
     wrBE32(b, quint32(height));
@@ -55,7 +56,13 @@ QByteArray buildPsd(int width, int height, quint16 channels, quint16 depth,
 
     wrBE32(b, 0);                          // ColorModeData 段长度 0
     wrBE32(b, 0);                          // ImageResources 段长度 0
-    wrBE32(b, quint32(layerMaskBytes.size()));
+    // PSB（version 2）的 Layer/Mask 段长度是 8 字节，PSD 是 4 字节。
+    if (version == 2) {
+        wrBE32(b, 0);
+        wrBE32(b, quint32(layerMaskBytes.size()));
+    } else {
+        wrBE32(b, quint32(layerMaskBytes.size()));
+    }
     b.append(layerMaskBytes);
 
     wrBE16(b, compression);
@@ -145,6 +152,63 @@ int main(int argc, char **argv)
         const PsdDocument doc = PsdLoader::load(dir.path() + QStringLiteral("/trunc_image.psd"), false);
         CHECK(!doc.valid());
         CHECK(doc.errorCategory != LoadErrorCategory::None);
+    }
+
+    // 用例 2d：PSB（version 2）分支——最小 v2 文件同样要能取到原始合成预览。
+    // 修复前测试只验了 isPsdPath("x.psb")，没有任何 PSB 解码覆盖。
+    {
+        const int w = 2, h = 2;
+        const QByteArray rPlane = QByteArray::fromRawData("\x11\x00\x00\x00", 4);
+        const QByteArray gPlane = QByteArray::fromRawData("\x22\x00\x00\x00", 4);
+        const QByteArray bPlane = QByteArray::fromRawData("\x33\x00\x00\x00", 4);
+        QByteArray payload;
+        payload.append(rPlane);
+        payload.append(gPlane);
+        payload.append(bPlane);
+
+        const QByteArray psb = buildPsd(w, h, 3, 8, 3, QByteArray(), 0, payload, 2 /*PSB*/);
+        CHECK(writeBytes(dir, QStringLiteral("good.psb"), psb));
+        const PsdDocument doc = PsdLoader::load(dir.path() + QStringLiteral("/good.psb"), false);
+        CHECK(doc.valid());
+        CHECK(doc.canvasSize == QSize(w, h));
+        CHECK(doc.errorCategory == LoadErrorCategory::None);
+        CHECK(doc.composite.size() == QSize(w, h));
+        CHECK(qRed(doc.composite.pixel(0, 0)) == 0x11);
+        CHECK(qGreen(doc.composite.pixel(0, 0)) == 0x22);
+        CHECK(qBlue(doc.composite.pixel(0, 0)) == 0x33);
+    }
+
+    // 用例 2e：超大 PSB 走降采样预览，而不是误判「画布尺寸异常」。
+    // 真实样本实测：E:\A1\XiaoMiFeng\测试素材\...\top100\heic1502a.psb，version 2，
+    // 69536×22230（1,545,785,280 像素）、8bit RGB/3 通道/RAW、4,637,379,310 字节，
+    // Image Resource 1036 内嵌 160×51 JPEG 缩略图。修复前 load() 0ms 返回
+    // Corrupt / "PSD 画布尺寸异常或超出限制"、composite 空；修复后抽样合成段取到
+    // 约 1024×327 的降采样预览（抽样读取约 68MB，未整读 4.6GB）。
+    // 4.6GB 文件不适合入库做单测，这里构造 32000×40 的最小超大 PSB（宽 > 30000
+    // 触发同一门限，仅 3.84MB）验证同一条抽样路径。
+    {
+        const int w = 32000, h = 40;
+        const int pixels = w * h;
+        QByteArray payload;
+        payload.append(QByteArray(pixels, char(0x11)));
+        payload.append(QByteArray(pixels, char(0x22)));
+        payload.append(QByteArray(pixels, char(0x33)));
+        const QByteArray psb = buildPsd(w, h, 3, 8, 3, QByteArray(), 0, payload, 2 /*PSB*/);
+        CHECK(writeBytes(dir, QStringLiteral("huge.psb"), psb));
+
+        const PsdDocument doc = PsdLoader::load(dir.path() + QStringLiteral("/huge.psb"), false);
+        CHECK(doc.valid());
+        CHECK(doc.errorCategory == LoadErrorCategory::None);
+        CHECK(doc.canvasSize == QSize(w, h));
+        CHECK(doc.composite.width() > 0 && doc.composite.height() > 0);
+        CHECK(doc.composite.width() <= 1024);
+        CHECK(qRed(doc.composite.pixel(0, 0)) == 0x11);
+        CHECK(qGreen(doc.composite.pixel(0, 0)) == 0x22);
+        CHECK(qBlue(doc.composite.pixel(0, 0)) == 0x33);
+        bool hasDownsampleNote = false;
+        for (const QString &note : doc.limitations)
+            if (note.contains(QStringLiteral("降采样"))) hasDownsampleNote = true;
+        CHECK(hasDownsampleNote);
     }
 
     // 用例 3：isPsdPath 扩展名边界（大小写 / 别名 / 伪后缀 / 无后缀）。
