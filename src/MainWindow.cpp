@@ -60,6 +60,7 @@
 #include <QRandomGenerator>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QSlider>
 #include <QStackedWidget>
 #include <QSet>
 #include <QScreen>
@@ -497,6 +498,12 @@ MainWindow::MainWindow(QWidget *parent, bool gpuCanvas)
     connect(m_topBar, &Chrome::TopBar::hdrClicked, this, &MainWindow::toggleHdrPanel);
     connect(m_hdrPanel, &HdrPanel::modePicked, this, &MainWindow::applyHdrMode);
     connect(m_hdrPanel, &HdrPanel::evPicked, this, &MainWindow::applyHdrExposure);
+    // 收起后把焦点交回画布：Popup 关掉时键盘焦点会留在已隐藏的浮层上。
+    connect(m_hdrPanel, &HdrPanel::closed, this, [this]() {
+        if (m_canvas) {
+            m_canvas->setFocus(Qt::OtherFocusReason);
+        }
+    });
     connect(m_topBar, &Chrome::TopBar::pinToggled, this, &MainWindow::toggleAlwaysOnTop);
     connect(m_topBar, &Chrome::TopBar::menuRequested, this, [this](const QPoint &g) {
         QMenu *menu = buildHamburgerMenu();
@@ -516,7 +523,10 @@ MainWindow::MainWindow(QWidget *parent, bool gpuCanvas)
         menu->exec(g);
         menu->deleteLater();
     });
-    m_hdrTonemap = Config::instance().hdrTonemap();   // 本版恒 false：HDR 入口已移除，旧配置不激活
+    // 旧布尔恒 false（Config::hdrTonemap 不再读旧键）：HDR／EXR 的画面由解码侧的
+    // HdrExrDecode + HdrPreview 自动白点曲线出 SDR 预览，曝光 EV 与三档选择由顶栏
+    // HDR 浮层接管。loader 口保留，等原生 HDR 输出接回来时再按新语义使用。
+    m_hdrTonemap = Config::instance().hdrTonemap();
 
     m_control = new Chrome::ControlBar(this);
     // 底栏样式（DOCK-2）：默认悬浮；配置 floating|capsule|edge，未知值回落悬浮。
@@ -791,6 +801,11 @@ MainWindow::MainWindow(QWidget *parent, bool gpuCanvas)
             connect(windowHandle(), &QWindow::screenChanged, this, [this](QScreen *) {
                 if (m_canvas && Config::instance().monitorIcc()) {
                     m_canvas->reapplyMonitorIcc();
+                }
+                // HDR 浮层跟着换屏重判：另一块屏的 HDR 状态不一定相同，位置也要重新夹紧。
+                if (m_hdrPanel && m_hdrPanel->isVisible()) {
+                    placeHdrPanel();
+                    syncHdrPanelState();
                 }
             });
         }
@@ -5530,6 +5545,8 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
     // 全部对应「已显示」的图；等待提示与失败态就地撤除。
     m_displayedPath = path;
     m_displayedFileMissing = false;   // 画布已接上新图：删除提示态结束
+    // HDR 浮层开着时换图要即时重判：滑块可用性与「当前图是否 HDR／EXR」跟着走。
+    syncHdrPanelState();
     // 全景识别跟着「已显示的图」走：异步读 JPEG 头部，不阻塞上屏。
     updatePanoProbe(path);
     m_displayedIndex = m_dir->files().indexOf(path);
@@ -9299,6 +9316,152 @@ void MainWindow::runSmokeCommand(const QString &cmd)
     else if (c.startsWith(QLatin1String("hdrev:"))) {
         applyHdrExposure(c.mid(6).toDouble());
     }
+    // hdrstat[:out] —— 曝光验收：等刷新帧落屏后，把「当前显示帧」的亮度统计写盘
+    //（sRGB 均值 / 线性均值 / 过曝占比 / 当时 EV）。+1 EV 应约等于线性均值 ×2。
+    else if (c.startsWith(QLatin1String("hdrstat"))) {
+        QString out = QStringLiteral("Temp/hdr-stat.txt");
+        if (c.startsWith(QLatin1String("hdrstat:"))) {
+            out = c.mid(8).trimmed();
+        }
+        QTimer::singleShot(1800, this, [this, out]() {
+            QFile f(out);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+                return;
+            }
+            QTextStream ts(&f);
+            ts << "path=" << m_displayedPath << "\n";
+            ts << "refresh_pending=" << (m_hdrRefreshPath.isEmpty() ? 0 : 1) << "\n";
+            const QImage img = m_currentImage;
+            if (img.isNull()) {
+                ts << "image=none\n";
+                return;
+            }
+            const QImage s = img.scaled(320, 320, Qt::KeepAspectRatio, Qt::SmoothTransformation)
+                                 .convertToFormat(QImage::Format_RGB32);
+            double srgbSum = 0.0;
+            double linSum = 0.0;
+            qint64 over = 0;
+            qint64 n = 0;
+            for (int y = 0; y < s.height(); ++y) {
+                const QRgb *row = reinterpret_cast<const QRgb *>(s.constScanLine(y));
+                for (int x = 0; x < s.width(); ++x) {
+                    const QRgb p = row[x];
+                    const double r = qRed(p) / 255.0;
+                    const double g = qGreen(p) / 255.0;
+                    const double b = qBlue(p) / 255.0;
+                    const double y8 = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                    srgbSum += y8;
+                    linSum += std::pow(y8, 2.2);
+                    if (qRed(p) >= 254 && qGreen(p) >= 254 && qBlue(p) >= 254) {
+                        ++over;
+                    }
+                    ++n;
+                }
+            }
+            ts << QStringLiteral("mean_srgb=%1 mean_linear=%2 over_ratio=%3 ev=%4\n")
+                      .arg(srgbSum / n * 255.0, 0, 'f', 2)
+                      .arg(linSum / n, 0, 'f', 5)
+                      .arg(double(over) / double(n) * 100.0, 0, 'f', 2)
+                      .arg(double(Config::instance().hdrExposureEv()), 0, 'f', 2);
+        });
+    }
+    // hdrprobe[:out] —— H1-8 验收探针：全部走产品同一条事件链路（顶栏按钮命中区 /
+    // 面板自身事件 / 滑条 / 快捷键），不直接改成员。依次验证：
+    //   ① 顶栏 HDR 按钮点击开合 ② 段位点击切档（面板 mode 与配置同步）
+    //   ③ 双击滑条归零 ④ Esc 关面板并回收焦点 ⑤ 开合前后画布视口一致、浮层位置合规。
+    else if (c.startsWith(QLatin1String("hdrprobe"))) {
+        QString out = QStringLiteral("Temp/hdr-probe.txt");
+        if (c.startsWith(QLatin1String("hdrprobe:"))) {
+            out = c.mid(9).trimmed();
+        }
+        QFile f(out);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            QTextStream ts(&f);
+            const auto canvasState = [this]() {
+                if (!m_canvas) {
+                    return QStringLiteral("zoom=none center=none");
+                }
+                const QPointF c = m_canvas->viewCenterNormalized();
+                return QStringLiteral("zoom=%1 center=%2,%3")
+                    .arg(QString::number(m_canvas->zoom(), 'f', 4),
+                         QString::number(c.x(), 'f', 4), QString::number(c.y(), 'f', 4));
+            };
+            // 顶栏 HDR 按钮的真实点击：按下 + 抬起都送给 TopBar 自己命中区。
+            const auto clickTopBarHdr = [this]() {
+                if (!m_topBar) {
+                    return false;
+                }
+                const QRect r = m_topBar->hdrButtonRect();
+                if (r.isNull()) {
+                    return false;
+                }
+                const QPoint local = r.center();
+                const QPointF global(m_topBar->mapToGlobal(local));
+                QMouseEvent press(QEvent::MouseButtonPress, QPointF(local), global, Qt::LeftButton,
+                                  Qt::LeftButton, Qt::NoModifier);
+                QApplication::sendEvent(m_topBar, &press);
+                QMouseEvent release(QEvent::MouseButtonRelease, QPointF(local), global,
+                                    Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+                QApplication::sendEvent(m_topBar, &release);
+                return true;
+            };
+            ts << "canvas_before=" << canvasState() << "\n";
+            ts << "topbar_hdr_rect=" << (m_topBar ? m_topBar->hdrButtonRect().x() : -1) << ","
+               << (m_topBar ? m_topBar->hdrButtonRect().y() : -1) << ","
+               << (m_topBar ? m_topBar->hdrButtonRect().width() : -1) << "x"
+               << (m_topBar ? m_topBar->hdrButtonRect().height() : -1) << "\n";
+            if (m_hdrPanel && m_hdrPanel->isVisible()) {
+                m_hdrPanel->hide();
+            }
+            ts << "click_open=" << (clickTopBarHdr() ? 1 : 0)
+               << " panel_visible=" << (m_hdrPanel && m_hdrPanel->isVisible() ? 1 : 0) << "\n";
+            if (m_hdrPanel) {
+                ts << "panel_geo=" << m_hdrPanel->x() << "," << m_hdrPanel->y() << ","
+                   << m_hdrPanel->width() << "x" << m_hdrPanel->height() << "\n";
+                ts << "mode_initial=" << m_hdrPanel->mode() << "\n";
+                // ① 段位点击：按面板真实命中区发左键
+                for (int seg = 2; seg >= 0; --seg) {
+                    const QRect r = m_hdrPanel->segmentGeometry(seg);
+                    const QPoint local = r.center();
+                    QMouseEvent press(QEvent::MouseButtonPress, QPointF(local),
+                                      QPointF(m_hdrPanel->mapToGlobal(local)), Qt::LeftButton,
+                                      Qt::LeftButton, Qt::NoModifier);
+                    QApplication::sendEvent(m_hdrPanel, &press);
+                    ts << "segment_click=" << seg << " panel_mode=" << m_hdrPanel->mode()
+                       << " config_mode=" << Config::instance().hdrMode() << "\n";
+                }
+                // ② 双击滑条归零：先把 EV 拨到 +1.5，再发真实双击
+                applyHdrExposure(1.5);
+                ts << "ev_before_dblclick=" << m_hdrPanel->ev() << "\n";
+                if (QSlider *slider = m_hdrPanel->exposureSlider()) {
+                    const QPoint local = slider->rect().center();
+                    QMouseEvent dbl(QEvent::MouseButtonDblClick, QPointF(local),
+                                    QPointF(slider->mapToGlobal(local)), Qt::LeftButton,
+                                    Qt::LeftButton, Qt::NoModifier);
+                    QApplication::sendEvent(slider, &dbl);
+                    ts << "slider_value_after=" << slider->value() << "\n";
+                }
+                ts << "ev_after_dblclick=" << m_hdrPanel->ev()
+                   << " config_ev=" << Config::instance().hdrExposureEv() << "\n";
+                ts << "canvas_open=" << canvasState() << "\n";
+                // ③ Esc：关面板 + 焦点回落
+                QKeyEvent esc(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+                QApplication::sendEvent(m_hdrPanel, &esc);
+                ts << "panel_visible_after_esc=" << (m_hdrPanel->isVisible() ? 1 : 0) << "\n";
+                QWidget *focus = QApplication::focusWidget();
+                ts << "focus_widget="
+                   << (focus ? QString::fromLatin1(focus->metaObject()->className())
+                             : QStringLiteral("none"))
+                   << " focus_is_canvas=" << (focus && focus == m_canvas ? 1 : 0) << "\n";
+                // ④ 再点一次顶栏按钮：应重新打开；再点一次：应关闭（开合双向）
+                ts << "click_reopen=" << (clickTopBarHdr() ? 1 : 0)
+                   << " visible=" << (m_hdrPanel->isVisible() ? 1 : 0) << "\n";
+                ts << "click_close=" << (clickTopBarHdr() ? 1 : 0)
+                   << " visible=" << (m_hdrPanel->isVisible() ? 1 : 0) << "\n";
+                ts << "canvas_after=" << canvasState() << "\n";
+            }
+        }
+    }
     else if (c.startsWith(QLatin1String("frameseek:"))) {
         onSeekFrame(c.mid(10).toInt());
     }
@@ -11621,6 +11784,30 @@ bool MainWindow::currentIsHdrImage() const
            || suffix == QLatin1String("exr");
 }
 
+void MainWindow::syncHdrPanelState()
+{
+    if (!m_hdrPanel || !m_hdrPanel->isVisible()) {
+        return;
+    }
+    m_hdrPanel->setState(Config::instance().hdrMode(), Config::instance().hdrExposureEv(),
+                         currentIsHdrImage());
+}
+
+void MainWindow::placeHdrPanel()
+{
+    if (!m_hdrPanel || !m_topBar) {
+        return;
+    }
+    // 贴顶栏左组下方，避免盖住右侧窗口按钮。
+    const QPoint anchor = m_topBar->mapToGlobal(QPoint(96, 0));
+    QPoint target(anchor.x(), anchor.y() + m_topBar->height() + 2);
+    const QRect screen = m_topBar->screen() ? m_topBar->screen()->availableGeometry()
+                                            : QRect(0, 0, 1920, 1080);
+    target.setX(qBound(screen.left() + 8, target.x(), screen.right() - m_hdrPanel->width() - 8));
+    target.setY(qBound(screen.top() + 8, target.y(), screen.bottom() - m_hdrPanel->height() - 8));
+    m_hdrPanel->move(target);
+}
+
 void MainWindow::toggleHdrPanel()
 {
     if (!m_hdrPanel) {
@@ -11632,18 +11819,7 @@ void MainWindow::toggleHdrPanel()
     }
     m_hdrPanel->setState(Config::instance().hdrMode(), Config::instance().hdrExposureEv(),
                          currentIsHdrImage());
-    if (m_topBar) {
-        // 贴顶栏左组下方，避免盖住右侧窗口按钮。
-        const QPoint anchor = m_topBar->mapToGlobal(QPoint(96, 0));
-        QPoint target(anchor.x(), anchor.y() + m_topBar->height() + 6);
-        const QRect screen = m_topBar->screen() ? m_topBar->screen()->availableGeometry()
-                                                : QRect(0, 0, 1920, 1080);
-        target.setX(qBound(screen.left() + 8, target.x(),
-                           screen.right() - m_hdrPanel->width() - 8));
-        target.setY(qBound(screen.top() + 8, target.y(),
-                           screen.bottom() - m_hdrPanel->height() - 8));
-        m_hdrPanel->move(target);
-    }
+    placeHdrPanel();
     m_hdrPanel->show();
     m_hdrPanel->setFocus();
 }
@@ -11653,12 +11829,20 @@ void MainWindow::applyHdrMode(int mode)
     Config::instance().setHdrMode(mode);
     // 本版没有原生 HDR 输出路径：三档都落到 SDR 预览，面板底部已写清原因。
     // 仍按用户选择持久化，等真 HDR 输出（H1-8 后半）接回来时语义不变。
+    // 切档后立刻重判面板状态：不能等下次开合才更新文案。
+    syncHdrPanelState();
 }
 
 void MainWindow::applyHdrExposure(double ev)
 {
+    // 面板滑条只有半档步进，这里保留 ±3 EV 的硬边界（配置口本身可到 ±8）。
     const float exposure = qBound(-3.0f, float(ev), 3.0f);
-    if (!m_cache || !currentIsHdrImage() || m_cache->hdrExposureEv() == exposure) {
+    if (!m_cache || !currentIsHdrImage()) {
+        syncHdrPanelState();
+        return;
+    }
+    if (m_cache->hdrExposureEv() == exposure) {
+        syncHdrPanelState();
         return;
     }
     Config::instance().setHdrExposureEv(exposure);
@@ -11667,6 +11851,7 @@ void MainWindow::applyHdrExposure(double ev)
     m_hdrRefreshPath = m_currentPath;
     m_cache->requestFull(m_currentPath, QSize(), true);
     m_preloadTimer->start();
+    syncHdrPanelState();
 }
 
 void MainWindow::onCopyCurrentFrame()

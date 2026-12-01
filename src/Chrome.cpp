@@ -726,6 +726,17 @@ QRect TopBar::openButtonRect() const
     return QRect();
 }
 
+QRect TopBar::hdrButtonRect() const
+{
+    const QVector<Btn> list = buttons();
+    for (const Btn &b : list) {
+        if (b.action == Action::Hdr) {
+            return b.rect;
+        }
+    }
+    return QRect();
+}
+
 int TopBar::idForAction(Action action)
 {
     switch (action) {
