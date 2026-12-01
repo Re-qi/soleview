@@ -240,6 +240,44 @@ void Config::setCommandKeys(const QString &cmdId, const QStringList &keys, bool 
     }
 }
 
+QString Config::portableConfigPath(const QString &appDir)
+{
+    const QString configName = QString::fromWCharArray(solecfg::kConfigFileName);
+    return QDir(appDir).filePath(configName);
+}
+
+// 便携包标记：ZIP 根放一枚空文件即可。两个名字都认——soleview.portable 是本仓
+// 现行口径，.portable 兼容别的打包脚本/用户手工造标记。
+bool Config::hasPortableMarker(const QString &appDir)
+{
+    const QDir dir(appDir);
+    return QFileInfo::exists(dir.filePath(QStringLiteral("soleview.portable")))
+        || QFileInfo::exists(dir.filePath(QStringLiteral(".portable")));
+}
+
+// 配置是否落在程序目录：拿两边的「真实目录」比较，不做字符串前缀判断。
+// (BUG-20261129-03) 旧实现只比 absolutePath 字符串，大小写/末尾斜杠/8.3 短名
+// 都会误判；这里优先 canonicalFilePath（解掉大小写、短名、符号链接），
+// 目录还不存在时退回 cleanPath 比较。
+bool Config::isPortableConfigPath(const QString &configFile, const QString &appDir)
+{
+    if (configFile.isEmpty() || appDir.isEmpty()) {
+        return false;
+    }
+    const QFileInfo cfg(configFile);
+    if (!cfg.isAbsolute()) {
+        return false;
+    }
+    auto dirKey = [](const QFileInfo &info) {
+        const QString canonical = info.canonicalFilePath();
+        return canonical.isEmpty() ? QDir::cleanPath(info.absoluteFilePath())
+                                   : QDir::cleanPath(canonical);
+    };
+    const QString cfgDir = dirKey(QFileInfo(cfg.absolutePath()));
+    const QString appDirKey = dirKey(QFileInfo(QDir(appDir).absolutePath()));
+    return cfgDir.compare(appDirKey, Qt::CaseInsensitive) == 0;
+}
+
 QString Config::defaultConfigPath()
 {
     // 冒烟/截图隔离（M-07）：main() 检测到测试参数时用环境变量指定临时配置，
@@ -253,13 +291,21 @@ QString Config::defaultConfigPath()
         return QString::fromLocal8Bit(testConfig);
     }
 
-    // 便携模式：程序目录下存在 config.ini 则优先使用；否则用系统配置目录。
-    // 文件名与目录层级都取自 shared/sole_config_keys.h，与壳扩展 prefs.cpp 一致。
-    const QString configName =
-        QString::fromWCharArray(solecfg::kConfigFileName);
-    const QString portable =
-        QCoreApplication::applicationDirPath() + QLatin1Char('/') + configName;
-    if (QFileInfo::exists(portable)) {
+    // 便携模式：程序目录下有便携标记，或已经有 config.ini 时，配置固定读写程序目录。
+    // (BUG-20261129-03) 旧实现只认「config.ini 已存在」，而发布 ZIP 里从来没有这个
+    // 文件，于是便携包首次启动一律写 %LOCALAPPDATA%，设置不跟包走。
+    const QString appDir = QCoreApplication::applicationDirPath();
+    const QString configName = QString::fromWCharArray(solecfg::kConfigFileName);
+    const QString portable = portableConfigPath(appDir);
+    if (hasPortableMarker(appDir) || QFileInfo::exists(portable)) {
+        // 标记在、配置还没落过盘：先落一枚空文件，让「便携包首次启动后程序目录
+        // 出现 config.ini」成为可见事实（QSettings 只在有写入时才建文件）。
+        if (!QFileInfo::exists(portable)) {
+            QFile touch(portable);
+            if (touch.open(QIODevice::WriteOnly)) {
+                touch.close();
+            }
+        }
         return portable;
     }
     const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
@@ -304,8 +350,9 @@ void Config::reopenSettings()
 
 bool Config::isPortable() const
 {
-    return QFileInfo(m_settings.fileName()).absolutePath()
-            == QCoreApplication::applicationDirPath();
+    // 只认「配置文件在程序目录」这一事实，不依赖调用时机或路径字符串写法。
+    return isPortableConfigPath(m_settings.fileName(),
+                                QCoreApplication::applicationDirPath());
 }
 
 QString Config::language() const
