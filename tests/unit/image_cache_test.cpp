@@ -20,6 +20,7 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QImage>
+#include <QImageIOHandler>
 #include <QImageReader>
 #include <QStringList>
 #include <QTemporaryDir>
@@ -656,6 +657,76 @@ int main(int argc, char **argv)
         CHECK_MSG(waitUntil(cache, [&]() { return gotThumb; }), "等待缩略图就绪超时");
         CHECK_MSG(ledger.thumbCacheBytes() > before,
                   "缩略图 L1 缓存字节应回填账本（插入后增大）");
+    }
+
+    // —— 用例 19：无压缩 classic TIFF 的 stride 快帧 ——
+    // 实测 top100 的 comp=1 TIFF（6200²、18281×10283）Qt 插件对 ScaledSize
+    // 返回 false，旧路径根本不出快帧，翻页只能等全量。这里拼一个最小 II 8bit
+    // RGB 单条带 TIFF（整幅常量色），验证新 stride 路径能在全量之前交付预览。
+    {
+        const int w = 2400, h = 1600;
+        QByteArray bytes;
+        auto w16 = [&](quint16 v) {
+            bytes.append(char(v & 0xff));
+            bytes.append(char((v >> 8) & 0xff));
+        };
+        auto w32 = [&](quint32 v) {
+            for (int k = 0; k < 4; ++k) bytes.append(char((v >> (8 * k)) & 0xff));
+        };
+        bytes.append("II", 2);
+        w16(42);
+        w32(8);
+        constexpr int kEntries = 10;
+        w16(kEntries);
+        const quint32 bitsOff = 8 + 2 + kEntries * 12 + 4;
+        const quint32 dataOff = bitsOff + 6;
+        const quint32 pixelBytes = quint32(w * h * 3);
+        struct Tag { quint16 tag, type; quint32 count, value; };
+        const Tag tags[kEntries] = {
+            { 256, 3, 1, quint32(w) }, { 257, 3, 1, quint32(h) },
+            { 258, 3, 3, bitsOff },    { 259, 3, 1, 1 },           // compression=RAW
+            { 262, 3, 1, 2 },          { 273, 4, 1, dataOff },     // photometric=RGB
+            { 277, 3, 1, 3 },          { 278, 4, 1, quint32(h) },
+            { 279, 4, 1, pixelBytes }, { 284, 3, 1, 1 }
+        };
+        for (const Tag &tag : tags) {
+            w16(tag.tag); w16(tag.type); w32(tag.count); w32(tag.value);
+        }
+        w32(0);                       // 没有下一个 IFD
+        w16(8); w16(8); w16(8);       // BitsPerSample[] = 8,8,8
+        bytes.append(QByteArray(int(pixelBytes), char(0)));
+        for (quint32 i = 0; i < pixelBytes; i += 3) {
+            bytes[int(dataOff) + int(i) + 0] = char(200);
+            bytes[int(dataOff) + int(i) + 1] = char(100);
+            bytes[int(dataOff) + int(i) + 2] = char(50);
+        }
+        const QString p = tmp.filePath(QStringLiteral("stride.tif"));
+        QFile out(p);
+        CHECK_MSG(out.open(QIODevice::WriteOnly), "无法写入合成 TIFF");
+        CHECK(out.write(bytes) == bytes.size());
+        out.close();
+
+        // 前置条件：Qt 插件确实不支持 ScaledSize —— 有预览就只能来自 stride 路径。
+        QImageReader probe(p);
+        CHECK(!probe.supportsOption(QImageIOHandler::ScaledSize));
+
+        ImageCache cache;
+        cache.setPreviewModeLive(true, true);
+        QImage preview;
+        QObject::connect(&cache, &ImageCache::previewReady, &cache,
+                         [&](const QString &path, const QImage &img) {
+                             if (path == p) preview = img;
+                         });
+        cache.requestFull(p, QSize(80, 60), true, true);
+        CHECK_MSG(waitUntil(cache, [&]() { return !preview.isNull(); }),
+                  "等待无压缩 TIFF stride 快帧超时");
+        if (!preview.isNull()) {
+            CHECK(preview.width() > 0 && preview.height() > 0);
+            const QRgb px = preview.pixel(preview.width() / 2, preview.height() / 2);
+            CHECK(qRed(px) == 200);
+            CHECK(qGreen(px) == 100);
+            CHECK(qBlue(px) == 50);
+        }
     }
 
     BootPreloader::reset();

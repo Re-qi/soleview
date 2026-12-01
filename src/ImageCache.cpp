@@ -93,6 +93,188 @@ LoadErrorCategory classifyByMagic(const QString &path)
     return known ? LoadErrorCategory::Corrupt : LoadErrorCategory::Unsupported;
 }
 
+// ---- 无压缩 classic TIFF 的 stride 快帧 ----
+// Qt 的 tiff 插件谎报支持 ScaledSize，comp=1 的大 TIFF 实际会整图解码：top100 里
+// 6200²、18281×10283 这类样本翻页时先卡住再清。这里只读 IFD0 的 StripOffsets，
+// 按目标预览尺寸做行抽样（只读被采样的行，O(预览行数 × 行宽) 磁盘量），
+// 不解整图、不引入新解码器。只处理 classic / compression=1 / planar=1 /
+// 8 或 16bit / 大小端；其余（LZW、分平面、浮点、压缩）返回空交回 QImageReader。
+namespace TiffFast {
+
+quint16 rd16(const QByteArray &b, int p, bool le)
+{
+    if (p < 0 || p + 2 > b.size()) return 0;
+    return le ? (quint16(uchar(b.at(p))) | (quint16(uchar(b.at(p + 1))) << 8))
+              : (quint16(uchar(b.at(p))) << 8 | quint16(uchar(b.at(p + 1))));
+}
+
+quint32 rd32(const QByteArray &b, int p, bool le)
+{
+    if (p < 0 || p + 4 > b.size()) return 0;
+    return le ? (quint32(uchar(b.at(p))) | (quint32(uchar(b.at(p + 1))) << 8)
+                 | (quint32(uchar(b.at(p + 2))) << 16) | (quint32(uchar(b.at(p + 3))) << 24))
+              : (quint32(uchar(b.at(p))) << 24 | (quint32(uchar(b.at(p + 1))) << 16)
+                 | (quint32(uchar(b.at(p + 2))) << 8) | quint32(uchar(b.at(p + 3))));
+}
+
+struct Layout
+{
+    quint32 width = 0;
+    quint32 height = 0;
+    quint16 compression = 0;
+    quint16 photometric = 0;
+    quint16 planar = 0;
+    quint16 spp = 0;
+    quint16 bits = 0;
+    quint32 rowsPerStrip = 0;
+    QVector<quint64> stripOffsets;
+    QVector<quint64> stripCounts;
+};
+
+// 取 IFD 条目的数值数组：<=4 字节内联，否则按偏移去文件里读。
+bool tagValues(QFile &f, const QByteArray &entry, bool le, QVector<quint32> &vals)
+{
+    const quint16 type = rd16(entry, 2, le);
+    const quint32 count = rd32(entry, 4, le);
+    const int unit = (type == 1 || type == 2) ? 1 : (type == 3 ? 2 : (type == 4 ? 4 : 0));
+    if (unit == 0 || count == 0 || count > 1000000u)
+        return false;
+    const qint64 bytes = qint64(unit) * qint64(count);
+    QByteArray raw;
+    if (bytes <= 4) {
+        raw = entry.mid(8, int(bytes));
+    } else {
+        const quint32 off = rd32(entry, 8, le);
+        if (off == 0 || !f.seek(off)) return false;
+        raw = f.read(bytes);
+        if (raw.size() != bytes) return false;
+    }
+    vals.clear();
+    vals.reserve(int(count));
+    for (quint32 i = 0; i < count; ++i) {
+        if (type == 1 || type == 2) vals.append(uchar(raw.at(int(i))));
+        else if (type == 3) vals.append(rd16(raw, int(i * 2), le));
+        else vals.append(rd32(raw, int(i * 4), le));
+    }
+    return true;
+}
+
+bool parse(const QString &path, Layout &L)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return false;
+    const QByteArray head = f.read(8);
+    if (head.size() != 8) return false;
+    const bool le = head.startsWith("II");
+    if (!le && !head.startsWith("MM")) return false;
+    if (rd16(head, 2, le) != 42) return false;
+    const quint32 ifdOff = rd32(head, 4, le);
+    if (ifdOff < 8 || !f.seek(ifdOff)) return false;
+
+    const QByteArray cntRaw = f.read(2);
+    if (cntRaw.size() != 2) return false;
+    const quint16 n = rd16(cntRaw, 0, le);
+    if (n == 0 || n > 4096) return false;
+    const QByteArray entries = f.read(qint64(n) * 12);
+    if (entries.size() != qint64(n) * 12) return false;
+
+    QVector<quint32> bits;
+    for (quint16 i = 0; i < n; ++i) {
+        const QByteArray e = entries.mid(int(i) * 12, 12);
+        const quint16 tag = rd16(e, 0, le);
+        if (tag != 256 && tag != 257 && tag != 258 && tag != 259 && tag != 262
+            && tag != 273 && tag != 277 && tag != 278 && tag != 279 && tag != 284)
+            continue;
+        QVector<quint32> v;
+        if (!tagValues(f, e, le, v)) continue;
+        if (v.isEmpty()) continue;
+        switch (tag) {
+        case 256: L.width = v.first(); break;
+        case 257: L.height = v.first(); break;
+        case 258: bits = v; break;
+        case 259: L.compression = quint16(v.first()); break;
+        case 262: L.photometric = quint16(v.first()); break;
+        case 273: for (quint32 x : v) L.stripOffsets.append(x); break;
+        case 277: L.spp = quint16(v.first()); break;
+        case 278: L.rowsPerStrip = v.first(); break;
+        case 279: for (quint32 x : v) L.stripCounts.append(x); break;
+        case 284: L.planar = quint16(v.first()); break;
+        default: break;
+        }
+        // tagValues 可能移动了文件游标，下一次条目值读取都按自己的偏移 seek。
+    }
+    if (L.compression != 1 || L.planar != 1) return false;   // 只接无压缩、分块（chunky）
+    if (L.width == 0 || L.height == 0 || L.spp < 1 || L.spp > 8) return false;
+    if (L.photometric != 1 && L.photometric != 2) return false;  // 灰度 / RGB
+    if (L.rowsPerStrip == 0) return false;
+    if (bits.isEmpty()) return false;
+    if (bits.size() == 1) bits.fill(bits.first(), L.spp);
+    if (bits.size() < L.spp) return false;
+    L.bits = quint16(bits.first());
+    if (L.bits != 8 && L.bits != 16) return false;
+    for (quint32 b : bits) if (quint16(b) != L.bits) return false;
+    const quint64 strips = (quint64(L.height) + L.rowsPerStrip - 1) / L.rowsPerStrip;
+    if (L.stripOffsets.size() < int(strips) || L.stripCounts.size() < int(strips))
+        return false;
+    return true;
+}
+
+QImage sample(const QString &path, const Layout &L, const QSize &scaled)
+{
+    if (scaled.width() <= 0 || scaled.height() <= 0) return {};
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    const qint64 fileSize = f.size();
+    const bool le = f.read(2) == QByteArray("II");
+    const int bytesPerSample = L.bits / 8;
+    const qint64 rowBytes = qint64(L.width) * L.spp * bytesPerSample;
+    if (rowBytes <= 0 || rowBytes > 16 * 1024 * 1024) return {};
+
+    QImage img(scaled, QImage::Format_RGB32);
+    if (img.isNull()) return {};
+    QByteArray rowBuf;
+    QVector<quint32> srcX(scaled.width());
+    for (int i = 0; i < scaled.width(); ++i)
+        srcX[i] = quint32((quint64(i) * L.width) / quint64(scaled.width()));
+
+    for (int j = 0; j < scaled.height(); ++j) {
+        const quint64 srcY = (quint64(j) * L.height) / quint64(scaled.height());
+        const quint64 strip = srcY / L.rowsPerStrip;
+        const quint64 inStrip = srcY % L.rowsPerStrip;
+        if (strip >= quint64(L.stripOffsets.size())) return {};
+        const qint64 off = qint64(L.stripOffsets[int(strip)]) + qint64(inStrip) * rowBytes;
+        const qint64 avail = qint64(L.stripCounts[int(strip)]) - qint64(inStrip) * rowBytes;
+        if (off < 0 || avail < rowBytes || off + rowBytes > fileSize) return {};
+        if (!f.seek(off)) return {};
+        rowBuf.resize(int(rowBytes));
+        if (f.read(rowBuf.data(), rowBytes) != rowBytes) return {};
+
+        QRgb *line = reinterpret_cast<QRgb *>(img.scanLine(j));
+        for (int i = 0; i < scaled.width(); ++i) {
+            const qint64 p = qint64(srcX[i]) * L.spp * bytesPerSample;
+            if (p < 0 || p + qint64(L.spp) * bytesPerSample > rowBytes) return {};
+            auto sampleAt = [&](quint16 c) -> uchar {
+                const qint64 q = p + qint64(c) * bytesPerSample;
+                if (bytesPerSample == 1) return uchar(rowBuf.at(int(q)));
+                const quint16 v = le ? (quint16(uchar(rowBuf.at(int(q))))
+                                        | (quint16(uchar(rowBuf.at(int(q + 1)))) << 8))
+                                     : (quint16(uchar(rowBuf.at(int(q)))) << 8
+                                        | quint16(uchar(rowBuf.at(int(q + 1)))));
+                return uchar(v >> 8);   // 16bit 取高 8 位，与 makeImage 的降采样口径一致
+            };
+            if (L.photometric == 1) {
+                const uchar g = sampleAt(0);
+                line[i] = qRgb(g, g, g);
+            } else {
+                line[i] = qRgb(sampleAt(0), sampleAt(1), sampleAt(2));
+            }
+        }
+    }
+    return img;
+}
+
+} // namespace TiffFast
+
 // D2-1 快帧：按视口尺寸降采样读一帧；后端不支持 / 读回尺寸不符就返回空图，
 // 调用方静默退回全量。RAW/PSD/SVG 不走这里（各自 loader 没有廉价降采样路径）。
 QImage scaledReaderPreview(const QString &path, const QSize &previewSize)
@@ -103,14 +285,7 @@ QImage scaledReaderPreview(const QString &path, const QSize &previewSize)
     QImageReader fast(path);
     fast.setAutoTransform(true);
     QSize src = fast.size();
-    if (!src.isValid() || src.width() <= 0 || src.height() <= 0
-        || !fast.supportsOption(QImageIOHandler::ScaledSize)) {
-        return QImage();
-    }
-    // 门限外的图不走进预览车道：个别插件（TIFF/BMP）会忽略 ScaledSize 直接整图
-    // 解码，22000² 1-bit 就能抬到 ~920 MB 峰值。主解码有 exceeds 守卫，这里
-    // 同样要挡在 read() 之前（BUG-20261127-02 的同类缺口）。
-    if (DecodeLimits::exceeds(src)) {
+    if (!src.isValid() || src.width() <= 0 || src.height() <= 0) {
         return QImage();
     }
     // EXIF 旋转 90/270 时 size() 是转之前的，先转置再按视口适配
@@ -122,6 +297,24 @@ QImage scaledReaderPreview(const QString &path, const QSize &previewSize)
     const QSize scaled = src.scaled(previewSize, Qt::KeepAspectRatio);
     if (!scaled.isValid() || scaled.width() <= 0 || scaled.height() <= 0
         || scaled == src) {
+        return QImage();
+    }
+
+    // 无压缩 classic TIFF 走自己的 stride 抽样：Qt 的 tiff 插件对这类文件
+    // supportsOption(ScaledSize) 直接返回 false（实测 top100 的 comp=1 样本），
+    // 所以这条路径必须放在插件能力检查之前。布局尺寸与 QImageReader 看到的
+    // 不一致时（内嵌缩略图 / SubIFD）不接管，交回原路径。
+    TiffFast::Layout layout;
+    if (TiffFast::parse(path, layout)
+        && QSize(int(layout.width), int(layout.height)) == src) {
+        const QImage stride = TiffFast::sample(path, layout, scaled);
+        if (!stride.isNull())
+            return stride;
+    }
+
+    // 门限外的图不走进插件预览车道：个别插件（TIFF/BMP）会忽略 ScaledSize
+    // 直接整图解码，22000² 1-bit 就能抬到 ~920 MB 峰值（BUG-20261127-02）。
+    if (!fast.supportsOption(QImageIOHandler::ScaledSize) || DecodeLimits::exceeds(src)) {
         return QImage();
     }
     fast.setScaledSize(scaled);
