@@ -60,11 +60,14 @@ bool PanoGlobe::load(const QString &path, QString *error, float exposureEv)
     if (HdrExrDecode::isHdrSuffix(suffix) || HdrExrDecode::isExrSuffix(suffix)) {
         // HDR/EXR 没有对应的 Qt 图像插件：走主程序同一套解码与 SDR 预览曲线
         // （I3-2），保证球面与平面看到的是同一次色调映射结果。大文件走内存
-        // 映射，避免再复制一整份（8K HDR 约 100 MB）。
+        // 映射，避免再复制一整份（16K HDR 约 407 MB / 16K EXR 约 1.05 GB）。
+        // 上限与主程序 ExtraImageLoader 的 kMaxFileBytes（2 GB）同源：此前这里
+        // 写死 256 MB，导致用户在主程序能打开的大图，点「以 360° 查看」时
+        // 组件进程启动后立即以「file exceeds size limit」退出，无窗口无 toast。
         MappedFile file;
         QString err;
         LoadErrorCategory cat = LoadErrorCategory::None;
-        if (!file.open(path, 256LL * 1024 * 1024, &err, &cat)) {
+        if (!file.open(path, 2048LL * 1024 * 1024, &err, &cat)) {
             if (error)
                 *error = err;
             return false;
