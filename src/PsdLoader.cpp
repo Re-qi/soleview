@@ -75,6 +75,111 @@ QImage makeImage(int w, int h, const void *r, const void *g, const void *b,
     return img;
 }
 
+quint32 readBe32(const QByteArray &b, int pos)
+{
+    if (pos < 0 || pos + 4 > b.size()) return 0;
+    return (quint32(uchar(b.at(pos))) << 24) | (quint32(uchar(b.at(pos + 1))) << 16)
+         | (quint32(uchar(b.at(pos + 2))) << 8) | quint32(uchar(b.at(pos + 3)));
+}
+
+// 超大画布的低成本预览之一：Photoshop 存在 Image Resources 段里的合成缩略图
+// （resource 1033 / 1036，JPEG）。只读资源段（通常几 KB），绝不触碰动辄数 GB 的
+// Image Data 段。返回空 QImage 表示没有可用缩略图。
+QImage embeddedThumbnail(const QString &path, qint64 sectionOffset, qint64 sectionLength)
+{
+    if (sectionOffset < 0 || sectionLength < 12 || sectionLength > 64 * 1024 * 1024)
+        return {};
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly) || !f.seek(sectionOffset))
+        return {};
+    const QByteArray res = f.read(sectionLength);
+    if (res.size() != sectionLength)
+        return {};
+
+    int pos = 0;
+    while (pos + 12 <= res.size()) {
+        if (res.mid(pos, 4) != QByteArrayLiteral("8BIM"))
+            break;
+        const quint16 id = quint16(uchar(res.at(pos + 4))) << 8
+                         | quint16(uchar(res.at(pos + 5)));
+        // Pascal 名字：1 字节长度 + 字符，整个字段按偶数对齐。
+        int namePos = pos + 6;
+        if (namePos >= res.size()) break;
+        const int nameLen = int(uchar(res.at(namePos)));
+        namePos += 1 + nameLen + ((1 + nameLen) % 2);
+        if (namePos + 4 > res.size()) break;
+        const quint32 dataSize = readBe32(res, namePos);
+        const int dataStart = namePos + 4;
+        if (dataStart < 0 || dataSize > quint32(res.size() - dataStart)) break;
+
+        if ((id == 1033 || id == 1036) && dataSize > 28) {
+            const QByteArray blob = res.mid(dataStart, int(dataSize));
+            // 资源头：format(4) width(4) height(4) rowBytes(4) size(4) compressedSize(4)
+            if (readBe32(blob, 0) == 1u) {   // 1 = JPEG
+                const QByteArray jpeg = blob.mid(28);
+                if (jpeg.size() > 2 && uchar(jpeg.at(0)) == 0xff && uchar(jpeg.at(1)) == 0xd8) {
+                    QImage img;
+                    if (img.loadFromData(jpeg, "JPEG") && !img.isNull())
+                        return img;
+                }
+            }
+        }
+        const int padded = int(dataSize) + (int(dataSize) % 2);
+        pos = dataStart + padded;
+    }
+    return {};
+}
+
+// 超大画布的低成本预览之二：对 RAW 合成段做等距抽样降采样。
+// RAW 的平面顺序是 R 全平面 → G 全平面 → B 全平面，每平面按行连续存放。
+// 这里只 seek+read 被采样的行（约 maxWidth × 3 行 × width 字节），不整读文件、
+// 不进入 psd_sdk 的整平面分配路径，因此 4.6GB 的 PSB 也能秒级出预览。
+QImage sampledRawComposite(const QString &path, qint64 payloadOffset, quint32 width,
+                           quint32 height, unsigned channels, int maxWidth)
+{
+    if (width == 0 || height == 0 || channels < 3 || payloadOffset < 0 || maxWidth < 16)
+        return {};
+    const int tw = int(qMin<quint32>(width, quint32(maxWidth)));
+    const qint64 th64 = qRound(double(tw) * double(height) / double(width));
+    const qint64 maxRows = qint64(maxWidth);
+    const int th = int(qBound(qint64(1), th64, maxRows));
+    if (tw <= 0 || th <= 0) return {};
+
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    const qint64 fileSize = f.size();
+    const qint64 planePixels = qint64(width) * qint64(height);   // 8bit 每像素 1 字节
+    if (planePixels <= 0 || payloadOffset + 3 * planePixels > fileSize)
+        return {};
+
+    QVector<quint32> srcX(tw);
+    for (int i = 0; i < tw; ++i)
+        srcX[i] = quint32((quint64(i) * quint64(width)) / quint64(tw));
+
+    QImage img(tw, th, QImage::Format_RGB32);
+    if (img.isNull()) return {};
+    QByteArray rowBuf(qint64(width), char(0));
+    QByteArray rRow(tw, char(0)), gRow(tw, char(0)), bRow(tw, char(0));
+
+    for (int j = 0; j < th; ++j) {
+        const quint64 srcY = (quint64(j) * quint64(height)) / quint64(th);
+        QByteArray *planes[3] = { &rRow, &gRow, &bRow };
+        for (unsigned c = 0; c < 3; ++c) {
+            const qint64 off = payloadOffset + qint64(c) * planePixels
+                             + qint64(srcY) * qint64(width);
+            if (off < payloadOffset || off + qint64(width) > fileSize) return {};
+            if (!f.seek(off) || f.read(rowBuf.data(), qint64(width)) != qint64(width))
+                return {};
+            for (int i = 0; i < tw; ++i)
+                (*planes[c])[i] = rowBuf.at(int(srcX[i]));
+        }
+        QRgb *line = reinterpret_cast<QRgb *>(img.scanLine(j));
+        for (int i = 0; i < tw; ++i)
+            line[i] = qRgb(uchar(rRow.at(i)), uchar(gRow.at(i)), uchar(bRow.at(i)));
+    }
+    return img;
+}
+
 } // namespace
 
 namespace PsdLoader {
@@ -108,12 +213,56 @@ PsdDocument load(const QString &path, bool withLayerPixels)
     const uint32_t rawH = doc->height;
     const unsigned bits = doc->bitsPerChannel;
     const unsigned channels = doc->channelCount;
-    if (rawW == 0 || rawH == 0 || rawW > 30000u || rawH > 30000u
-        || uint64_t(rawW) * uint64_t(rawH) > 100000000ULL) {
+    const bool badDims = (rawW == 0 || rawH == 0);
+    const bool tooLarge = !badDims && (rawW > 30000u || rawH > 30000u
+                                       || uint64_t(rawW) * uint64_t(rawH) > 100000000ULL);
+    if (badDims || tooLarge) {
+        if (tooLarge) {
+            // 超大但结构合法的 PSD/PSB（实测 69536×22230 的 4.6GB PSB 就是这一类）：
+            // 绝不能进 psd_sdk 的整平面分配路径——三通道裸数据 + QImage 要 6GB+ 内存。
+            // 先在文件内找低成本预览：RAW 合成段等距抽样，其次 Photoshop 内嵌缩略图。
+            const qint64 imgStart = (doc->imageDataSection.offset <= quint64(std::numeric_limits<qint64>::max()))
+                ? qint64(doc->imageDataSection.offset) : -1;
+            int compression = -1;
+            qint64 payloadOffset = -1;
+            if (imgStart >= 0) {
+                QFile probe(path);
+                if (probe.open(QIODevice::ReadOnly) && probe.seek(imgStart)) {
+                    uchar hdr[2] = {};
+                    if (probe.read(reinterpret_cast<char *>(hdr), 2) == 2) {
+                        compression = (int(hdr[0]) << 8) | int(hdr[1]);
+                        payloadOffset = imgStart + 2;
+                    }
+                }
+            }
+            if (compression == 0 && bits == 8)
+                out.composite = sampledRawComposite(path, payloadOffset, rawW, rawH, channels, 1024);
+            if (out.composite.isNull()) {
+                const qint64 rOff = (doc->imageResourcesSection.offset <= quint64(std::numeric_limits<qint64>::max()))
+                    ? qint64(doc->imageResourcesSection.offset) : -1;
+                const qint64 rLen = (doc->imageResourcesSection.length <= quint64(std::numeric_limits<qint64>::max()))
+                    ? qint64(doc->imageResourcesSection.length) : -1;
+                out.composite = embeddedThumbnail(path, rOff, rLen);
+            }
+            if (!out.composite.isNull()) {
+                if (rawW <= quint32(std::numeric_limits<int>::max())
+                    && rawH <= quint32(std::numeric_limits<int>::max()))
+                    out.canvasSize = QSize(int(rawW), int(rawH));
+                out.limitations << QCoreApplication::translate(
+                    "PsdLoader", "超大画布（%1×%2）仅提供降采样预览，未整图解码")
+                    .arg(rawW).arg(rawH);
+                psd::DestroyDocument(doc, &allocator);
+                file.Close();
+                return out;
+            }
+        }
         psd::DestroyDocument(doc, &allocator);
         file.Close();
-        out.error = QCoreApplication::translate("PsdLoader", "PSD 画布尺寸异常或超出限制");
-        out.errorCategory = LoadErrorCategory::Corrupt;   // 头部读到了，但尺寸字段不可用
+        out.error = tooLarge
+            ? QCoreApplication::translate("PsdLoader", "PSD 画布超出预览尺寸限制（%1×%2），未尝试整图解码").arg(rawW).arg(rawH)
+            : QCoreApplication::translate("PsdLoader", "PSD 画布尺寸异常或超出限制");
+        // 尺寸字段全 0 是头部损坏；尺寸合法只是太大则是门限拒绝，不是文件坏。
+        out.errorCategory = badDims ? LoadErrorCategory::Corrupt : LoadErrorCategory::TooLarge;
         return out;
     }
     if (bits != 8 && bits != 16 && bits != 32) {
@@ -319,9 +468,17 @@ PsdDocument load(const QString &path, bool withLayerPixels)
     return out;
 }
 
+// 与 load() 的画布门限保持一致：超大画布（如刚才的降采样预览）绝不在这里
+// 申请整幅 QImage，否则 69536×22230 会一次要 6GB+ 内存。
+static bool canvasWithinLimits(const QSize &size)
+{
+    return !size.isEmpty() && size.width() <= 30000 && size.height() <= 30000
+        && quint64(size.width()) * quint64(size.height()) <= 100000000ULL;
+}
+
 QImage compositeFromVisible(const PsdDocument &doc, const QVector<bool> &visible)
 {
-    if (doc.canvasSize.isEmpty()) return {};
+    if (!canvasWithinLimits(doc.canvasSize)) return {};
     QImage out(doc.canvasSize, QImage::Format_ARGB32);
     if (out.isNull()) return {};
     out.fill(Qt::transparent);
@@ -341,7 +498,7 @@ QImage compositeFromVisible(const PsdDocument &doc, const QVector<bool> &visible
 
 QImage layerOnCanvas(const PsdDocument &doc, int index)
 {
-    if (doc.canvasSize.isEmpty() || index < 0 || index >= doc.layers.size()) return {};
+    if (!canvasWithinLimits(doc.canvasSize) || index < 0 || index >= doc.layers.size()) return {};
     QImage out(doc.canvasSize, QImage::Format_ARGB32);
     if (out.isNull()) return {};
     out.fill(Qt::transparent);
