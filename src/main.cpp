@@ -194,6 +194,9 @@ int main(int argc, char *argv[])
                                    QStringLiteral("View mode after opening: actual|fit|width"),
                                    QStringLiteral("mode"));
     parser.addOption(viewModeOpt);
+    const QCommandLineOption gpuCanvasOpt(QStringLiteral("gpu-canvas"),
+                                          QStringLiteral("Try the D3D11 canvas for this session"));
+    parser.addOption(gpuCanvasOpt);
     // 调试：--smoke <cmd> 首图就绪后执行单条命令（next/prev/next10/prev10/...）
     QCommandLineOption smokeOpt(QStringLiteral("smoke"),
                                 QStringLiteral("Run a smoke-test command after the first image loads"),
@@ -277,7 +280,7 @@ int main(int argc, char *argv[])
     const bool debugRun = parser.isSet(settingsOpt) || parser.isSet(viewModeOpt)
                           || parser.isSet(smokeOpt) || parser.isSet(shotOpt)
                           || parser.isSet(shotUiOpt) || parser.isSet(shotDelayOpt)
-                          || parser.isSet(checkUpdateOpt);
+                          || parser.isSet(checkUpdateOpt) || parser.isSet(gpuCanvasOpt);
     // 单实例开关（设置页「不允许多个实例」，inverted：config/allow_multiple_instances）。
     // 默认键为 true = 允许多开（2026-11-12 定稿）；用户勾上该开关才写 false 启用单实例。
     // 关闭时 serverKey 留空，下方 `if (!serverKey.isEmpty())` 分支天然不监听、不转发。
@@ -322,7 +325,7 @@ int main(int argc, char *argv[])
         }
     }
 
-    MainWindow window;
+    MainWindow window(nullptr, parser.isSet(gpuCanvasOpt) || Config::instance().gpuCanvas());
     // 窗口几何持久化单：show() 之前恢复，避免先按默认尺寸闪一下再跳到记录位置。
     // 空 ini 不记录 → 内部直接返回，保持构造默认，等价旧行为。
     window.restoreWindowGeometry();

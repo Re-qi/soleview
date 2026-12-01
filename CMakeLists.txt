@@ -243,6 +243,17 @@ target_link_libraries(soleview PRIVATE
 soleview_reset_integrity_label(soleview)
 soleview_enable_rar(soleview)
 
+if(WIN32)
+    find_package(Qt6 REQUIRED COMPONENTS GuiPrivate)
+    target_sources(soleview PRIVATE src/RhiCanvas.cpp src/RhiCanvas.h)
+    target_link_libraries(soleview PRIVATE Qt6::GuiPrivate)
+    qt_add_resources(soleview soleview_rhi
+        PREFIX "/rhi"
+        BASE resources/rhi
+        FILES resources/rhi/canvas.vert.qsb resources/rhi/canvas.frag.qsb
+    )
+endif()
+
 if(LIBRAW_FOUND)
     target_link_libraries(soleview PRIVATE PkgConfig::LIBRAW)
     target_compile_definitions(soleview PRIVATE HAS_LIBRAW=1)

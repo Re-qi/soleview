@@ -342,7 +342,7 @@ void playPageturnTone(bool force = false)
 
 } // namespace
 
-MainWindow::MainWindow(QWidget *parent)
+MainWindow::MainWindow(QWidget *parent, bool gpuCanvas)
     : QMainWindow(parent)
 {
     // Honeyview 无边框铬件窗口
@@ -358,6 +358,14 @@ MainWindow::MainWindow(QWidget *parent)
     setMouseTracking(true);
 
 #ifdef Q_OS_WIN
+    if (gpuCanvas) {
+        // Qt chooses the top-level backing store when winId() creates the HWND.
+        m_canvas = new ImageCanvas(this);
+        m_canvas->enableGpuCanvas();
+        connect(m_canvas, &ImageCanvas::gpuCanvasFailed, this, [this](const QString &reason) {
+            m_toast->showMessage(tr("已切回光栅画布：%1").arg(reason), Chrome::Toast::Tone::Warning);
+        });
+    }
     // Windows 11 原生窗口圆角（DWMWA_WINDOW_CORNER_PREFERENCE=33, ROUND=2）。
     // Win10 上该属性调用失败静默忽略，窗口保持直角（原版行为）。
     {
@@ -382,7 +390,9 @@ MainWindow::MainWindow(QWidget *parent)
     PerfProbe::mark(PerfProbe::StartupSequence, "startup-native-ready", "");
 
     // —— 引擎 ——
-    m_canvas = new ImageCanvas(this);
+    if (!m_canvas) {
+        m_canvas = new ImageCanvas(this);
+    }
     m_cache = new ImageCache(this);
     m_cache->setHdrExposureEv(Config::instance().hdrExposureEv());
     m_dir = new DirectoryLoader(this);

@@ -3,6 +3,9 @@
 #include "PerfProbe.h"
 #include "PyramidEngine.h"
 #include "TiledImageItem.h"
+#ifdef Q_OS_WIN
+#include "RhiCanvas.h"
+#endif
 #include "UiStyle.h"
 
 #include <QApplication>
@@ -1016,6 +1019,11 @@ void ImageCanvas::paintEvent(QPaintEvent *event)
         PerfProbe::mark(PerfProbe::StartupSequence, "startup-canvas-paint", "");
     }
     PerfProbe::firstPaint();
+#ifdef Q_OS_WIN
+    if (m_rhiCanvas && syncGpuCanvas()) {
+        return;
+    }
+#endif
     QGraphicsView::paintEvent(event);
     // 边框画在视口 1px 内沿：位置只和视口尺寸有关（与 scene 的缩放/平移无关），
     // 所以每次重绘现算，不缓存任何几何。m_borderColor 无效时等于「不画边框」。
@@ -1028,6 +1036,61 @@ void ImageCanvas::paintEvent(QPaintEvent *event)
     }
     // 翻页过渡在 drawForeground 里画（见该函数），这里只管视口内沿边框。
 }
+
+#ifdef Q_OS_WIN
+void ImageCanvas::enableGpuCanvas()
+{
+    if (m_rhiCanvas) {
+        return;
+    }
+    auto *canvas = new RhiCanvas(viewport());
+    m_rhiCanvas = canvas;
+    connect(canvas, &QRhiWidget::renderFailed, this, [this, canvas]() {
+        if (m_rhiCanvas != canvas) {
+            return;
+        }
+        m_rhiCanvas = nullptr;
+        canvas->hide();
+        canvas->deleteLater();
+        const QString detail = canvas->failureReason().isEmpty()
+                                   ? tr("D3D11 初始化或提交失败") : canvas->failureReason();
+        PerfProbe::mark(PerfProbe::currentSeq(), "rhi-fallback", detail.toUtf8().constData());
+        viewport()->update();
+        emit gpuCanvasFailed(detail);
+    }, Qt::QueuedConnection);
+}
+
+bool ImageCanvas::syncGpuCanvas()
+{
+    const bool supported = m_item && !m_item->pixmap().isNull() && !m_tiledItem
+                           && !m_cropMode && !m_gpuAnimationFrame
+                           && m_transProgress >= 1.0 && m_backgroundImage.isNull()
+                           && m_interp != InterpLanczos
+                           && (!m_borderColor.isValid() || m_borderColor.alpha() == 0);
+    if (!supported) {
+        m_rhiCanvas->hide();
+        return false;
+    }
+    const QPixmap pixmap = m_item->pixmap();
+    const QRectF destination = viewportTransform().mapRect(m_item->sceneBoundingRect());
+    const bool light = UiStyle::isLight();
+    const bool checker = m_backdrop != int(UiStyle::canvas::Backdrop::Solid);
+    const QColor backgroundA = checker ? UiStyle::canvas::checkerA(light)
+                                      : UiStyle::canvas::solid(light);
+    const QColor backgroundB = checker ? UiStyle::canvas::checkerB(light) : backgroundA;
+    const bool indicator = !checker && m_showTransparency && pixmap.hasAlphaChannel();
+    m_rhiCanvas->setGeometry(viewport()->rect());
+    m_rhiCanvas->setFrame(pixmap, destination, backgroundA, backgroundB,
+                          indicator ? UiStyle::canvas::indicatorA(light) : backgroundA,
+                          indicator ? UiStyle::canvas::indicatorB(light) : backgroundB,
+                          UiStyle::canvas::GridCell, m_interp == InterpBilinear);
+    if (m_rhiCanvas->isHidden()) {
+        m_rhiCanvas->lower();
+        m_rhiCanvas->show();
+    }
+    return m_rhiCanvas->frameReady();
+}
+#endif
 
 void ImageCanvas::drawForeground(QPainter *painter, const QRectF &rect)
 {
@@ -1265,6 +1328,9 @@ void ImageCanvas::reapplyMonitorIcc()
 
 void ImageCanvas::setPixmap(const QPixmap &pixmap, bool fitAfter)
 {
+#ifdef Q_OS_WIN
+    m_gpuAnimationFrame = false;
+#endif
     stopZoomAnimation();
     if (m_pendingTiled) {
         const std::shared_ptr<PyramidEngine> engine = m_pendingTiled;
@@ -1444,6 +1510,9 @@ void ImageCanvas::setPixmapPreservingView(const QPixmap &pixmap, const QPointF &
 
 void ImageCanvas::replacePixmapInPlace(const QPixmap &pixmap, bool animated)
 {
+#ifdef Q_OS_WIN
+    m_gpuAnimationFrame = animated;
+#endif
     // 瓦片模式下的旋转/调色/效果来自「总览帧」；一旦替换就退回普通位图，
     // 保证画面与几何一致（S3a 只承诺浏览，不承诺在瓦片模式内继续编辑巨图）。
     if (m_tiledItem) {
@@ -2515,6 +2584,13 @@ void ImageCanvas::mouseDoubleClickEvent(QMouseEvent *event)
 void ImageCanvas::scrollContentsBy(int dx, int dy)
 {
     QGraphicsView::scrollContentsBy(dx, dy);
+#ifdef Q_OS_WIN
+    if (m_rhiCanvas && !m_rhiCanvas->isHidden()) {
+        // QAbstractScrollArea also moves viewport child widgets during a scroll.
+        m_rhiCanvas->move(0, 0);
+        viewport()->update();
+    }
+#endif
     // 关键：QAbstractScrollArea 滚动是 viewport()->scroll() 实现的，会把视口的
     // **子控件整体平移**——箭头正是 viewport 子控件，翻页/缩放/平移一次就被
     // 拖偏一次（实测翻一页 +45px，点击落空）。滚动后立刻归位。

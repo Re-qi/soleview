@@ -587,6 +587,11 @@ bool Config::decodeViewportScaled() const
     return m_settings.value(QStringLiteral("config/decode/viewport_scaled"), true).toBool();
 }
 
+bool Config::gpuCanvas() const
+{
+    return m_settings.value(QStringLiteral("viewer/gpu_canvas"), false).toBool();
+}
+
 QString Config::interpolation() const
 {
     const QString v = m_settings.value(QStringLiteral("config/interpolation"),
