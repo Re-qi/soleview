@@ -4224,8 +4224,11 @@ void MainWindow::openFile(const QString &path, bool transient)
             m_toast->showMessage(tr("无法读取文件：") + canonical, Chrome::Toast::Tone::Error);
         }
     });
-    // S2.5：目录索引收口到 DecodeService 共享工作池的 Background 车道。
-    watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::Background,
+    // S2.5：目录索引收口到 DecodeService 共享工作池。用户显式打开的目录索引必须
+    // 走 InteractiveFast（前台轻车道）：openFile 先 jumpTo 触发 beginInteractive 冻结
+    // Background，若索引还走 Background 会在首图解码全程 + 250ms 空闲期内无法启动，
+    // 导致页码不更新、左右键翻不动（#62）。
+    watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::InteractiveFast,
         [canonical, sortMode, sortDesc, skipRaw, groupRaw, showRaw]() {
             return DirectoryLoader::buildIndex(canonical, sortMode, sortDesc, skipRaw,
                                                groupRaw, showRaw);
@@ -4428,8 +4431,9 @@ void MainWindow::openArchive(const QString &archivePath, bool transient)
             refreshLibraryMenus();
         }
     });
-    // S2.5：归档索引收口到 DecodeService 共享工作池的 Background 车道。
-    watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::Background,
+    // S2.5：归档索引收口到 DecodeService 共享工作池。归档是用户显式打开的前台导航，
+    // 走 InteractiveFast 不受 Background 冻结阻塞（#62）。
+    watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::InteractiveFast,
         [canonical, sortMode, sortDesc]() {
             return DirectoryLoader::buildIndexArchive(canonical, QString(), sortMode,
                                                       sortDesc);
@@ -4747,8 +4751,9 @@ void MainWindow::startDirectoryRefresh(bool skipRawKnown, bool skipRawValue)
             startDirectoryRefresh();
         }
     });
-    // S2.5：目录重扫索引收口到 DecodeService 共享工作池的 Background 车道。
-    watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::Background,
+    // S2.5：目录重扫索引收口到 DecodeService 共享工作池。重扫结果驱动页码/胶片栏
+    // 更新，是前台导航索引，走 InteractiveFast 不受 Background 冻结阻塞（#62）。
+    watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::InteractiveFast,
         [dirPath, anchor, sortMode, sortDesc, skipRaw, groupRaw, showRaw]() {
             return DirectoryLoader::buildIndexDir(dirPath, anchor, sortMode, sortDesc,
                                                   skipRaw, groupRaw, showRaw);
@@ -4942,8 +4947,9 @@ void MainWindow::rebuildDirectoryForGrouping()
             preloadNeighbors();
         }
     });
-    // S2.5：目录索引收口到 DecodeService 共享工作池的 Background 车道。
-    watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::Background,
+    // S2.5：目录索引收口到 DecodeService 共享工作池。分组开关落地是用户显式触发的
+    // 前台重建，走 InteractiveFast 不受 Background 冻结阻塞（#62）。
+    watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::InteractiveFast,
         [anchor, sortMode, sortDesc, skipRaw, groupRaw, showRaw]() {
             return DirectoryLoader::buildIndex(anchor, sortMode, sortDesc, skipRaw,
                                                groupRaw, showRaw);
