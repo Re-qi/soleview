@@ -527,12 +527,24 @@ if(BUILD_TESTING)
         src/HudShell.cpp
         src/AppIcon.cpp
         src/Config.cpp
-        src/DockLayout.cpp
         src/DockLayout.cpp)
     target_include_directories(soleview-dockstyle-test PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR}/shared)
     target_link_libraries(soleview-dockstyle-test PRIVATE Qt6::Widgets Qt6::Svg Qt6::Gui)
     add_test(NAME dockstyle.pure COMMAND soleview-dockstyle-test)
     soleview_reset_integrity_label(soleview-dockstyle-test)
+
+    # #9 底栏自定义布局：出厂序 / 规范化 / 序列化往返 / 应用落点 / 三外壳 / 窄档折叠（离屏控件实测）。
+    add_executable(soleview-dock-layout-test
+        tests/unit/dock_layout_test.cpp
+        src/Chrome.cpp
+        src/HudShell.cpp
+        src/AppIcon.cpp
+        src/Config.cpp
+        src/DockLayout.cpp)
+    target_include_directories(soleview-dock-layout-test PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR}/shared)
+    target_link_libraries(soleview-dock-layout-test PRIVATE Qt6::Widgets Qt6::Svg Qt6::Gui)
+    add_test(NAME docklayout.pure COMMAND soleview-dock-layout-test)
+    soleview_reset_integrity_label(soleview-dock-layout-test)
 
     # #6 无损保存独立按钮：pending 态三样式 × 三档可见性 / 落位 / 命中区回归（离屏控件实测）。
     add_executable(soleview-dock-savepending-test
