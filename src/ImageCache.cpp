@@ -929,8 +929,8 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
                                       hdrTonemap, imageIcc, hdrEv, cancel, seq, evictRetried]() {
         // 后台帧准备：与基线主线程旧路径同一操作、同一顺序（先 toneMap 再 ICC→sRGB）。
         const DisplayFrame::PrepareOptions frameOpt{imageIcc, hdrTonemap};
-        auto prepareFrame = [&frameOpt, seq](const QImage &im) {
-            return DisplayFrame::prepare(im, frameOpt, seq);
+        auto prepareFrame = [&frameOpt, &path, seq](const QImage &im) {
+            return DisplayFrame::prepare(path, im, frameOpt, seq);
         };
         // D1-5 / D2-2：取消令牌检测。令牌在换代时立刻置真，worker 在进入每一道重活
         // 之前先看它：已被作废的任务不再继续解码与后处理，结果回主线程由
@@ -1177,7 +1177,7 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
             // >8bit 的 tone map / 抖动已在 loader 内完成（它拿得到原始 16bit 平面），
             // 这里只补 ICC→sRGB，传 false 避免二次映射。
             const DisplayFrame::PrepareOptions heifOpt{imageIcc, false};
-            const QImage img = DisplayFrame::prepare(decoded, heifOpt, seq);
+            const QImage img = DisplayFrame::prepare(path, decoded, heifOpt, seq);
             LoadErrorCategory heifCat = LoadErrorCategory::None;
             if (decoded.isNull()) {
                 heifCat = heifDecodingAvailable() ? LoadErrorCategory::Corrupt
@@ -1280,7 +1280,7 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
         // libheif 已在解码层做过 tone map / 抖动，只补 ICC。
         PerfProbe::mark(seq, "read-decode-done",
                         rawFile ? "raw" : (viaHeif ? "heif-sniff" : "qimagereader"));
-        const QImage img = viaHeif ? DisplayFrame::prepare(rawImg, {imageIcc, false}, seq)
+        const QImage img = viaHeif ? DisplayFrame::prepare(path, rawImg, {imageIcc, false}, seq)
                                    : prepareFrame(rawImg);
         QMetaObject::invokeMethod(guard, [this, path, img, readerError, loadCategory, generation, seq]() {
             PerfProbe::mark(seq, "decode-full", "");

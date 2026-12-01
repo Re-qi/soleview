@@ -103,6 +103,7 @@ add_executable(soleview WIN32
     src/ImageEffects.cpp
     src/ToneMap.cpp
     src/ToneMap.h
+    src/ExifParser.cpp
     src/DisplayFrame.cpp
     src/DisplayFrame.h
     src/ImageEffects.h
@@ -125,7 +126,6 @@ add_executable(soleview WIN32
     src/MetadataPanel.h
     src/HudShell.cpp
     src/HudShell.h
-    src/ExifParser.cpp
     src/ExifParser.h
     src/RotateLossless.cpp
     src/RotateLossless.h
@@ -711,6 +711,7 @@ if(BUILD_TESTING)
 
     add_executable(soleview-display-frame-test
         tests/unit/display_frame_test.cpp
+        src/ExifParser.cpp
         src/DisplayFrame.cpp
         src/PathNormalize.cpp
         src/DirectoryLoader.cpp
@@ -770,6 +771,7 @@ if(BUILD_TESTING)
     add_executable(soleview-shortpath-test
         tests/unit/path_normalize_test.cpp
         src/PathNormalize.cpp
+        src/ExifParser.cpp
         src/DisplayFrame.cpp
         src/DirectoryLoader.cpp
         src/ArchiveStore.cpp
@@ -825,6 +827,7 @@ if(BUILD_TESTING)
     add_executable(soleview-heif-icc-test
         tests/unit/heif_icc_test.cpp
         src/HeifLoader.cpp
+        src/ExifParser.cpp
         src/DisplayFrame.cpp
         src/ToneMap.cpp)
     target_include_directories(soleview-heif-icc-test PRIVATE src)
@@ -846,6 +849,7 @@ if(BUILD_TESTING)
         src/HeifLoader.cpp
         src/HdrPreview.cpp
         src/HdrExrDecode.cpp
+        src/ExifParser.cpp
         src/DisplayFrame.cpp
         src/ToneMap.cpp
         src/PsdLoader.cpp
@@ -887,6 +891,7 @@ if(BUILD_TESTING)
         src/DecodeQueue.cpp
         src/DecodeService.cpp
         src/MemoryBudgetLedger.cpp
+        src/ExifParser.cpp
         src/DisplayFrame.cpp
         src/PathNormalize.cpp
         src/DirectoryLoader.cpp
@@ -952,6 +957,7 @@ if(BUILD_TESTING)
     # 显示管线分段基准（离线 offscreen，不注册 ctest；由测量脚本手动调用）。
     add_executable(soleview-display-bench
         tests/bench/display_bench.cpp
+        src/ExifParser.cpp
         src/DisplayFrame.cpp
         src/PathNormalize.cpp
         src/DirectoryLoader.cpp

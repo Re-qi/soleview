@@ -6,9 +6,11 @@
 #include "ToneMap.h"
 
 #include <QApplication>
+#include <QBuffer>
 #include <QByteArray>
 #include <QColorSpace>
 #include <QDir>
+#include <QFileInfo>
 #include <QFile>
 #include <QImage>
 #include <QImageReader>
@@ -136,6 +138,119 @@ QColorSpace loadAdobeRgb()
     return QColorSpace();
 }
 
+void wrLE16(QByteArray &b, quint16 v)
+{
+    b.append(char(v & 0xff));
+    b.append(char((v >> 8) & 0xff));
+}
+
+void wrLE32(QByteArray &b, quint32 v)
+{
+    b.append(char(v & 0xff));
+    b.append(char((v >> 8) & 0xff));
+    b.append(char((v >> 16) & 0xff));
+    b.append(char((v >> 24) & 0xff));
+}
+
+// 三段 IFD 的最小 TIFF（与 exif_parser_test 同一结构）：IFD0 → Exif IFD → Interop IFD。
+// colorSpace < 0 省略 0xA001；interop 为空省略 Interop IFD。
+QByteArray buildColorTiff(int colorSpace, const QByteArray &interop)
+{
+    const bool hasInterop = !interop.isEmpty();
+    const int exifEntries = (colorSpace >= 0 ? 1 : 0) + (hasInterop ? 1 : 0);
+    const int exifIfd = 26;
+    const int interopIfd = exifIfd + 2 + 12 * exifEntries + 4;
+
+    QByteArray tiff;
+    tiff.append("II", 2);
+    wrLE16(tiff, 42);
+    wrLE32(tiff, 8);
+
+    wrLE16(tiff, 1);
+    wrLE16(tiff, 0x8769);
+    wrLE16(tiff, 4);
+    wrLE32(tiff, 1);
+    wrLE32(tiff, quint32(exifIfd));
+    wrLE32(tiff, 0);
+
+    wrLE16(tiff, quint16(exifEntries));
+    if (colorSpace >= 0) {
+        wrLE16(tiff, 0xA001);
+        wrLE16(tiff, 3);
+        wrLE32(tiff, 1);
+        wrLE16(tiff, quint16(colorSpace));
+        tiff.append(char(0));
+        tiff.append(char(0));
+    }
+    if (hasInterop) {
+        wrLE16(tiff, 0xA005);
+        wrLE16(tiff, 4);
+        wrLE32(tiff, 1);
+        wrLE32(tiff, quint32(interopIfd));
+    }
+    wrLE32(tiff, 0);
+
+    if (hasInterop) {
+        wrLE16(tiff, 1);
+        wrLE16(tiff, 0x0001);
+        wrLE16(tiff, 2);
+        wrLE32(tiff, quint32(interop.size()));
+        QByteArray inlineVal = interop.left(4);
+        inlineVal.append(QByteArray(4 - inlineVal.size(), char(0)));
+        tiff.append(inlineVal);
+        wrLE32(tiff, 0);
+    }
+    return tiff;
+}
+
+void wrBE16(QByteArray &b, quint16 v)
+{
+    b.append(char((v >> 8) & 0xff));   // JPEG 段长度是大端
+    b.append(char(v & 0xff));
+}
+
+// 把 APP1(Exif) 塞到已有 JPEG 的 SOI 后面（不动原有 APP2 ICC 等段）。
+bool injectExif(const QString &path, int colorSpace, const QByteArray &interop)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly))
+        return false;
+    const QByteArray jpeg = f.readAll();
+    f.close();
+    if (jpeg.size() < 2 || uchar(jpeg.at(0)) != 0xFF || uchar(jpeg.at(1)) != 0xD8)
+        return false;
+    const QByteArray tiff = buildColorTiff(colorSpace, interop);
+    QByteArray app1;
+    app1.append(char(0xFF));
+    app1.append(char(0xE1));
+    wrBE16(app1, quint16(2 + 6 + tiff.size()));
+    app1.append("Exif\0\0", 6);
+    app1.append(tiff);
+
+    QFile out(path);
+    if (!out.open(QIODevice::WriteOnly))
+        return false;
+    out.write(jpeg.left(2) + app1 + jpeg.mid(2));
+    out.close();
+    return true;
+}
+
+// 存一张 JPEG，再挂 EXIF 标记——模拟相机直出「只有 EXIF 标记、没有内嵌 ICC」的文件。
+bool writeJpegWithExif(const QString &path, const QImage &img, int colorSpace,
+                       const QByteArray &interop)
+{
+    if (!img.save(path, "JPEG", 92))
+        return false;
+    return injectExif(path, colorSpace, interop);
+}
+
+bool samePixels(const QImage &a, const QImage &b)
+{
+    return a.size() == b.size() && a.format() == b.format()
+           && a.sizeInBytes() == b.sizeInBytes()
+           && std::memcmp(a.constBits(), b.constBits(), size_t(a.sizeInBytes())) == 0;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -256,6 +371,58 @@ int main(int argc, char **argv)
                 }
             }
         }
+    }
+
+    // —— #51：EXIF tagged 色彩空间（无内嵌 ICC 的 AdobeRGB JPEG）——
+    // 口径：只有「解码器没给 ICC + 文件声明 AdobeRGB」才补标注；带 ICC 的图零变化；
+    // ICC 开关关闭时一律不动像素。
+    {
+        const QString tagDir = QDir::currentPath() + QStringLiteral("/df-tagged");
+        QDir().mkpath(tagDir);
+        const QImage src = makeRgb(32, 24);
+        const DisplayFrame::PrepareOptions sdrOn{true, false};
+
+        const QString adobeJpg = tagDir + QStringLiteral("/adobe_tagged.jpg");
+        CHECK(writeJpegWithExif(adobeJpg, src, 0xFFFF, QByteArray("R03\0", 4)));
+        const QImage raw = decodeAny(adobeJpg);
+        CHECK(!raw.isNull());
+        if (!raw.isNull()) {
+            // 前提：Qt 解 JPEG 不会凭空给出 ICC（正是本单场景）
+            CHECK(!raw.colorSpace().isValid());
+            const QImage viaPath = DisplayFrame::prepare(adobeJpg, raw, sdrOn);
+            const QImage baseline = DisplayFrame::prepare(raw, sdrOn);
+            // 新路径确实做了 AdobeRGB→sRGB；旧签名（无路径）保持直通。
+            CHECK(!samePixels(viaPath, raw));
+            CHECK(samePixels(baseline, raw));
+            // 关掉 ICC 开关：不做任何颜色推断
+            CHECK(samePixels(DisplayFrame::prepare(adobeJpg, raw, {false, false}), raw));
+            std::printf("OK [exif-tagged-adobe] 像素已按 AdobeRGB→sRGB 归一（%lld 字节）\n",
+                        static_cast<long long>(viaPath.sizeInBytes()));
+        }
+
+        // sRGB tagged（0xA001=1）：标注 sRGB 后仍直通，像素零变化。
+        const QString srgbJpg = tagDir + QStringLiteral("/srgb_tagged.jpg");
+        CHECK(writeJpegWithExif(srgbJpg, src, 1, QByteArray()));
+        const QImage rawSrgb = decodeAny(srgbJpg);
+        if (!rawSrgb.isNull()) {
+            CHECK(samePixels(DisplayFrame::prepare(srgbJpg, rawSrgb, sdrOn), rawSrgb));
+        }
+
+        // 带内嵌 ICC（AdobeRGB）+ 同时有 EXIF R03：不能叠加转换，与旧路径逐像素一致。
+        const QString iccJpg = tagDir + QStringLiteral("/icc_adobe_with_exif.jpg");
+        QImage iccSrc = src;
+        iccSrc.setColorSpace(QColorSpace(QColorSpace::AdobeRgb));
+        CHECK(iccSrc.save(iccJpg, "JPEG", 92));
+        CHECK(injectExif(iccJpg, 0xFFFF, QByteArray("R03\0", 4)));
+        const QImage rawIcc = decodeAny(iccJpg);
+        if (!rawIcc.isNull() && rawIcc.colorSpace().isValid()) {
+            CHECK(samePixels(DisplayFrame::prepare(iccJpg, rawIcc, sdrOn),
+                             DisplayFrame::prepare(rawIcc, sdrOn)));
+        } else {
+            std::fprintf(stderr, "NOTE: 内嵌 ICC 样本解码后无 colorSpace，跳过 ICC 优先校验\n");
+        }
+
+        QDir(tagDir).removeRecursively();
     }
 
     std::printf("\n== 等价结论：比对 %d 组（%d 张内置样本 + %d 张 HDR 样本 × 2 选项），跳过 %d，不一致 %d ==\n",

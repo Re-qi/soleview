@@ -5311,7 +5311,7 @@ void MainWindow::onLoadFailed(const QString &path, const QString &error,
         if (!rawImg.isNull()) {
             // 兜底直显罕见走主线程：调用点补齐帧准备，颜色语义与后台链路一致。
             const DisplayFrame::PrepareOptions opt{Config::instance().imageIcc(), m_hdrTonemap};
-            showImage(DisplayFrame::prepare(rawImg, opt), path);
+            showImage(DisplayFrame::prepare(path, rawImg, opt), path);
             return;
         }
     }

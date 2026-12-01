@@ -108,7 +108,8 @@ QImage decodeAndPrepare(const QString &path, const Options &opt)
     if (img.isNull()) {
         return QImage();
     }
-    return DisplayFrame::prepare(img, DisplayFrame::PrepareOptions{opt.imageIcc, opt.hdrTonemap});
+    // 带源路径：无内嵌 ICC 时按 EXIF 声明补色彩空间（#51），与前台同一口径。
+    return DisplayFrame::prepare(path, img, DisplayFrame::PrepareOptions{opt.imageIcc, opt.hdrTonemap});
 }
 
 } // namespace

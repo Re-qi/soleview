@@ -70,6 +70,97 @@ struct TagSpec {
     int kind; // 0=ASCII, 1=整数(short/long), 2=有理数
 };
 
+// 文件头部里定位到 TIFF 起点后的公用句柄（#51 只用头部，不解整份 EXIF）。
+struct HeadFile {
+    QByteArray data;
+    int tiff = -1;      // TIFF 头在 data 里的偏移；-1 = 没有可解析的 EXIF/TIFF
+    bool little = true;
+};
+
+HeadFile readTiffHead(const QString &filePath, int maxBytes)
+{
+    HeadFile h;
+    QFile f(filePath);
+    if (!f.open(QIODevice::ReadOnly)) {
+        return h;
+    }
+    h.data = f.read(maxBytes);
+    f.close();
+
+    const QByteArray marker("Exif\0\0", 6);
+    const int exifPos = h.data.indexOf(marker);
+    if (exifPos >= 0) {
+        h.tiff = exifPos + int(marker.size());
+    } else if (h.data.startsWith(QByteArray("II*\0", 4))
+               || h.data.startsWith(QByteArray("MM\0*", 4))) {
+        h.tiff = 0;     // 裸 TIFF：TIFF 头就在文件起点
+    } else {
+        return h;
+    }
+
+    const QByteArray order = h.data.mid(h.tiff, 2);
+    if (order == QByteArray("II", 2)) {
+        h.little = true;
+    } else if (order == QByteArray("MM", 2)) {
+        h.little = false;
+    } else {
+        h.tiff = -1;
+        return h;
+    }
+
+    Reader rd(h.data, h.tiff, h.little);
+    quint16 magic = 0;
+    if (!rd.readU16(quint64(h.tiff) + 2, magic) || magic != 42) {
+        h.tiff = -1;
+    }
+    return h;
+}
+
+// 遍历一个 IFD：回调拿到原始 tag/type/count/value 与条目自身偏移（内联值在 +8）。
+// 返回 false 即中止遍历（畸形数据）。IFD 计数上限按 EXIF 实际规模设 512，
+// 越界/离谱计数直接放弃，不给恶意文件留遍历放大空间。
+template <typename Fn>
+void walkIfd(const Reader &rd, quint64 base, quint32 ifdOffset, Fn &&fn)
+{
+    if (ifdOffset == 0) {
+        return;
+    }
+    const quint64 off = base + quint64(ifdOffset);
+    quint16 count = 0;
+    if (!rd.readU16(off, count) || count > 512) {
+        return;
+    }
+    for (int i = 0; i < count; ++i) {
+        const quint64 entry = off + 2 + quint64(i) * 12;
+        quint16 tag = 0, type = 0;
+        quint32 cnt = 0, val = 0;
+        if (!rd.readU16(entry, tag) || !rd.readU16(entry + 2, type)
+            || !rd.readU32(entry + 4, cnt) || !rd.readU32(entry + 8, val)) {
+            return;
+        }
+        if (!fn(tag, type, cnt, val, entry)) {
+            return;
+        }
+    }
+}
+
+// SHORT/LONG 单值：两种都按「条目内联的 4 字节」取，count>1 时只认第一个。
+int inlineShortOrLong(const Reader &rd, quint16 type, quint32 count, quint32 valueField,
+                      quint64 entry)
+{
+    if (count < 1) {
+        return -1;
+    }
+    if (type == 3) {            // SHORT
+        quint16 v = 0;
+        return rd.readU16(entry + 8, v) ? int(v) : -1;
+    }
+    if (type == 4 || type == 13) {   // LONG / IFD
+        return int(valueField);
+    }
+    return -1;
+}
+
 } // namespace
 
 ExifParser::Result ExifParser::parse(const QString &filePath)
@@ -364,4 +455,88 @@ ExifParser::Dpi ExifParser::dpi(const QString &filePath)
     out.x = rx > 0.0 ? rx : 0.0;
     out.y = ry > 0.0 ? ry : 0.0;
     return out;
+}
+
+// EXIF 声明色彩空间（#51）：IFD0 → Exif IFD（0x8769）→ Interop IFD（0xA005）。
+// 判定口径：
+//   0xA001 = 1      → sRGB
+//   0xA001 = 0xFFFF → Uncalibrated，再看 InteropIndex 0x0001：R03=AdobeRGB、R98=sRGB
+//   没有 0xA001      → 直接按 InteropIndex 认（部分相机省略 ColorSpace）
+// 其余一律 Unknown：拿不到确定答案就不标注，避免拿错空间去做转换。
+ExifParser::TaggedColorSpace ExifParser::taggedColorSpace(const QString &filePath)
+{
+    const HeadFile head = readTiffHead(filePath, 256 * 1024);
+    if (head.tiff < 0) {
+        return TaggedColorSpace::Unknown;
+    }
+    const Reader rd(head.data, head.tiff, head.little);
+    const quint64 base = quint64(head.tiff);
+
+    quint32 ifd0 = 0;
+    if (!rd.readU32(base + 4, ifd0)) {
+        return TaggedColorSpace::Unknown;
+    }
+
+    quint32 exifIfd = 0;
+    int colorSpace = -1;
+    walkIfd(rd, base, ifd0, [&](quint16 tag, quint16 type, quint32 cnt, quint32 val,
+                                quint64 entry) {
+        if (tag == 0x8769) {
+            if (type == 4 || type == 13) {
+                exifIfd = val;
+            }
+        } else if (tag == 0xA001) {
+            colorSpace = inlineShortOrLong(rd, type, cnt, val, entry);
+        }
+        return true;
+    });
+
+    quint32 interopIfd = 0;
+    if (exifIfd != 0) {
+        walkIfd(rd, base, exifIfd, [&](quint16 tag, quint16 type, quint32 cnt, quint32 val,
+                                       quint64 entry) {
+            if (tag == 0xA001) {
+                colorSpace = inlineShortOrLong(rd, type, cnt, val, entry);
+            } else if (tag == 0xA005) {
+                if (type == 4 || type == 13) {
+                    interopIfd = val;
+                }
+            }
+            return true;
+        });
+    }
+
+    QString interop;
+    if (interopIfd != 0) {
+        walkIfd(rd, base, interopIfd, [&](quint16 tag, quint16 type, quint32 cnt, quint32 val,
+                                          quint64 entry) {
+            if (tag == 0x0001 && type == 2) {
+                interop = rd.asciiValue(entry, val, cnt);
+            }
+            return true;
+        });
+    }
+
+    const bool adobe = interop.startsWith(QLatin1String("R03"));
+    const bool srgb = interop.startsWith(QLatin1String("R98"));
+    if (colorSpace == 0xFFFF) {
+        if (adobe) {
+            return TaggedColorSpace::AdobeRgb;
+        }
+        if (srgb) {
+            return TaggedColorSpace::SRgb;
+        }
+        return TaggedColorSpace::Uncalibrated;
+    }
+    if (colorSpace == 1) {
+        return TaggedColorSpace::SRgb;
+    }
+    // 无 ColorSpace 标签：只信 InteropIndex。
+    if (adobe) {
+        return TaggedColorSpace::AdobeRgb;
+    }
+    if (srgb) {
+        return TaggedColorSpace::SRgb;
+    }
+    return TaggedColorSpace::Unknown;
 }
