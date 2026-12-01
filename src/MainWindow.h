@@ -201,6 +201,10 @@ private slots:
     void toggleHdrPanel();
     void applyHdrMode(int mode);
     void applyHdrExposure(double ev);
+    // 面板开着时按最新状态重判（换图 / 跨屏 / 切档 / 系统 HDR 变化都要跟上）。
+    void syncHdrPanelState();
+    // 面板定位：贴顶栏左组下方，约束在顶栏所在屏幕的可用区内。
+    void placeHdrPanel();
     bool currentIsHdrImage() const;
     // Ctrl+V 从剪贴板取图（图像 → 文件 URL → 文本路径 → toast）
     void onPasteFromClipboard();
@@ -780,7 +784,7 @@ private:
     // 开锁前的缩放方式（0=原始 1=适合窗口 2=适合宽度），-1 表示未记录。
     // 锁定只影响缩放这一维，双页模式不参与记忆。
     int m_zoomModeBeforeLock = -1;
-    bool m_hdrTonemap = false; // HDR 色调映射（本版恒 false：入口已移除，loader 口保留）
+    bool m_hdrTonemap = false; // HDR 色调映射（解码侧 loader 口保留，入口由 HdrPanel 三档接管）
     int m_interpMode = 1;      // 0 bilinear / 1 bicubic / 2 lanczos
     // —— 批次05 图像处理页五项：会话内运行态覆盖（-1 = 无覆盖，读配置）——
     // 快帧策略与翻页档的消费点都是「下一次解码 / 下一次换页才读值」，设置页

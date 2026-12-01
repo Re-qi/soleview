@@ -138,6 +138,8 @@ public:
     bool isOpenPickerActive() const { return m_openPickerActive; }
     // 取证探针：Open 按钮本地矩形（找不到返回空矩形）。
     QRect openButtonRect() const;
+    // 取证探针：HDR 文字入口本地矩形（窄窗收进收纳档后为空矩形）。
+    QRect hdrButtonRect() const;
 
     // 窄窗收起探针：0打开 1浏览 2图层 3顶栏锁 4置顶 5三横菜单
     // 6最小化 7最大化 8关闭
