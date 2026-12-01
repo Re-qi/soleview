@@ -88,6 +88,7 @@
 #include <functional>
 #include "Config.h"
 #include "DirectoryLoader.h"
+#include "PathNormalize.h"
 #include "FrameNavigator.h"
 #include "GammaDialog.h"
 #include "HeifLoader.h"
@@ -4134,7 +4135,9 @@ void MainWindow::openFile(const QString &path, bool transient)
         m_toast->showMessage(tr("无法读取文件：") + path, Chrome::Toast::Tone::Error);
         return;
     }
-    const QString canonical = fi.absoluteFilePath();
+    // #48：入口统一还原 8.3 短路径。目录索引、页码/缩略图选中比对、书签与最近
+    // 记录全部按长名走，短路径打开才不会「图对了，列表和翻页全错」。失败回退原串。
+    const QString canonical = PathNormalize::toLongPath(fi.absoluteFilePath());
 
     // 冷开去阻塞：首图加载期间不画空状态。EmptyState 的首帧 paint 实测 164 ms，
     // 且发生在 QWidget::show() 内部，会把 decode 回调与首帧一起推后。
@@ -4148,6 +4151,9 @@ void MainWindow::openFile(const QString &path, bool transient)
     // 上一张在压缩包内时按「整包」淘汰：包内条目（包路径/条目名）不属于任何磁盘
     // 目录，按目录前缀覆盖不到。仍在本包内翻页则不动缓存。
     const QString previousPath = m_currentPath;
+    // 当前图所在目录（长名）：短路径打开时 fi.absolutePath() 是短名目录，与索引/
+    // 缓存里的长名目录不同形，切目录淘汰与监视比对都会失效（#48）。
+    const QString openDir = QFileInfo(canonical).absolutePath();
     if (!previousPath.isEmpty()) {
         if (ArchiveStore::isEntryPath(previousPath)) {
             const QString oldArchive = ArchiveStore::archivePathOf(previousPath);
@@ -4161,7 +4167,7 @@ void MainWindow::openFile(const QString &path, bool transient)
             }
         } else {
             const QString oldDir = QFileInfo(previousPath).absolutePath();
-            if (!oldDir.isEmpty() && oldDir != fi.absolutePath()) {
+            if (!oldDir.isEmpty() && oldDir != openDir) {
                 m_spreadSinglePages.clear();
                 m_cache->evictDirectory(oldDir);
             }
@@ -4170,7 +4176,7 @@ void MainWindow::openFile(const QString &path, bool transient)
 
     // 目录监视（外部增删/重命名自动刷新）：当前图所在目录是唯一监视目标。
     // 目录不可达/网络盘断开时 watchDirectory 内部静默降级，不影响打开流程。
-    m_dir->watchDirectory(fi.absolutePath());
+    m_dir->watchDirectory(openDir);
     m_displayedFileMissing = false;
     // 会话恢复单：成功打开的绝对路径无条件记入会话键——不挂 rememberBrowsedFolders
     // 开关（会话默认开启、无设置项），与「最近打开」同一处时机、不额外增加写盘点。
