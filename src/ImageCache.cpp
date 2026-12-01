@@ -206,6 +206,9 @@ bool parse(const QString &path, Layout &L)
     if (L.compression != 1 || L.planar != 1) return false;   // 只接无压缩、分块（chunky）
     if (L.width == 0 || L.height == 0 || L.spp < 1 || L.spp > 8) return false;
     if (L.photometric != 1 && L.photometric != 2) return false;  // 灰度 / RGB
+    // RGB 至少要 3 个样本/像素：畸形文件 photo=2+spp=1 会让 sample() 的
+    // sampleAt(0/1/2) 越过单样本缓冲读出垃圾像素（QByteArray::at 有界不崩）。
+    if (L.photometric == 2 && L.spp < 3) return false;
     if (L.rowsPerStrip == 0) return false;
     if (bits.isEmpty()) return false;
     if (bits.size() == 1) bits.fill(bits.first(), L.spp);
