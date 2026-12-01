@@ -273,6 +273,12 @@ echo "  清单 $(wc -l < "$STAGE/soleview-manifest.txt") 项"
 echo "[7/7] 压包"
 ZIP="$OUT_DIR/$STAGE_NAME.zip"
 rm -f "$ZIP"
+# 便携包标记（BUG-20261129-03 / #49）：ZIP 根放一枚空 soleview.portable 与空
+# config.ini，Config 见到就把配置固定读写程序目录，解压到哪设置跟到哪。
+# 只在压包这一瞬间落，压完立即删：package-installer.sh 复用同一个 staging，
+# 安装版落在 Program Files（普通用户不可写），带上标记会让设置根本存不下来。
+: > "$STAGE/soleview.portable"
+: > "$STAGE/config.ini"
 cd "$OUT_DIR"
 if command -v zip >/dev/null 2>&1; then
     zip -qr "$(basename "$ZIP")" "$STAGE_NAME"
@@ -285,6 +291,7 @@ else
     echo "没有可用的压缩工具（zip / python / powershell）" >&2
     exit 1
 fi
+rm -f "$STAGE/soleview.portable" "$STAGE/config.ini"
 cd "$REPO_ROOT"
 SIZE="$(du -h "$ZIP" | cut -f1)"
 echo

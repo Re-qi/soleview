@@ -19,6 +19,14 @@ public:
     // 便携模式：配置落在程序同目录即视为便携，优先读本地 config.ini
     bool isPortable() const;
 
+    // 便携模式判定与路径（BUG-20261129-03 / #49）。
+    // 触发条件：程序目录下有便携标记（soleview.portable / .portable）或已有 config.ini。
+    // 只有 ZIP 便携包会带标记；安装版目录在 Program Files（普通用户不可写），
+    // 因此绝不能靠「exe 目录可写」推断便携，必须看到显式标记/配置。
+    static QString portableConfigPath(const QString &appDir);
+    static bool hasPortableMarker(const QString &appDir);
+    static bool isPortableConfigPath(const QString &configFile, const QString &appDir);
+
     QString language() const;
     QString theme() const;   // "dark" | "light" | "system"
     QString dockStyle() const;   // "floating" | "capsule" | "edge"（默认 floating，未知值回落悬浮）
