@@ -132,6 +132,7 @@
 #define NOMINMAX   // Qt 的 os_defines.h 已经定义过，避免重定义告警
 #endif
 #include <windows.h>
+#include <imm.h>
 #include <shlobj.h>
 #include <psapi.h>   // GetProcessMemoryInfo：archreport 的内存峰值取证
 namespace {
@@ -1810,6 +1811,13 @@ void MainWindow::showEvent(QShowEvent *event)
     // 是在 showEvent 里，还是在之后的首轮 polish/layout/child-show。
     PerfProbe::mark(PerfProbe::StartupSequence, "mainwindow-showevent-begin", "");
     QMainWindow::showEvent(event);
+#ifdef Q_OS_WIN
+    // #55：建窗后断开本窗的 IME（幂等）。之后的重新挂载由 nativeEvent 的
+    // WM_IME_SETCONTEXT / WM_ACTIVATE 收口，这里只负责第一刀。
+    if (!m_imeContext) {
+        m_imeContext = ImmAssociateContext(reinterpret_cast<HWND>(winId()), nullptr);
+    }
+#endif
     PerfProbe::mark(PerfProbe::StartupSequence, "mainwindow-showevent-end", "");
 }
 
@@ -1841,6 +1849,28 @@ void MainWindow::paintEvent(QPaintEvent *event)
 bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qint64 *result)
 {
     MSG *msg = static_cast<MSG *>(message);
+    // BUG-20261129-09（#55）：看图窗口不接 IME。
+    // 主窗口没有任何文本输入控件，中文输入法一旦挂上本窗，字母键在到达 Qt 之前
+    // 就被组词逻辑吃掉了 —— T/S/Z 这些快捷键必须先切英文才能用。
+    // 这里三处收口：激活/IME 挂载时立刻断开上下文；合成窗显示位一律清掉；
+    // 万一还有 IME 消息漏进来，直接吃掉不进组词。
+    // 设置页 / 重命名 / 照片文件夹这些对话框是独立顶层窗口、各自的 HWND，
+    // 不在这里的管辖范围，中文输入照旧。
+    if (msg->message == WM_IME_SETCONTEXT || msg->message == WM_ACTIVATE) {
+        if (msg->message == WM_ACTIVATE && LOWORD(msg->wParam) == WA_INACTIVE) {
+            // 失活不动：交给默认处理，别打断别的窗口的 IME 交接
+        } else {
+            m_imeContext = ImmAssociateContext(msg->hwnd, nullptr);
+            if (msg->message == WM_IME_SETCONTEXT) {
+                msg->lParam &= ~ISC_SHOWUICOMPOSITIONWINDOW;
+            }
+        }
+        return false;   // 继续走默认处理（上下文已断，不会再弹合成窗）
+    }
+    if (msg->message == WM_IME_STARTCOMPOSITION || msg->message == WM_IME_COMPOSITION) {
+        *result = 0;
+        return true;
+    }
     if (msg->message == WM_NCCALCSIZE && msg->wParam) {
         // 客户区 = 整个窗口（原生标题栏/边框区域清零），DWM 的描边、投影、
         // 圆角不经过这里、照常生效。最大化时窗口矩形比屏幕大一圈 frame，

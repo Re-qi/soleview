@@ -805,4 +805,10 @@ private:
     // 进全屏时保留，退出全屏按它锁回。
     bool m_windowSizeLocked = false;
     QSize m_lockSizeHint;
+#ifdef Q_OS_WIN
+    // 主窗口的 IME 上下文（BUG-20261129-09 / #55）。看图窗口没有文本输入，
+    // 建窗后 ImmAssociateContext(hwnd, nullptr) 断开，句柄留着重挂时回填；
+    // 为空表示「本窗本来就没挂上下文」，无需恢复。
+    void *m_imeContext = nullptr;
+#endif
 };
