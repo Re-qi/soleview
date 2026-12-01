@@ -38,7 +38,10 @@ public:
 
     // fitAfter=false 时不做适配，只装图（调用方随后自行 fit/setZoomMode），
     // 用于消除「setPixmap 内部 fit 一次 + setZoomMode 又 fit 一次」的双重计算。
-    void setPixmap(const QPixmap &pixmap, bool fitAfter = true);
+    // fitAllowUpscale=true 只给「快帧预览」用：预览图（RAW 内嵌缩略图等）常小于
+    // 视口，若还套「拉伸小图像」的 100% 上限就会先显示成小一圈、全图到达再弹大。
+    // 该标志随本次装图生效并保留到下一次装图（窗口 resize 时沿用同一档）。
+    void setPixmap(const QPixmap &pixmap, bool fitAfter = true, bool fitAllowUpscale = false);
     // S3a：把下一次 setPixmap/setPixmapPreservingView 装成瓦片项而不是整图位图。
     // 只由 MainWindow 在原生分块 TIFF 打开路径调用；普通图不触碰。
     void setPendingTiled(const std::shared_ptr<PyramidEngine> &engine, const QSize &sourceSize);
@@ -290,6 +293,9 @@ private:
     bool m_panning = false;
     bool m_selecting = false;
     bool m_fitToWindow = true;
+    // 本次装的是「快帧预览」：fit 不受「拉伸小图像」的 100% 上限约束，
+    // 保证预览尺寸与随后的全图 fit 尺寸一致（否则全屏/大窗口下会先小一圈再弹）。
+    bool m_fitAllowUpscale = false;
     bool m_fitWidth = false;
     bool m_cropMode = false;
     bool m_smooth = true;

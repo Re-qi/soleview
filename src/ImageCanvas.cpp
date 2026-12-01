@@ -1335,8 +1335,9 @@ void ImageCanvas::reapplyMonitorIcc()
     }
 }
 
-void ImageCanvas::setPixmap(const QPixmap &pixmap, bool fitAfter)
+void ImageCanvas::setPixmap(const QPixmap &pixmap, bool fitAfter, bool fitAllowUpscale)
 {
+    m_fitAllowUpscale = fitAllowUpscale;
 #ifdef Q_OS_WIN
     m_gpuAnimationFrame = false;
 #endif
@@ -1415,6 +1416,7 @@ void ImageCanvas::installTiled(const QPixmap &overview,
                                const QSize &sourceSize, bool fitAfter)
 {
     stopZoomAnimation();
+    m_fitAllowUpscale = false;   // 瓦片装的是真图，按「拉伸小图像」规则走
     if (m_tileConn) {
         QObject::disconnect(m_tileConn);
         m_tileConn = QMetaObject::Connection();
@@ -1471,6 +1473,7 @@ void ImageCanvas::setPixmapPreservingView(const QPixmap &pixmap, const QPointF &
                                           qreal zoom, bool fitWindow, bool fitWidth)
 {
     stopZoomAnimation();
+    m_fitAllowUpscale = false;   // 原地替换的是真图，恢复「拉伸小图像」规则
     const bool hadItem = (m_item != nullptr);
     if (m_pendingTiled) {
         const std::shared_ptr<PyramidEngine> engine = m_pendingTiled;
@@ -1952,7 +1955,9 @@ void ImageCanvas::fitToWindowGeom()
     resetTransform();
     qreal s = qMin(viewport()->width() / iw, viewport()->height() / ih);
     // 原版「拉伸小图像」默认关闭：小于窗口的图保持 100%，点 Z 开启后才等比放大填满。
-    if (!m_stretchSmall) {
+    // 快帧预览例外：它只是全图的临时替身，尺寸必须与全图 fit 结果一致，否则大窗口
+    // 下会先显示成小一圈、全图到达再弹大（m_fitAllowUpscale 由 setPixmap 传入）。
+    if (!m_stretchSmall && !m_fitAllowUpscale) {
         s = qMin<qreal>(1.0, s);
     }
     scale(s, s);

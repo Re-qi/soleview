@@ -5448,7 +5448,11 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
         }
         PerfProbe::markImageShown();
         PerfProbe::mark(PerfProbe::currentSeq(), "show-preview", "");
-        m_canvas->setPixmap(QPixmap::fromImage(image));
+        // fitAllowUpscale=true：快帧只是全图的临时替身，按视口铺满上屏。否则
+        // RAW 内嵌缩略图等比视口小时会被「拉伸小图像」的 100% 上限钳住，先显示
+        // 小一圈、全图到达再弹大（全屏/大窗口下必现）。
+        m_canvas->setPixmap(QPixmap::fromImage(image), /*fitAfter=*/true,
+                            /*fitAllowUpscale=*/true);
         setWindowTitle(ArchiveStore::displayName(path) + QStringLiteral(" - SoleView"));
         m_topBar->setTitle(ArchiveStore::displayName(path));
         m_previewOnlyPath = path;
