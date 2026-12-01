@@ -7,7 +7,6 @@
 #include <QImage>
 #include <QMargins>
 #include <QString>
-#include <QThreadPool>
 #include <QTimer>
 
 #include <memory>
@@ -225,8 +224,8 @@ private:
     void stepZoomAnimation();
     // Lanczos：缩小显示时按目标尺寸重采样一次，用 devicePixelRatio 保持逻辑尺寸
     // 不变（scene 几何、fit/center/归一化锚点全都不受影响），只提高采样质量。
-    // 重采样本身跑在专用单线程池里（见 SamplingTask），GUI 线程只投任务和应用结果；
-    // refreshSampling() 只对「拖窗口」保留 150ms 收尾闸门。
+    // 重采样本身跑在 DecodeService 共享工作池的 InteractiveFast 车道（见 SamplingTask），
+    // GUI 线程只投任务和应用结果；refreshSampling() 只对「拖窗口」保留 150ms 收尾闸门。
     void refreshSampling();
     void doRefreshSampling();
     // 投后台任务 / 校验并应用回来结果 / 让已上屏与在飞结果一起作废。
@@ -319,8 +318,7 @@ private:
     int m_samplingInterp = -1;       // 已上屏结果对应的插值档
     bool m_samplingSharp = false;    // 已上屏结果对应的强锐化态
     quint64 m_sampleGeneration = 0;  // 每次启动/失效自增，旧任务凭它作废
-    bool m_sampleRunning = false;    // 线程池里是否有任务在跑（单飞）
-    QThreadPool m_samplePool;        // 专用单线程池：重采样不占 GUI 线程，也不抢全局池
+    bool m_sampleRunning = false;    // 是否有任务在跑（单飞）
     qreal m_zoom = 1.0;
     // 平滑缩放动画（D1）：log-space 匀速叠加引擎 + 60Hz 定时器；拖动/切图/重置时即停。
     ZoomMotion::State m_zoomMotion;

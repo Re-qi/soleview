@@ -86,6 +86,11 @@ add_executable(soleview WIN32
     src/ImageCache.h
     src/DecodeQueue.cpp
     src/DecodeQueue.h
+    # S2.5 调度大脑（Refs #60 第 3 项）：统一工作池 + 三车道配额 + 前台优先 + 内存账本
+    src/DecodeService.cpp
+    src/DecodeService.h
+    src/MemoryBudgetLedger.cpp
+    src/MemoryBudgetLedger.h
     src/ImageProbe.cpp
     src/ImageProbe.h
     src/MappedFile.h
@@ -453,6 +458,15 @@ if(BUILD_TESTING)
     add_test(NAME decodelimits.pure COMMAND soleview-decodelimits-test)
     soleview_reset_integrity_label(soleview-decodelimits-test)
 
+    # S2.5：MemoryBudgetLedger 三档内存账本纯逻辑（选档/预留/越界淘汰/释放）。
+    add_executable(soleview-memorybudget-test
+        tests/unit/memory_budget_ledger_test.cpp
+        src/MemoryBudgetLedger.cpp)
+    target_include_directories(soleview-memorybudget-test PRIVATE src)
+    target_link_libraries(soleview-memorybudget-test PRIVATE Qt6::Core)
+    add_test(NAME memorybudget.pure COMMAND soleview-memorybudget-test)
+    soleview_reset_integrity_label(soleview-memorybudget-test)
+
     # S3a 收尾：PyramidEngine 纯逻辑（层级选择/瓦片边界/资格/总览尺寸/LRU），
     # 不打开 TIFF，只依赖 Qt6::Gui 的 QImage。
     add_executable(soleview-pyramid-engine-test tests/unit/pyramid_engine_test.cpp)
@@ -727,6 +741,8 @@ if(BUILD_TESTING)
         src/BootPreloader.cpp
         src/BootPreloader.h
         src/DecodeQueue.cpp
+        src/DecodeService.cpp
+        src/MemoryBudgetLedger.cpp
         src/DisplayFrame.cpp
         src/DirectoryLoader.cpp
         src/ArchiveStore.cpp

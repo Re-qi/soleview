@@ -1,0 +1,148 @@
+#include "MemoryBudgetLedger.h"
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+#include <QElapsedTimer>
+
+#include <cstdio>
+#include <cstdlib>
+
+namespace {
+
+constexpr qint64 kGiB = qint64(1) << 30;
+constexpr qint64 kMiB = qint64(1) << 20;
+
+// 内存账本探针（验收专用，默认零开销）：SOLEVIEW_MEMORY_PROBE=<CSV> 时追加一行
+// elapsed_us,event,inflight_mb,cache_mb,thumb_mb,watermark_mb,detail。用于取证
+// 「三档内存水位不越界」（§4.4）。入参直接传账本内部原始值，不回调 getter（getter
+// 会再抢同一把锁，持锁调用必死锁）。
+inline void memProbe(const char *event, qint64 inflight, qint64 cache, qint64 thumb,
+                     qint64 watermark, const char *detail)
+{
+    static FILE *f = nullptr;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        const char *p = std::getenv("SOLEVIEW_MEMORY_PROBE");
+        if (p && *p)
+            f = std::fopen(p, "a");
+    }
+    if (!f)
+        return;
+    static QElapsedTimer t;
+    static bool started = false;
+    if (!started) {
+        t.start();
+        started = true;
+    }
+    const qint64 mib = 1024 * 1024;
+    std::fprintf(f, "%lld,%s,%lld,%lld,%lld,%lld,%s\n",
+                 static_cast<long long>(t.nsecsElapsed() / 1000),
+                 event,
+                 static_cast<long long>(inflight / mib),
+                 static_cast<long long>(cache / mib),
+                 static_cast<long long>(thumb / mib),
+                 static_cast<long long>(watermark / mib),
+                 detail ? detail : "");
+    std::fflush(f);
+}
+
+} // namespace
+
+MemoryBudgetLedger::Limits MemoryBudgetLedger::limitsFor(qint64 totalPhysBytes)
+{
+    Limits l;
+    if (totalPhysBytes < 8 * kGiB) {
+        l.mainCacheBytes = 192 * kMiB;
+        l.thumbCacheBytes = 32 * kMiB;
+        l.inFlightBytes = 192 * kMiB;
+        l.lookahead = 1;
+    } else if (totalPhysBytes < 32 * kGiB) {
+        l.mainCacheBytes = 512 * kMiB;
+        l.thumbCacheBytes = 64 * kMiB;
+        l.inFlightBytes = 512 * kMiB;
+        l.lookahead = 2;
+    } else {
+        l.mainCacheBytes = 1536 * kMiB;
+        l.thumbCacheBytes = 128 * kMiB;
+        l.inFlightBytes = 1024 * kMiB;
+        l.lookahead = 3;
+    }
+    return l;
+}
+
+MemoryBudgetLedger::MemoryBudgetLedger() = default;
+
+void MemoryBudgetLedger::configure(qint64 totalPhysBytes)
+{
+    if (totalPhysBytes <= 0) {
+#ifdef _WIN32
+        MEMORYSTATUSEX st;
+        st.dwLength = sizeof(st);
+        if (GlobalMemoryStatusEx(&st)) {
+            totalPhysBytes = qint64(st.ullTotalPhys);
+        }
+#endif
+    }
+    if (totalPhysBytes <= 0) {
+        totalPhysBytes = 16 * kGiB;   // 拿不到时按中档 16 GB 估
+    }
+    QMutexLocker lock(&m_mutex);
+    m_totalPhysBytes = totalPhysBytes;
+    m_limits = limitsFor(totalPhysBytes);
+}
+
+bool MemoryBudgetLedger::overBudget() const
+{
+    QMutexLocker lock(&m_mutex);
+    const qint64 total = m_mainCacheBytes + m_thumbCacheBytes + m_inFlightBytes + m_gpuTextureBytes;
+    // 档位总水位 = 主帧缓存 + 缩略图 + 在飞预留 三者上限之和（§4.4 硬规则口径：
+    // cachedBytes + inFlightBytes + gpuTextureBytes 超出档位总水位即越预算）。
+    const qint64 watermark = m_limits.mainCacheBytes + m_limits.thumbCacheBytes
+                           + m_limits.inFlightBytes;
+    return total > watermark;
+}
+
+bool MemoryBudgetLedger::reserveInFlight(qint64 estimatedBytes)
+{
+    if (estimatedBytes <= 0) {
+        return true;
+    }
+    qint64 need = 0;
+    {
+        QMutexLocker lock(&m_mutex);
+        const qint64 total = m_mainCacheBytes + m_thumbCacheBytes + m_inFlightBytes
+                           + m_gpuTextureBytes;
+        const qint64 watermark = m_limits.mainCacheBytes + m_limits.thumbCacheBytes
+                               + m_limits.inFlightBytes;
+        if (total + estimatedBytes <= watermark) {
+            m_inFlightBytes += estimatedBytes;
+            memProbe("reserve", m_inFlightBytes, m_mainCacheBytes, m_thumbCacheBytes,
+                     watermark, "ok");
+            return true;
+        }
+        need = (total + estimatedBytes) - watermark;
+    }
+    // 越档位总水位：先 LRU 淘汰未显示缓存条目腾空间。evictor 可能跨线程 marshal
+    // 回 GUI 线程，绝不能持锁调用（否则 evictForBudget 回填 setMainCacheBytes 时
+    // 会拿同一把锁 → 死锁）。淘汰器内部保证不碰当前显示帧。
+    if (m_evictor) {
+        m_evictor(need);
+    }
+    QMutexLocker lock(&m_mutex);
+    const qint64 total = m_mainCacheBytes + m_thumbCacheBytes + m_inFlightBytes
+                       + m_gpuTextureBytes;
+    const qint64 watermark = m_limits.mainCacheBytes + m_limits.thumbCacheBytes
+                           + m_limits.inFlightBytes;
+    if (total + estimatedBytes <= watermark) {
+        m_inFlightBytes += estimatedBytes;
+        memProbe("reserve", m_inFlightBytes, m_mainCacheBytes, m_thumbCacheBytes,
+                 watermark, "ok-after-evict");
+        return true;
+    }
+    memProbe("reject", m_inFlightBytes, m_mainCacheBytes, m_thumbCacheBytes,
+             watermark, "still-over");
+    return false;   // 仍放不下：调用方降采样或友好拒绝
+}

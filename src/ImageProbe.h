@@ -8,7 +8,6 @@
 #include <QSize>
 #include <QString>
 #include <QStringList>
-#include <QThreadPool>
 
 // 单个文件的头信息探测结果（需求池 D2-4：开图前头信息预探测层）。
 // 除尺寸与拍摄日期外，其余字段都是「能判定就填、判定不了就是未知/否」：
@@ -70,11 +69,14 @@ private:
                  const ImageProbeResult &result);
     // 纯函数：只读文件头，不碰任何成员，可安全在工作线程调用。
     static ImageProbeResult probeFile(const QString &path);
+    // S2.5：Background 解冻后重泵 m_pending 里的积压请求。
+    void pumpPending();
 
-    // 上限 2：探测是纯 IO + 头解析，再多人也不会更快，反而和缩略图解码抢磁盘。
-    QThreadPool m_pool;
+    // S2.5：探测统一走 DecodeService 共享工作池的 Background 车道；前台活跃时冻结，
+    // 请求进 m_pending，等 backgroundResumed 解冻后重泵。
     QHash<QString, Entry> m_cache;
     QSet<QString> m_inFlight;
+    QSet<QString> m_pending;
     // 每路径的作废代次：forget() 自增，在飞任务带回旧代次时结果作废。
     // 只增不减的小表（长度 ≈ 本次会话 forget 过的路径数），不值得为它做回收。
     QHash<QString, quint64> m_gen;

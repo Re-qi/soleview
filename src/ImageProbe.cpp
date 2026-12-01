@@ -6,10 +6,12 @@
 #include <QFileInfo>
 #include <QImageReader>
 #include <QMetaObject>
+#include <QPointer>
 #include <QRunnable>
 #include <QtEndian>
 
 #include "ArchiveStore.h"
+#include "DecodeService.h"
 #include "ImageFacts.h"
 
 namespace {
@@ -318,15 +320,23 @@ public:
         const ImageProbeResult result = ImageProbe::probeFile(m_path);
         // 结果与请求时的 mtime/size 一起回主线程：落缓存时就按这一对值记新鲜度，
         // 期间文件被改写的话，下一次 cached() 比对自然判为过期。
-        QMetaObject::invokeMethod(m_owner,
+        // S2.5：共享工作池不再能像独立池那样 waitForDone，改用 QPointer 兜底——
+        // owner 已销毁时直接丢弃，不碰悬空指针。
+        if (m_owner.isNull()) {
+            return;
+        }
+        QMetaObject::invokeMethod(m_owner.data(),
             [owner = m_owner, path = m_path, mtimeMs = m_mtimeMs, size = m_size,
              gen = m_gen, result]() {
+                if (owner.isNull()) {
+                    return;
+                }
                 owner->deliver(path, mtimeMs, size, gen, result);
             }, Qt::QueuedConnection);
     }
 
 private:
-    ImageProbe *m_owner;
+    QPointer<ImageProbe> m_owner;
     QString m_path;
     qint64 m_mtimeMs;
     qint64 m_size;
@@ -339,17 +349,16 @@ ImageProbe::ImageProbe(QObject *parent)
     // 元类型注册只服务于「可能存在的 queued connect」；本类内部用 lambda 回主线程，
     // 不依赖它，但对外暴露的信号被跨线程连接时不能少这一句。
     qRegisterMetaType<ImageProbeResult>("ImageProbeResult");
-    m_pool.setMaxThreadCount(2);
-    m_pool.setObjectName(QStringLiteral("imageProbePool"));
+    // S2.5：探测统一走 DecodeService 共享工作池的 Background 车道；前台活跃时冻结，
+    // 解冻后 backgroundResumed 重泵 m_pending。
+    connect(&DecodeService::instance(), &DecodeService::backgroundResumed,
+            this, &ImageProbe::pumpPending);
 }
 
 ImageProbe::~ImageProbe()
 {
-    // 析构前收干净：worker 手里有 this 的裸指针，必须等它们全部退出。
-    // 取消不掉的排队任务会在 waitForDone 里跑完，但结果只是投递一条
-    // queued functor，对象销毁时 Qt 会连同事件一起丢弃。
-    m_pool.clear();
-    m_pool.waitForDone();
+    // 共享工作池不再 waitForDone：在飞 ProbeTask 用 QPointer 兜底，owner 销毁后
+    // 直接丢弃，不碰悬空指针；排队的 queued 回调由 Qt 连同事件一起丢弃。
 }
 
 bool ImageProbe::cached(const QString &path, ImageProbeResult *out) const
@@ -370,7 +379,7 @@ bool ImageProbe::cached(const QString &path, ImageProbeResult *out) const
 
 void ImageProbe::request(const QString &path)
 {
-    if (path.isEmpty() || m_inFlight.contains(path)) {
+    if (path.isEmpty() || m_inFlight.contains(path) || m_pending.contains(path)) {
         return;
     }
     const QFileInfo info(path);
@@ -380,9 +389,27 @@ void ImageProbe::request(const QString &path)
     if (it != m_cache.constEnd() && it->mtimeMs == mtimeMs && it->size == size) {
         return;   // 已有新鲜结果，不重复读盘
     }
+    // S2.5：前台活跃时冻结探测（Background 车道 tryAcquire 会拒绝），请求先挂到
+    // m_pending，等 backgroundResumed 解冻后再派发。
+    if (!DecodeService::instance().tryAcquire(DecodeService::Lane::Background)) {
+        m_pending.insert(path);
+        return;
+    }
     m_inFlight.insert(path);
-    m_pool.start(new ProbeTask(this, path, mtimeMs, size, m_gen.value(path)),
-                 -1);   // 低优先级：预热不该和前台请求抢
+    DecodeService::instance().pool()->start(
+        new ProbeTask(this, path, mtimeMs, size, m_gen.value(path)));
+}
+
+void ImageProbe::pumpPending()
+{
+    if (DecodeService::instance().backgroundFrozen() || m_pending.isEmpty()) {
+        return;
+    }
+    const QList<QString> paths = m_pending.values();
+    m_pending.clear();
+    for (const QString &path : paths) {
+        request(path);
+    }
 }
 
 void ImageProbe::requestAll(const QStringList &paths)
@@ -403,6 +430,8 @@ void ImageProbe::forget(const QString &path)
 void ImageProbe::deliver(const QString &path, qint64 mtimeMs, qint64 size, quint64 gen,
                          const ImageProbeResult &result)
 {
+    // S2.5：无论结果是否被采纳（forget 作废 / 正常交付），车道名额都归还。
+    DecodeService::instance().release(DecodeService::Lane::Background);
     if (gen != m_gen.value(path)) {
         return;   // forget() 之后回来的旧结果：不落缓存，也不通知（调用方已不再关心）
     }

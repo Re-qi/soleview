@@ -377,11 +377,15 @@ int main(int argc, char **argv)
             img2.save(a2, "PNG");
         }
 
+        // S2.5 起两次背靠背 requestFull 会被判为「高频连按」进入 Latest-Wins（§4.3），
+        // 先请求的那张会被取消；本用例只验 evictDirectory，与翻页节奏无关，故改为
+        // 逐张请求、逐张等入缓存，避免把「目录淘汰」的断言搅进连按语义里。
         cache.requestFull(a1, QSize(), false);
+        CHECK_MSG(waitUntil(cache, [&]() { return !cache.cachedFull(a1).isNull(); }),
+                  "等待 a1 超时");
         cache.requestFull(a2, QSize(), false);
-        CHECK_MSG(waitUntil(cache, [&]() {
-                      return col.fullPaths.contains(a1) && col.fullPaths.contains(a2);
-                  }), "等待两张图超时");
+        CHECK_MSG(waitUntil(cache, [&]() { return !cache.cachedFull(a2).isNull(); }),
+                  "等待 a2 超时");
         CHECK(!cache.cachedFull(a1).isNull());
         CHECK(!cache.cachedFull(a2).isNull());
 

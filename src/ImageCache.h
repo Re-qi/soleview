@@ -7,12 +7,12 @@
 #include <QSet>
 #include <QSize>
 #include <QString>
-#include <QThreadPool>
 
 #include <atomic>
 #include <memory>
 
 #include "DecodeQueue.h"
+#include "DecodeService.h"
 #include "LoadError.h"
 
 class QImage;
@@ -131,6 +131,14 @@ private:
     // 是否有「当前代次」尚未完成的工作（全图在飞 / 预读在飞）。
     // 只有它才会阻止下一次启动：旧代次的任务已被判定为过期，允许新目标并行解码。
     bool hasCurrentGenWork() const;
+    // S2.5 前台优先：是否有需要用户等待的前台解码工作（全图队列/在飞、预览在飞、
+    // 拖动跟手在飞/待解、被升级为「要上屏」的预读）。true 时 Background 车道冻结。
+    bool foregroundWork() const;
+    void markForeground();
+    void unmarkIfIdle();
+    // S2.5 内存账本淘汰器：按 LRU 淘汰「非当前显示帧」的全图缓存条目，腾出 needBytes。
+    // 只允许在 GUI 线程调用（触碰 QCache）。
+    qint64 evictForBudget(qint64 needBytes);
     // 代次推进的唯一入口：置旧取消令牌 + 换新令牌 + 代次 +1 + 清「全量已上屏」表。
     void bumpGeneration();
     // 按路径前缀淘汰（目录 / 压缩包共用）：缓存、排队、预读、拖动与在飞全图。
@@ -203,17 +211,9 @@ private:
     // 最新预览目标序号（主线程递增、预览池 worker 读取）：连翻时池内积压的
     // 过期预览任务在开解前发现序号落后即 0ms 直接跳过，不为废图白做工。
     std::atomic<quint64> m_previewSeq{0};
-    // 全图解码专用线程池：上限 2（旧任务 + 抢占新目标各一条）。不走全局池：
-    // QtConcurrent 默认按逻辑核数并发，连按/预读会把 CPU 打满，抢占时也未必
-    // 立刻拿得到线程。这里的上限就是「线程数按实测有上限」的落点。
-    QThreadPool m_decodePool;
-    // D2-1 预览快车道：单线程，只做降采样快帧/RAW 内嵌缩略图。与全量解码池分离，
-    // 全量不必等预览读完才开始，重活与轻活互不排队。
-    QThreadPool m_previewPool;
-    QThreadPool m_dragPool;
-    // D1-1 缩略图专用小池：胶片栏/总览的缩略图解码不再和全图解码、目录索引抢全局
-    // 线程，上限 2，翻大目录时出图节奏更均匀。
-    QThreadPool m_thumbPool;
+    // S2.5：前台是否处于「有解码工作」状态（用来驱动 DecodeService 的
+    // beginInteractive / endInteractive，只在 GUI 线程读写）。
+    bool m_foregroundActive = false;
     QSize m_previewSize;        // 快帧目标尺寸（视口像素）
     // 最新一次 requestFull 的目标：预览车道只在它上面落屏。顺序翻页不换代次，
     // 若允许旧目标的预览晚到，会把已经翻过去的新页盖回上一张。

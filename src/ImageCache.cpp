@@ -11,6 +11,7 @@
 #include <QImage>
 #include <QImageIOHandler>
 #include <QImageReader>
+#include <QThread>
 #include "PsdLoader.h"
 #include "SvgLoader.h"      // 矢量 SVG：QSvgRenderer 栅格化（派单 2026-11-18）
 #include "ExtraImageLoader.h"
@@ -148,6 +149,25 @@ int imageCostBytes(const QImage &img)
     return static_cast<int>(qMin<qint64>(img.sizeInBytes(), qint64(INT_MAX)));
 }
 
+// S2.5 车道名额 RAII 守卫：随 worker lambda 的捕获析构时自动 release，把「占名额」
+// 的生命周期钉在解码任务本身（解码结束即让出，交付回调只是排队，不占 CPU 名额）。
+// acquired 记录 tryAcquire 是否成功：失败时（车道满/Background 冻结）析构不得 release，
+// 否则会把别人的名额误释放掉。release 是原子操作，可在 worker 线程安全调用。
+struct LaneSlot
+{
+    DecodeService::Lane lane;
+    bool acquired = false;
+    ~LaneSlot() { if (acquired) DecodeService::instance().release(lane); }
+};
+
+// S2.5 在飞内存预留 RAII 守卫：随 worker lambda 析构时 releaseInFlight，保证
+// 任何 return 路径（成功/取消/失败）都不漏释放。release 内部有锁，可在 worker 线程调用。
+struct MemoryReserve
+{
+    qint64 bytes = 0;
+    ~MemoryReserve() { if (bytes > 0) DecodeService::instance().ledger().releaseInFlight(bytes); }
+};
+
 } // namespace
 
 ImageCache::ImageCache(QObject *parent)
@@ -159,24 +179,40 @@ ImageCache::ImageCache(QObject *parent)
     m_thumbCache.setMaxCost(64 * 1024 * 1024);   // 缩略图缓存上限 ~64MB
     m_thumbDisplay.setMaxCost(64 * 1024 * 1024); // D2-3 L2：上屏格式位图，独立预算
     m_dragCache.setMaxCost(64 * 1024 * 1024);    // 拖动预览（缩放到视口）上限 64MB：24 张目录回拖也要命中
-    // 全图解码专用池：最多 2 条并行 = 在飞的旧任务 + 抢占式新目标各一条。
-    // 这是「线程数按实测有上限」的落点：再快也不允许无限并发抢 CPU。
-    m_decodePool.setMaxThreadCount(2);
-    // D2-1：预览快车道单线程。它只做降采样，任务轻；独占一条线程保证
-    // 「全量在解」时预览仍能先出，不被重活压在后面。
-    m_previewPool.setMaxThreadCount(1);
-    m_dragPool.setMaxThreadCount(1);
-    // D1-1：缩略图独立小池 2 线程，与全图/拖动池互不挤占。
-    m_thumbPool.setMaxThreadCount(2);
+    // S2.5：所有解码线程统一走 DecodeService 的单一共享工作池，不再自建 m_decodePool /
+    // m_previewPool / m_dragPool / m_thumbPool。车道配额、前台优先、内存账本都由
+    // DecodeService 统一管理（见 DecodeService.h）。
     m_cancelToken = std::make_shared<std::atomic<bool>>(false);
+    // 内存账本淘汰器：在飞预留越水位时由账本回调，只淘汰「非当前显示帧」的全图缓存。
+    DecodeService::instance().ledger().setEvictor([this](qint64 needBytes) -> qint64 {
+        // reserveInFlight 可能来自解码 worker；evictForBudget 触碰 QCache，只能回 GUI 线程。
+        if (QThread::currentThread() == thread()) {
+            return evictForBudget(needBytes);
+        }
+        qint64 freed = 0;
+        QMetaObject::invokeMethod(this, [this, needBytes, &freed]() {
+            freed = evictForBudget(needBytes);
+        }, Qt::BlockingQueuedConnection);
+        return freed;
+    });
+    // 前台清空 + 空闲 250ms 后解冻 Background，重泵被冻结的预读/缩略图。
+    connect(&DecodeService::instance(), &DecodeService::backgroundResumed,
+            this, [this]() {
+        startNextPreload();
+        startThumbJobs();
+    });
 }
 
 ImageCache::~ImageCache()
 {
-    m_decodePool.waitForDone();
-    m_previewPool.waitForDone();
-    m_dragPool.waitForDone();
-    m_thumbPool.waitForDone();
+    // 工作池归 DecodeService 管，这里不再逐池 waitForDone；本对象持有在飞任务的
+    // 裸指针，析构前由 QObject 事件队列丢弃排队的 queued 回调（与 ImageProbe 同款思路）。
+    // 若销毁时仍处于前台态（在飞解码没走完就析构），必须把全局前台计数还回去，
+    // 否则 DecodeService 的 Background 会被永久冻结（m_activeInteractive 泄漏）。
+    if (m_foregroundActive) {
+        m_foregroundActive = false;
+        DecodeService::instance().endInteractive();
+    }
 }
 
 void ImageCache::setFullCacheLimit(int mb)
@@ -266,6 +302,7 @@ void ImageCache::requestFull(const QString &path, const QSize &previewSize, bool
     m_previewSize = previewSize;
     m_lastRequestedPath = path;
     m_previewSeq.fetch_add(1, std::memory_order_acq_rel);
+    markForeground();
     // #40：启动预解码结果只在「图源 + 选项」全一致时才收；收下后直接进缓存，
     // 下面的命中路径照常走，不会出现第二次全量解码，也不改变上屏时序。
     if (!cacheFresh(path)) {
@@ -291,6 +328,17 @@ void ImageCache::requestFull(const QString &path, const QSize &previewSize, bool
         // 显式跳转：进入新代次。此刻之前提交的所有结果只入缓存、不再上屏。
         bumpGeneration();
     }
+    // S2.5 高频连按 Latest-Wins（§4.3）：180ms 内连续 requestFull 或待解队列深度
+    // ≥ 2 时，即使不是显式跳转也按「最新目标优先」处理——推进代次、作废旧在飞
+    // 结果、清掉中间未开始帧，保证手停在哪张就秒出哪张，旧帧不串入。
+    if (!preempt) {
+        const bool highFreq = DecodeService::instance().registerRequest();
+        if (highFreq || m_queue.size() >= 2) {
+            bumpGeneration();
+            m_queue.clear();
+            m_deferredFull.clear();
+        }
+    }
     // 「不打开 RAW 图片文件」= 请求这一层就拒：缓存里有（预读早就解过的）也必须
     // 拿掉，否则从邻居预读切过去会直接命中缓存、绕开下面所有解码守卫，开关看着像
     // 没生效。这里只拦 RAW，JPEG/PNG 等照旧；与解码线程里的那道守卫同一口径。
@@ -305,6 +353,7 @@ void ImageCache::requestFull(const QString &path, const QSize &previewSize, bool
                             QCoreApplication::translate("ImageCache", "无法解码"),
                             LoadErrorCategory::None);
         }, Qt::QueuedConnection);
+        unmarkIfIdle();   // 同步拒绝：不产生后台前台解码，别把 Background 冻住
         return;
     }
     if (path == m_preloadPath) {
@@ -351,6 +400,7 @@ void ImageCache::requestFull(const QString &path, const QSize &previewSize, bool
         // 「emit 顺序 == requestFull 调用顺序」
         m_fullEmitted.insert(path);
         emit fullReady(path, *m_fullCache.object(path), false);
+        unmarkIfIdle();   // 同步命中：无后台解码，立即解除前台冻结
         return;
     }
     bool previewStarted = false;
@@ -398,6 +448,8 @@ void ImageCache::insertFull(const QString &path, const QImage &img)
         meta.sizeBytes = fi.size();
     }
     m_fullMeta.insert(path, meta);
+    // S2.5 内存账本：主帧缓存实际占用回填账本（供 overBudget / 淘汰决策）。
+    DecodeService::instance().ledger().setMainCacheBytes(m_fullCache.totalCost());
     probeLog(QStringLiteral("cache_insert file=%1 bytes=%2 used=%3 limit_mb=%4")
                  .arg(QFileInfo(path).fileName())
                  .arg(img.sizeInBytes())
@@ -427,6 +479,11 @@ void ImageCache::startNextPreload()
     if (!m_queue.isEmpty() || !m_fullInFlight.isEmpty()) {
         return;   // 用户请求优先，预读等空闲
     }
+    // S2.5 前台优先 + Background 车道配额：前台活跃（frozen）或名额已满时不派发，
+    // 预读留在 m_preloadQueue，等 backgroundResumed / 下一轮空闲重泵。
+    if (!DecodeService::instance().tryAcquire(DecodeService::Lane::Background)) {
+        return;
+    }
     const QString path = m_preloadQueue.takeFirst();
     m_preloadPath = path;
     m_preloadGeneration = m_generation.load();
@@ -436,7 +493,8 @@ void ImageCache::startNextPreload()
                  .arg(m_preloadStarts));
     const float hdrEv = m_hdrEv;
     const quint64 exposureGeneration = m_hdrExposureGeneration;
-    QtConcurrent::run(&m_decodePool, [this, path, hdrEv, exposureGeneration]() {
+    auto slot = std::make_shared<LaneSlot>(LaneSlot{DecodeService::Lane::Background, true});
+    QtConcurrent::run(DecodeService::instance().pool(), [this, path, hdrEv, exposureGeneration, slot]() {
         QImage img;
         if (ArchiveStore::isEntryPath(path)) {
             // 包内条目：解压到内存再解码，解完即弃
@@ -493,6 +551,7 @@ void ImageCache::startNextPreload()
             } else {
                 startNextPreload();
             }
+            unmarkIfIdle();
         }, Qt::QueuedConnection);
     });
 }
@@ -518,6 +577,7 @@ void ImageCache::requestDragPreview(const QString &path, const QSize &size)
     if (path.isEmpty()) {
         return;
     }
+    markForeground();
     m_dragMuted = false;   // 又回到拖动：重新允许上屏
     m_dragSize = size;
     // 全图缓存优先（拖动方向已经走过的那张站住就用它，0ms），其次拖动预览缓存
@@ -546,7 +606,12 @@ void ImageCache::startDragDecode()
     m_dragInFlight = path;
     const float hdrEv = m_hdrEv;
     const quint64 exposureGeneration = m_hdrExposureGeneration;
-    QtConcurrent::run(&m_dragPool, [this, path, size, hdrEv, exposureGeneration]() {
+    // 拖动跟手预览是前台交互（用户正拖滑杆），走 InteractiveFast 车道。
+    auto slot = std::make_shared<LaneSlot>(LaneSlot{
+        DecodeService::Lane::InteractiveFast,
+        DecodeService::instance().tryAcquire(DecodeService::Lane::InteractiveFast)});
+    QtConcurrent::run(DecodeService::instance().pool(),
+                      [this, path, size, hdrEv, exposureGeneration, slot]() {
         QImage img;
         if (ArchiveStore::isEntryPath(path)) {
             QString ignored;
@@ -612,6 +677,7 @@ void ImageCache::startDragDecode()
                 }
             }
             startDragDecode();   // 落点又变了就接着解最新那张
+            unmarkIfIdle();
         }, Qt::QueuedConnection);
     });
 }
@@ -644,6 +710,68 @@ bool ImageCache::hasCurrentGenWork() const
     return !m_preloadPath.isEmpty() && m_preloadGeneration == m_generation.load();
 }
 
+// S2.5：是否需要用户等待的前台解码工作。前台活跃期间 Background 车道冻结。
+bool ImageCache::foregroundWork() const
+{
+    if (!m_queue.isEmpty() || !m_fullInFlight.isEmpty()) {
+        return true;
+    }
+    if (!m_previewInFlight.isEmpty()) {
+        return true;
+    }
+    if (!m_dragInFlight.isEmpty() || !m_dragPending.isEmpty()) {
+        return true;
+    }
+    // 预读只有被升级成「要上屏」才算前台；纯预读是后台，不冻结。
+    return !m_preloadPath.isEmpty() && m_preloadPromote;
+}
+
+void ImageCache::markForeground()
+{
+    if (!m_foregroundActive) {
+        m_foregroundActive = true;
+        DecodeService::instance().beginInteractive();
+    }
+}
+
+void ImageCache::unmarkIfIdle()
+{
+    if (m_foregroundActive && !foregroundWork()) {
+        m_foregroundActive = false;
+        DecodeService::instance().endInteractive();
+    }
+}
+
+// S2.5 内存账本淘汰器：按 QCache 的插入序（近似 LRU，QCache 内部就是按最近使用
+// 排序）淘汰「非当前显示帧」的全图条目，腾出 needBytes。只允许 GUI 线程调用。
+qint64 ImageCache::evictForBudget(qint64 needBytes)
+{
+    if (needBytes <= 0) {
+        return 0;
+    }
+    qint64 freed = 0;
+    const QList<QString> keys = m_fullCache.keys();
+    for (const QString &key : keys) {
+        if (freed >= needBytes) {
+            break;
+        }
+        // 绝不淘汰当前显示帧：它是用户正在看的这张。
+        if (!m_lastRequestedPath.isEmpty() && key == m_lastRequestedPath) {
+            continue;
+        }
+        const QImage *img = m_fullCache.object(key);
+        const qint64 bytes = img ? img->sizeInBytes() : 0;
+        removeFullEntry(key);
+        freed += bytes;
+    }
+    if (freed > 0) {
+        DecodeService::instance().ledger().setMainCacheBytes(m_fullCache.totalCost());
+        probeLog(QStringLiteral("budget_evict freed=%1 used=%2")
+                     .arg(freed).arg(m_fullCache.totalCost()));
+    }
+    return freed;
+}
+
 bool ImageCache::startPreviewDecode(const QString &path, const QSize &previewSize,
                                     quint64 generation,
                                     const std::shared_ptr<std::atomic<bool>> &cancel)
@@ -670,8 +798,13 @@ bool ImageCache::startPreviewDecode(const QString &path, const QSize &previewSiz
     m_previewInFlight.insert(path, generation);
     const quint64 previewSeq = m_previewSeq.load(std::memory_order_acquire);
 
-    QtConcurrent::run(&m_previewPool, [this, path, previewSize, generation, previewSeq, cancel,
-                                       rawThumb]() {
+    // 预览快车道走 InteractiveFast 车道（轻活、专接普通图与快帧，不被大图堵死）。
+    auto slot = std::make_shared<LaneSlot>(LaneSlot{
+        DecodeService::Lane::InteractiveFast,
+        DecodeService::instance().tryAcquire(DecodeService::Lane::InteractiveFast)});
+    QtConcurrent::run(DecodeService::instance().pool(),
+                      [this, path, previewSize, generation, previewSeq, cancel,
+                       rawThumb, slot]() {
         const auto stale = [this, generation, previewSeq, cancel]() {
             return cancel->load()
                 || generation != m_generation.load()
@@ -711,6 +844,7 @@ void ImageCache::finishPreview(const QString &path, const QImage &img, quint64 g
     if (m_previewInFlight.value(path, 0) == generation) {
         m_previewInFlight.remove(path);
     }
+    unmarkIfIdle();
     if (generation != m_generation.load()) {
         return;
     }
@@ -754,8 +888,13 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
     const bool imageIcc = Config::instance().imageIcc();
     const float hdrEv = m_hdrEv;
     m_fullInFlight.insert(path, generation);
-    QtConcurrent::run(&m_decodePool, [this, path, previewSize, generation, noRaw,
-                                      hdrTonemap, imageIcc, hdrEv, cancel, seq]() {
+    // 全量解码走 Heavy 车道（RAW/EXR/大图/普通全量统一入重车道，受
+    // qBound(1, cores/2, 4) 名额约束，防止多张超大图同时撑爆内存）。
+    auto slot = std::make_shared<LaneSlot>(LaneSlot{
+        DecodeService::Lane::Heavy,
+        DecodeService::instance().tryAcquire(DecodeService::Lane::Heavy)});
+    QtConcurrent::run(DecodeService::instance().pool(), [this, path, previewSize, generation, noRaw,
+                                      hdrTonemap, imageIcc, hdrEv, cancel, seq, slot]() {
         // 后台帧准备：与基线主线程旧路径同一操作、同一顺序（先 toneMap 再 ICC→sRGB）。
         const DisplayFrame::PrepareOptions frameOpt{imageIcc, hdrTonemap};
         auto prepareFrame = [&frameOpt, seq](const QImage &im) {
@@ -843,6 +982,30 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
                                      LoadErrorCategory::None);
                 }, Qt::QueuedConnection);
                 return;
+            }
+        }
+        // S2.5 统一内存账本（§4.4）：重解码（估算缓冲 > 16 MB）开始前先向账本预留
+        // 在飞水位。越水位时账本会先 LRU 淘汰非显示缓存；仍放不下就友好拒绝，
+        // 避免触发 Windows 虚拟内存狂换页。RAII 守卫保证任何 return 路径都释放。
+        std::shared_ptr<MemoryReserve> memGuard;
+        {
+            constexpr qint64 kMinReserveBytes = 16LL * 1024 * 1024;
+            const qint64 estBytes = probeSize.isValid()
+                ? qint64(probeSize.width()) * probeSize.height() * 4 : 0;
+            if (estBytes > kMinReserveBytes) {
+                if (DecodeService::instance().ledger().reserveInFlight(estBytes)) {
+                    memGuard = std::make_shared<MemoryReserve>(MemoryReserve{estBytes});
+                } else {
+                    const QString msg = QCoreApplication::translate(
+                        "ImageCache", "内存预算不足，已跳过解码（约需 %1 MB）")
+                        .arg(estBytes / double(1024 * 1024), 0, 'f', 0);
+                    QMetaObject::invokeMethod(this, [this, path, msg, generation, seq]() {
+                        PerfProbe::mark(seq, "decode-full", "budget-short");
+                        finishFullDecode(path, QImage(), generation, msg,
+                                         LoadErrorCategory::None);
+                    }, Qt::QueuedConnection);
+                    return;
+                }
             }
         }
         // #40：启动预解码仍在飞就先等它（最多 3s，只在 worker 线程里等），
@@ -1103,6 +1266,7 @@ void ImageCache::finishFullDecode(const QString &path, const QImage &img,
     } else {
         startNextPreload();   // 用户队列空了，接着填空闲预读
     }
+    unmarkIfIdle();
 }
 
 void ImageCache::cancelPending()
@@ -1265,6 +1429,15 @@ void ImageCache::startThumbJobs()
         if (m_thumbInFlight.contains(task.key)) {
             continue;
         }
+        // S2.5：可见格走 InteractiveFast（前台，永不被冻）；预取/非可见格走 Background
+        // （前台活跃时冻结、名额满时暂停，解冻后 backgroundResumed 重泵）。
+        const bool visible = task.priority == ThumbPriority::Visible;
+        const DecodeService::Lane lane = visible ? DecodeService::Lane::InteractiveFast
+                                                 : DecodeService::Lane::Background;
+        if (!DecodeService::instance().tryAcquire(lane)) {
+            m_thumbQueue.prepend(task);   // 塞回队首（本就是最高优先级），下轮再试
+            break;
+        }
         m_thumbInFlight.insert(task.key);
         ++m_thumbActive;
         const quint64 epoch = m_thumbEpoch.value(task.path);
@@ -1272,10 +1445,12 @@ void ImageCache::startThumbJobs()
         const QString key = task.key;
         const QSize size = task.size;
 
-        // D1-1：缩略图投递到独立小池，不与全图/拖动解码抢线程。
+        // 缩略图统一投递到 DecodeService 共享工作池，按车道受配额约束。
         const float hdrEv = m_hdrEv;
         const quint64 exposureGeneration = m_hdrExposureGeneration;
-        auto future = QtConcurrent::run(&m_thumbPool, [path, size, hdrEv]() {
+        auto slot = std::make_shared<LaneSlot>(LaneSlot{lane, true});
+        auto future = QtConcurrent::run(DecodeService::instance().pool(),
+                                        [path, size, hdrEv, slot]() {
             if (ArchiveStore::isEntryPath(path)) {
                 // 包内缩略图：解压入口字节 → 按缩略图尺寸解码（ArchiveStore 负责最终缩比）
                 QString ignored;

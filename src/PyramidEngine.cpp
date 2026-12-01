@@ -1,12 +1,13 @@
 #include "PyramidEngine.h"
 
 #include "DecodeLimits.h"
+#include "DecodeService.h"
 #include "PerfProbe.h"
 
 #include <QFile>
 #include <QFileInfo>
 #include <QPainter>
-#include <QThreadPool>
+#include <QRunnable>
 #include <QtGlobal>
 
 #include <algorithm>
@@ -84,6 +85,14 @@ int fileMap(thandle_t, void **, toff_t *)
 void fileUnmap(thandle_t, void *, toff_t)
 {
 }
+
+// S2.5 车道名额 RAII 守卫：瓦片读取走 DecodeService 共享工作池的 Heavy 车道。
+// acquired 记录 tryAcquire 是否成功，失败时不 release（避免误放别人的名额）。
+struct TileLaneSlot
+{
+    bool acquired = false;
+    ~TileLaneSlot() { if (acquired) DecodeService::instance().release(DecodeService::Lane::Heavy); }
+};
 
 } // namespace
 
@@ -552,11 +561,15 @@ void PyramidEngine::pumpTileQueue()
     m_reading = true;
 
     auto self = shared_from_this();
-    QThreadPool::globalInstance()->start(QRunnable::create(
-        [self, req, key]() {
+    // S2.5：瓦片读取收口到 DecodeService 共享工作池的 Heavy 车道（不再用
+    // QThreadPool::globalInstance()）。名额在 GUI 线程抢、随 worker 析构释放。
+    auto slot = std::make_shared<TileLaneSlot>();
+    slot->acquired = DecodeService::instance().tryAcquire(DecodeService::Lane::Heavy);
+    DecodeService::instance().pool()->start(QRunnable::create(
+        [self, req, key, slot]() {
             const QImage image = self->readTile(req.level, req.tx, req.ty);
             QMetaObject::invokeMethod(self.get(),
-                                      [self, req, key, image]() {
+                                      [self, req, key, image, slot]() {
                 self->m_reading = false;
                 self->m_inflight.remove(key);
                 if (self->m_tileRequestsStopped) {

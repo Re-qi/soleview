@@ -1,4 +1,5 @@
 #include "ImageCanvas.h"
+#include "DecodeService.h"
 #include "PerfProbe.h"
 #include "PyramidEngine.h"
 #include "TiledImageItem.h"
@@ -21,8 +22,8 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmap>
+#include <QPointer>
 #include <QRunnable>
-#include <QThreadPool>
 #include <QPropertyAnimation>
 #include <QScrollBar>
 #include <QTextStream>
@@ -119,6 +120,13 @@ void boxBlurAlpha(QImage &img, int radius)
         }
     }
 }
+
+// S2.5 车道名额 RAII 守卫：重采样是用户缩放交互的前台工作，占 InteractiveFast
+// 车道名额。随 run() 返回自动 release（release 是原子操作，可在 worker 线程调用）。
+struct SamplingLaneSlot
+{
+    ~SamplingLaneSlot() { DecodeService::instance().release(DecodeService::Lane::InteractiveFast); }
+};
 
 } // namespace
 
@@ -318,23 +326,34 @@ public:
         // 强锐化滤镜（C13）：仅 lanczos 缩小插值路径叠加，固定强度 unsharp mask
         if (m_sharp)
             out = applyStrongSharpen(out);
-        QMetaObject::invokeMethod(m_owner,
+        // S2.5：共享工作池不 waitForDone，用 QPointer 兜底 owner 已销毁的情况。
+        if (m_owner.isNull()) {
+            return;
+        }
+        QMetaObject::invokeMethod(m_owner.data(),
             [owner = m_owner, gen = m_generation, result = std::move(out),
              target = m_target, sourceKey = m_sourceKey, interp = m_interp,
              sharp = m_sharp]() mutable {
+                if (owner.isNull()) {
+                    return;
+                }
                 owner->applySampleResult(gen, std::move(result), target, sourceKey, interp,
                                          sharp);
             }, Qt::QueuedConnection);
     }
 
 private:
-    ImageCanvas *m_owner;
+    QPointer<ImageCanvas> m_owner;
     QImage m_src;
     QSize m_target;
     bool m_sharp;
     quint64 m_generation;
     qint64 m_sourceKey;
     int m_interp;
+    // S2.5：车道名额守卫。startPendingSample 在 GUI 线程 tryAcquire 成功后创建本任务，
+    // 任务 autoDelete 析构时自动 release InteractiveFast 名额（析构发生在 worker 线程，
+    // release 是原子操作、线程安全）。
+    SamplingLaneSlot m_laneSlot;
 };
 
 // 空态标识：同心圆环 + 右下短斜线，与 resources/soleview.ico 同一视觉语汇。
@@ -611,9 +630,8 @@ ImageCanvas::ImageCanvas(QWidget *parent)
     // 交互收尾：拖窗口边界停止 150ms 后补做一次重采样（只补当前 m_zoom）
     m_sampleFlush.setSingleShot(true);
     m_sampleFlush.setInterval(150);
-    // 重采样线程池：单线程即可——同一时刻只允许一个任务在飞，交互期的新请求
-    // 不排队，任务收尾时按「当时的状态」重发一次，天然只算最新一档。
-    m_samplePool.setMaxThreadCount(1);
+    // S2.5：重采样不再自建 m_samplePool，统一走 DecodeService 共享工作池的
+    // InteractiveFast 车道；「同一时刻只允许一个任务在飞」仍由 m_sampleRunning 保证。
 
    connect(&m_sampleFlush, &QTimer::timeout, this, [this]() {
         m_resizeBurst = false;
@@ -1742,6 +1760,11 @@ void ImageCanvas::startPendingSample()
     if (static_cast<qint64>(target.width()) * target.height() > 12000000) {
         return;
     }
+    // S2.5：重采样统一走 DecodeService 共享工作池的 InteractiveFast 车道。名额在 GUI
+    // 线程抢，抢不到就不派（保持 m_sampleRunning=false），下次缩放评估/收尾闸门会重发。
+    if (!DecodeService::instance().tryAcquire(DecodeService::Lane::InteractiveFast)) {
+        return;
+    }
     m_sampleRunning = true;
     // 结果回来之前，画面上若还是原图，这次重绘就会自己变成一次百毫秒级停顿；
     // 换成廉价预览帧先把画面顶住（只换 item，不动采样记账）。
@@ -1752,7 +1775,8 @@ void ImageCanvas::startPendingSample()
         }
     }
     const quint64 gen = ++m_sampleGeneration;
-    m_samplePool.start(new SamplingTask(this, m_sourceImage, target, sharp, gen, srcKey, interp));
+    DecodeService::instance().pool()->start(
+        new SamplingTask(this, m_sourceImage, target, sharp, gen, srcKey, interp));
 }
 
 // 后台结果回投（GUI 线程）。只有「仍是当前这一档」才上屏，否则丢弃——丢弃之后
