@@ -13,6 +13,7 @@
 #include <QFileInfo>
 #include <QImageReader>
 #include <QStringList>
+#include <QTemporaryDir>
 
 #ifdef Q_OS_WIN
 #ifndef NOMINMAX
@@ -234,16 +235,21 @@ int main(int argc, char **argv)
     }
 
 #ifdef Q_OS_WIN
-    // 5. T2: Windows WIC (.jxr) 与 GDI+ (.emf) 原生生成并解码
+    // 5. T2: Windows WIC (.jxr) 与 GDI+ (.emf) 原生生成并解码。
+    //    生成物写系统临时目录，测试结束自动清理——不触碰受跟踪的 fixtures，
+    //    避免 GDI+ EMF 头随显示器 DPI/缩放漂移导致 `git status` 变脏。
     {
-        const QString jxrPath = samplesDir + QStringLiteral("/sample_gen.jxr");
+        QTemporaryDir tmp;
+        CHECK(tmp.isValid());
+
+        const QString jxrPath = tmp.filePath(QStringLiteral("sample_gen.jxr"));
         CHECK(createTestJxr(jxrPath));
         const QImage jxr = ExtraImageLoader::load(jxrPath);
         CHECK(!jxr.isNull());
         CHECK(jxr.width() == 32 && jxr.height() == 24);
         CHECK(hasNonZeroPixel(jxr));
 
-        const QString emfPath = samplesDir + QStringLiteral("/sample_gen.emf");
+        const QString emfPath = tmp.filePath(QStringLiteral("sample_gen.emf"));
         CHECK(createTestEmf(emfPath));
         const QImage emf = ExtraImageLoader::load(emfPath, QSize(240, 180));
         CHECK(!emf.isNull());
