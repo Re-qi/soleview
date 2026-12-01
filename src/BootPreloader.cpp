@@ -19,7 +19,6 @@
 #include <QSet>
 #include <QThread>
 #include <QWaitCondition>
-#include <QtConcurrent>
 
 namespace BootPreloader {
 
@@ -112,14 +111,6 @@ QImage decodeAndPrepare(const QString &path, const Options &opt)
     return DisplayFrame::prepare(img, DisplayFrame::PrepareOptions{opt.imageIcc, opt.hdrTonemap});
 }
 
-// S2.5 车道名额 RAII 守卫：启动预读走 Background 车道。acquired 记录 tryAcquire
-// 是否成功，失败时不 release。
-struct BootLaneSlot
-{
-    bool acquired = false;
-    ~BootLaneSlot() { if (acquired) DecodeService::instance().release(DecodeService::Lane::Background); }
-};
-
 } // namespace
 
 Options optionsFromConfig()
@@ -168,10 +159,7 @@ void start(const QString &path)
         g_slot.started = true;
     }
 
-    // S2.5：启动预读收口到 DecodeService 共享工作池的 Background 车道。
-    auto lane = std::make_shared<BootLaneSlot>();
-    lane->acquired = DecodeService::instance().tryAcquire(DecodeService::Lane::Background);
-    QtConcurrent::run(DecodeService::instance().pool(), [slot, token, lane]() {
+    DecodeService::instance().submit(DecodeService::Lane::InteractiveFast, [slot, token]() {
         const QImage img = decodeAndPrepare(slot.path, slot.opt);
         QMutexLocker lock(&g_mutex);
         if (token == g_token && g_slot.path == slot.path) {

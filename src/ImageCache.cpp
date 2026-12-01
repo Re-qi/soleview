@@ -152,14 +152,14 @@ int imageCostBytes(const QImage &img)
 }
 
 // S2.5 车道名额 RAII 守卫：随 worker lambda 的捕获析构时自动 release，把「占名额」
-// 的生命周期钉在解码任务本身（解码结束即让出，交付回调只是排队，不占 CPU 名额）。
-// acquired 记录 tryAcquire 是否成功：失败时（车道满/Background 冻结）析构不得 release，
-// 否则会把别人的名额误释放掉。release 是原子操作，可在 worker 线程安全调用。
+// 的生命周期钉在解码任务本身。只在 tryAcquire 成功后构造，禁止复制，避免提前归还。
 struct LaneSlot
 {
+    explicit LaneSlot(DecodeService::Lane lane) : lane(lane) {}
+    LaneSlot(const LaneSlot &) = delete;
+    ~LaneSlot() { DecodeService::instance().release(lane); }
+
     DecodeService::Lane lane;
-    bool acquired = false;
-    ~LaneSlot() { if (acquired) DecodeService::instance().release(lane); }
 };
 
 // S2.5 在飞内存预留 RAII 守卫：随 worker lambda 析构时 releaseInFlight，保证
@@ -207,11 +207,13 @@ ImageCache::ImageCache(QObject *parent)
         return 0;
     });
     // 前台清空 + 空闲 250ms 后解冻 Background，重泵被冻结的预读/缩略图。
-    connect(&DecodeService::instance(), &DecodeService::backgroundResumed,
-            this, [this]() {
+    auto refill = [this]() {
         startNextPreload();
         startThumbJobs();
-    });
+    };
+    auto &service = DecodeService::instance();
+    connect(&service, &DecodeService::backgroundResumed, this, refill);
+    connect(&service, &DecodeService::capacityAvailable, this, refill);
 }
 
 ImageCache::~ImageCache()
@@ -511,7 +513,7 @@ void ImageCache::startNextPreload()
                  .arg(m_preloadStarts));
     const float hdrEv = m_hdrEv;
     const quint64 exposureGeneration = m_hdrExposureGeneration;
-    auto slot = std::make_shared<LaneSlot>(LaneSlot{DecodeService::Lane::Background, true});
+    auto slot = std::make_shared<LaneSlot>(DecodeService::Lane::Background);
     QtConcurrent::run(DecodeService::instance().pool(), [this, guard = QPointer<ImageCache>(this), path, hdrEv, exposureGeneration, slot]() {
         QImage img;
         if (ArchiveStore::isEntryPath(path)) {
@@ -627,11 +629,8 @@ void ImageCache::startDragDecode()
     const float hdrEv = m_hdrEv;
     const quint64 exposureGeneration = m_hdrExposureGeneration;
     // 拖动跟手预览是前台交互（用户正拖滑杆），走 InteractiveFast 车道。
-    auto slot = std::make_shared<LaneSlot>(LaneSlot{
-        DecodeService::Lane::InteractiveFast,
-        DecodeService::instance().tryAcquire(DecodeService::Lane::InteractiveFast)});
-    QtConcurrent::run(DecodeService::instance().pool(),
-                      [this, guard = QPointer<ImageCache>(this), path, size, hdrEv, exposureGeneration, slot]() {
+    DecodeService::instance().submit(DecodeService::Lane::InteractiveFast,
+                      [this, guard = QPointer<ImageCache>(this), path, size, hdrEv, exposureGeneration]() {
         QImage img;
         if (ArchiveStore::isEntryPath(path)) {
             QString ignored;
@@ -819,13 +818,10 @@ bool ImageCache::startPreviewDecode(const QString &path, const QSize &previewSiz
     const quint64 previewSeq = m_previewSeq->load(std::memory_order_acquire);
 
     // 预览快车道走 InteractiveFast 车道（轻活、专接普通图与快帧，不被大图堵死）。
-    auto slot = std::make_shared<LaneSlot>(LaneSlot{
-        DecodeService::Lane::InteractiveFast,
-        DecodeService::instance().tryAcquire(DecodeService::Lane::InteractiveFast)});
     const auto previewSeqPtr = m_previewSeq;   // shared_ptr 副本，worker 跨线程读不碰 this
-    QtConcurrent::run(DecodeService::instance().pool(),
+    DecodeService::instance().submit(DecodeService::Lane::InteractiveFast,
                       [this, guard = QPointer<ImageCache>(this), path, previewSize, generation,
-                       previewSeq, cancel, rawThumb, slot, previewSeqPtr]() {
+                       previewSeq, cancel, rawThumb, previewSeqPtr]() {
         // 取消/换代检测：cancel 在换代时被置真，previewSeq 落后表示又有新 requestFull。
         // 不读 this 的 m_generation/m_previewSeq——那些是 owner 成员，退出时 worker
         // 若还在跑会悬空。
@@ -914,11 +910,8 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
     m_fullInFlight.insert(path, generation);
     // 全量解码走 Heavy 车道（RAW/EXR/大图/普通全量统一入重车道，受
     // qBound(1, cores/2, 4) 名额约束，防止多张超大图同时撑爆内存）。
-    auto slot = std::make_shared<LaneSlot>(LaneSlot{
-        DecodeService::Lane::Heavy,
-        DecodeService::instance().tryAcquire(DecodeService::Lane::Heavy)});
-    QtConcurrent::run(DecodeService::instance().pool(), [this, guard = QPointer<ImageCache>(this), path, previewSize, generation, noRaw,
-                                      hdrTonemap, imageIcc, hdrEv, cancel, seq, slot]() {
+    DecodeService::instance().submit(DecodeService::Lane::Heavy, [this, guard = QPointer<ImageCache>(this), path, previewSize, generation, noRaw,
+                                      hdrTonemap, imageIcc, hdrEv, cancel, seq]() {
         // 后台帧准备：与基线主线程旧路径同一操作、同一顺序（先 toneMap 再 ICC→sRGB）。
         const DisplayFrame::PrepareOptions frameOpt{imageIcc, hdrTonemap};
         auto prepareFrame = [&frameOpt, seq](const QImage &im) {
@@ -941,6 +934,10 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
                                  LoadErrorCategory::None);
             }, Qt::QueuedConnection);
         };
+        if (!stillCurrent()) {
+            abandon();
+            return;
+        }
         // 包内条目（.zip/.cbz 里的文件）：解压进内存 → QImageReader 从内存流解码。
         // 解码完的字节即弃，全程不落盘（派单 §二.3 / §四.5 的内存峰值就落在这两条）。
         // BMP 已知残留（BUG-20261127-03 选 A）：Qt BMP 插件在 20000² 及以上连
@@ -1476,7 +1473,7 @@ void ImageCache::startThumbJobs()
         // 缩略图统一投递到 DecodeService 共享工作池，按车道受配额约束。
         const float hdrEv = m_hdrEv;
         const quint64 exposureGeneration = m_hdrExposureGeneration;
-        auto slot = std::make_shared<LaneSlot>(LaneSlot{lane, true});
+        auto slot = std::make_shared<LaneSlot>(lane);
         auto future = QtConcurrent::run(DecodeService::instance().pool(),
                                         [path, size, hdrEv, slot]() {
             if (ArchiveStore::isEntryPath(path)) {

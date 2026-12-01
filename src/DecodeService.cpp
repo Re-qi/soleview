@@ -113,6 +113,12 @@ bool DecodeService::tryAcquire(Lane lane)
     if (lane == Lane::Background && m_backgroundFrozen) {
         return false;
     }
+    const int fast = laneActive(Lane::InteractiveFast);
+    const int nonFast = laneActive(Lane::Heavy) + laneActive(Lane::Background);
+    if (fast + nonFast >= m_maxThreads
+        || (lane != Lane::InteractiveFast && nonFast >= m_maxThreads - 1)) {
+        return false;
+    }
     const int quota = m_laneQuota[int(lane)];
     if (quota <= 0) {
         return false;
@@ -135,7 +141,24 @@ void DecodeService::release(Lane lane)
         if (m_laneActive[int(lane)].compare_exchange_weak(cur, cur - 1,
                                                           std::memory_order_acq_rel,
                                                           std::memory_order_acquire)) {
+            QMetaObject::invokeMethod(this, [this]() {
+                dispatch();
+                emit capacityAvailable();
+            }, Qt::QueuedConnection);
             return;
+        }
+    }
+}
+
+void DecodeService::dispatch()
+{
+    for (const Lane lane : {Lane::InteractiveFast, Lane::Heavy, Lane::Background}) {
+        auto &queue = m_pending[int(lane)];
+        while (!queue.isEmpty() && tryAcquire(lane)) {
+            m_pool.start([this, lane, work = queue.dequeue()]() {
+                work();
+                release(lane);
+            });
         }
     }
 }
@@ -175,6 +198,7 @@ void DecodeService::onIdleTimeout()
     if (m_activeInteractive.load(std::memory_order_acquire) == 0 && m_backgroundFrozen) {
         m_backgroundFrozen = false;
         decodeProbe("background-resume", 0, 0, "idle-250ms");
+        dispatch();
         emit backgroundResumed();
     }
 }

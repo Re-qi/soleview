@@ -12,7 +12,6 @@
 #include "ThemeProbe.h"
 
 #include <QFutureWatcher>
-#include <QtConcurrent/QtConcurrent>
 
 #include <QAction>
 #include <QActionGroup>
@@ -143,27 +142,6 @@ inline short yFromLparam(long v) { return static_cast<short>(HIWORD(v)); }
 
 namespace {
 constexpr int kTopChromeH = 76;      // 标题栏 28 + 命令栏 34 + 视觉留白（仅作面板/浮层定位）
-
-// S2.5 车道名额 RAII 守卫：MainWindow 里分散的 QtConcurrent::run 收口到 DecodeService
-// 共享工作池后，用本守卫把「占名额」的生命周期钉在 worker 任务上。acquired 记录
-// tryAcquire 是否成功，失败时不 release（避免误放别人的名额）。release 是原子操作，
-// 可在 worker 线程安全调用。
-struct MainLaneSlot
-{
-    DecodeService::Lane lane = DecodeService::Lane::Background;
-    bool acquired = false;
-    ~MainLaneSlot() { if (acquired) DecodeService::instance().release(lane); }
-};
-
-// 抢一个车道名额并包成 shared_ptr 守卫：worker lambda 捕获后，任务结束（含取消/异常
-// 路径）析构即释放。抢不到（车道满/Background 冻结）时 acquired=false，析构不 release。
-std::shared_ptr<MainLaneSlot> acquireMainLane(DecodeService::Lane lane)
-{
-    auto s = std::make_shared<MainLaneSlot>();
-    s->lane = lane;
-    s->acquired = DecodeService::instance().tryAcquire(lane);
-    return s;
-}
 
 // 验收探针落盘（只在 SOLEVIEW_ETC_PROBE / QUIKVIEW_ETC_PROBE 置位时写）：
 // 路径取 SOLEVIEW_B21_PROBE_DIR（回退 QUIKVIEW_B21_PROBE_DIR），未给时落 Temp/。
@@ -4237,9 +4215,8 @@ void MainWindow::openFile(const QString &path, bool transient)
         }
     });
     // S2.5：目录索引收口到 DecodeService 共享工作池的 Background 车道。
-    auto lane = acquireMainLane(DecodeService::Lane::Background);
-    watcher->setFuture(QtConcurrent::run(DecodeService::instance().pool(),
-        [canonical, sortMode, sortDesc, skipRaw, groupRaw, showRaw, lane]() {
+    watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::Background,
+        [canonical, sortMode, sortDesc, skipRaw, groupRaw, showRaw]() {
             return DirectoryLoader::buildIndex(canonical, sortMode, sortDesc, skipRaw,
                                                groupRaw, showRaw);
         }));
@@ -4442,9 +4419,8 @@ void MainWindow::openArchive(const QString &archivePath, bool transient)
         }
     });
     // S2.5：归档索引收口到 DecodeService 共享工作池的 Background 车道。
-    auto lane = acquireMainLane(DecodeService::Lane::Background);
-    watcher->setFuture(QtConcurrent::run(DecodeService::instance().pool(),
-        [canonical, sortMode, sortDesc, lane]() {
+    watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::Background,
+        [canonical, sortMode, sortDesc]() {
             return DirectoryLoader::buildIndexArchive(canonical, QString(), sortMode,
                                                       sortDesc);
         }));
@@ -4611,9 +4587,8 @@ void MainWindow::startPyramidProbe(const QString &path, const QSize &previewSize
     });
     // S2.5：金字塔建层（tiled TIFF 探测 + 层级构建）走 DecodeService 共享工作池的
     // Heavy 车道（与 RAW/EXR/大图全量解码同档，受 qBound(1, cores/2, 4) 约束）。
-    auto lane = acquireMainLane(DecodeService::Lane::Heavy);
-    watcher->setFuture(QtConcurrent::run(DecodeService::instance().pool(),
-        [path, lane]() -> std::shared_ptr<PyramidEngine> {
+    watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::Heavy,
+        [path]() -> std::shared_ptr<PyramidEngine> {
         auto engine = PyramidEngine::create(path);
         if (engine) {
             // 引擎在 worker 里创建；移到 GUI 线程，tileReady 才能排队到主线程。
@@ -4678,8 +4653,7 @@ void MainWindow::startPyramidLoad(const QString &path,
         updateInfoOverlay();
     });
     // S2.5：金字塔总览层构建走 DecodeService 共享工作池的 Heavy 车道。
-    auto lane = acquireMainLane(DecodeService::Lane::Heavy);
-    watcher->setFuture(QtConcurrent::run(DecodeService::instance().pool(), [engine, seq, lane]() {
+    watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::Heavy, [engine, seq]() {
         return engine->buildOverview(2048, seq);
     }));
 }
@@ -4764,9 +4738,8 @@ void MainWindow::startDirectoryRefresh(bool skipRawKnown, bool skipRawValue)
         }
     });
     // S2.5：目录重扫索引收口到 DecodeService 共享工作池的 Background 车道。
-    auto lane = acquireMainLane(DecodeService::Lane::Background);
-    watcher->setFuture(QtConcurrent::run(DecodeService::instance().pool(),
-        [dirPath, anchor, sortMode, sortDesc, skipRaw, groupRaw, showRaw, lane]() {
+    watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::Background,
+        [dirPath, anchor, sortMode, sortDesc, skipRaw, groupRaw, showRaw]() {
             return DirectoryLoader::buildIndexDir(dirPath, anchor, sortMode, sortDesc,
                                                   skipRaw, groupRaw, showRaw);
         }));
@@ -4960,9 +4933,8 @@ void MainWindow::rebuildDirectoryForGrouping()
         }
     });
     // S2.5：目录索引收口到 DecodeService 共享工作池的 Background 车道。
-    auto lane = acquireMainLane(DecodeService::Lane::Background);
-    watcher->setFuture(QtConcurrent::run(DecodeService::instance().pool(),
-        [anchor, sortMode, sortDesc, skipRaw, groupRaw, showRaw, lane]() {
+    watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::Background,
+        [anchor, sortMode, sortDesc, skipRaw, groupRaw, showRaw]() {
             return DirectoryLoader::buildIndex(anchor, sortMode, sortDesc, skipRaw,
                                                groupRaw, showRaw);
         }));
@@ -5663,9 +5635,8 @@ void MainWindow::updatePanoProbe(const QString &path)
         }
     });
     // S2.5：全景探测（读头部判等距柱状/球面）收口到共享工作池的 Background 车道。
-    auto lane = acquireMainLane(DecodeService::Lane::Background);
-    watcher->setFuture(QtConcurrent::run(DecodeService::instance().pool(),
-        [path, lane]() { return Pano::probeFile(path); }));
+    watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::Background,
+        [path]() { return Pano::probeFile(path); }));
 }
 
 // D1-2(b)：动图帧表/整套帧解码移出 GUI 线程。首帧已随全图上屏，FrameNavigator 在
@@ -5697,9 +5668,8 @@ void MainWindow::openFramesAsync(const QString &path)
     });
     // S2.5：动图整套帧解码（当前显示图的播放帧表）收口到共享工作池的
     // InteractiveFast 车道（用户正在看这张图的后续帧，属前台）。
-    auto lane = acquireMainLane(DecodeService::Lane::InteractiveFast);
-    watcher->setFuture(QtConcurrent::run(DecodeService::instance().pool(),
-        [path, lane]() -> FrameNavigator * {
+    watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::InteractiveFast,
+        [path]() -> FrameNavigator * {
         auto *nav = new FrameNavigator;
         nav->open(path);
         return nav;
@@ -10880,8 +10850,7 @@ void MainWindow::requestSpreadSecond(const QString &first, const QString &second
         m_cache->requestFull(second, QSize(), false, false, /*spreadFill=*/true);
     });
     // S2.5：双页铺开时第二页的金字塔资格探测收口到共享工作池的 Heavy 车道。
-    auto lane = acquireMainLane(DecodeService::Lane::Heavy);
-    watcher->setFuture(QtConcurrent::run(DecodeService::instance().pool(), [second, lane]() {
+    watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::Heavy, [second]() {
         const auto engine = PyramidEngine::create(second);
         return engine && engine->isEligible();
     }));
