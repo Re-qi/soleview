@@ -47,8 +47,12 @@ public:
     // preempt=false：顺序翻页，保持 FIFO 单飞、逐张按序上屏（连按体感不变）。
     // deferFull=true（S1.5 顺序翻页）：只让预览快车道按视口尺寸出帧，不排全量解码；
 // 停手/放大后由 MainWindow 再以 deferFull=false 请求全分辨率。
+    // spreadFill=true：双页模式的第二页补拼（preempt=false 的第二页解码）。它不参与
+    // Latest-Wins 高频连按换代判定，否则第一页刚落地立刻补拼第二页会被误判成「高频
+    // 连按」而误 bumpGeneration 清队，把补拼帧误杀。
     void requestFull(const QString &path, const QSize &previewSize = QSize(),
-                     bool preempt = false, bool deferFull = false);
+                     bool preempt = false, bool deferFull = false,
+                     bool spreadFill = false);
     // 缩略图优先级（D2-3）：当前可见区域用 Visible，预取/未可见用 Prefetch。
     // 同一 key 已在队列里时，Visible 会把 Prefetch 提前；在飞任务不受影响。
     enum class ThumbPriority { Visible = 0, Prefetch = 1 };
@@ -97,6 +101,10 @@ public:
     // 设置页切换时先下发覆盖（known=true），关闭设置页后 known=false 回到
     // 「一律读配置」。原子量给 worker 线程只读，不上锁队列。
     void setPreviewModeLive(bool known, bool on);
+    // S2.5 内存账本淘汰器：按 LRU 淘汰「非当前显示帧」的全图缓存条目，腾出 needBytes。
+    // 只允许在 GUI 线程调用（触碰 QCache）。声明为 public 供账本 evictor lambda 通过
+    // QPointer<ImageCache> 跨线程判活后回调（evictor 不能捕获 this，会悬空）。
+    qint64 evictForBudget(qint64 needBytes);
 
 signals:
     void fullReady(const QString &path, const QImage &image, bool preview);
@@ -136,9 +144,6 @@ private:
     bool foregroundWork() const;
     void markForeground();
     void unmarkIfIdle();
-    // S2.5 内存账本淘汰器：按 LRU 淘汰「非当前显示帧」的全图缓存条目，腾出 needBytes。
-    // 只允许在 GUI 线程调用（触碰 QCache）。
-    qint64 evictForBudget(qint64 needBytes);
     // 代次推进的唯一入口：置旧取消令牌 + 换新令牌 + 代次 +1 + 清「全量已上屏」表。
     void bumpGeneration();
     // 按路径前缀淘汰（目录 / 压缩包共用）：缓存、排队、预读、拖动与在飞全图。
@@ -210,7 +215,8 @@ private:
     QHash<QString, quint64> m_previewInFlight;
     // 最新预览目标序号（主线程递增、预览池 worker 读取）：连翻时池内积压的
     // 过期预览任务在开解前发现序号落后即 0ms 直接跳过，不为废图白做工。
-    std::atomic<quint64> m_previewSeq{0};
+    // shared_ptr：预览 worker 捕获副本跨线程读，owner 析构后仍安全（不碰 this）。
+    std::shared_ptr<std::atomic<quint64>> m_previewSeq;
     // S2.5：前台是否处于「有解码工作」状态（用来驱动 DecodeService 的
     // beginInteractive / endInteractive，只在 GUI 线程读写）。
     bool m_foregroundActive = false;

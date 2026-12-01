@@ -1,5 +1,7 @@
 #include "ImageCache.h"
 
+#include <QPointer>
+
 #include "BootPreloader.h"
 #include "PerfProbe.h"
 #include <QCoreApplication>
@@ -183,17 +185,26 @@ ImageCache::ImageCache(QObject *parent)
     // m_previewPool / m_dragPool / m_thumbPool。车道配额、前台优先、内存账本都由
     // DecodeService 统一管理（见 DecodeService.h）。
     m_cancelToken = std::make_shared<std::atomic<bool>>(false);
+    m_previewSeq = std::make_shared<std::atomic<quint64>>(0);
     // 内存账本淘汰器：在飞预留越水位时由账本回调，只淘汰「非当前显示帧」的全图缓存。
-    DecodeService::instance().ledger().setEvictor([this](qint64 needBytes) -> qint64 {
-        // reserveInFlight 可能来自解码 worker；evictForBudget 触碰 QCache，只能回 GUI 线程。
-        if (QThread::currentThread() == thread()) {
-            return evictForBudget(needBytes);
+    // QPointer 兜底：owner（本 ImageCache）销毁后直接返回 0，绝不碰悬空 this。
+    DecodeService::instance().ledger().setEvictor([guard = QPointer<ImageCache>(this)](qint64 needBytes) -> qint64 {
+        if (guard.isNull()) {
+            return 0;
         }
-        qint64 freed = 0;
-        QMetaObject::invokeMethod(this, [this, needBytes, &freed]() {
-            freed = evictForBudget(needBytes);
-        }, Qt::BlockingQueuedConnection);
-        return freed;
+        // reserveInFlight 可能来自解码 worker；evictForBudget 触碰 QCache，只能回 GUI 线程。
+        if (QThread::currentThread() == guard->thread()) {
+            return guard->evictForBudget(needBytes);
+        }
+        // 跨线程：异步投递淘汰并立即返回 0（本轮不淘汰）。绝不用 BlockingQueuedConnection
+        // 同步等 GUI 线程——否则退出时主线程在 waitForDone 等 worker、worker 在等主线程
+        // 事件循环，构成死锁。淘汰异步生效后回填账本，下一轮 reserve 再放行。
+        QMetaObject::invokeMethod(guard, [guard, needBytes]() {
+            if (!guard.isNull()) {
+                guard->evictForBudget(needBytes);
+            }
+        }, Qt::QueuedConnection);
+        return 0;
     });
     // 前台清空 + 空闲 250ms 后解冻 Background，重泵被冻结的预读/缩略图。
     connect(&DecodeService::instance(), &DecodeService::backgroundResumed,
@@ -205,8 +216,13 @@ ImageCache::ImageCache(QObject *parent)
 
 ImageCache::~ImageCache()
 {
-    // 工作池归 DecodeService 管，这里不再逐池 waitForDone；本对象持有在飞任务的
-    // 裸指针，析构前由 QObject 事件队列丢弃排队的 queued 回调（与 ImageProbe 同款思路）。
+    // 先解绑内存账本淘汰器：账本（DecodeService 单例成员）比本对象活得久，evictor
+    // lambda 捕获的是本对象 this。不解绑的话，退出时若还有在飞 worker 触发
+    // reserveInFlight，会回调到已析构的 this（QPointer 兜底判空只是最后一道防线，
+    // 及时解绑既干净也省去每次 reserve 的判空开销）。
+    DecodeService::instance().ledger().setEvictor(nullptr);
+    // 工作池归 DecodeService 管，这里不逐池 waitForDone；在飞任务的回调用 QPointer
+    // 兜底，本对象销毁后直接丢弃，不碰悬空 this（与 ImageProbe 同款思路）。
     // 若销毁时仍处于前台态（在飞解码没走完就析构），必须把全局前台计数还回去，
     // 否则 DecodeService 的 Background 会被永久冻结（m_activeInteractive 泄漏）。
     if (m_foregroundActive) {
@@ -297,11 +313,11 @@ void ImageCache::bumpGeneration()
 }
 
 void ImageCache::requestFull(const QString &path, const QSize &previewSize, bool preempt,
-                             bool deferFull)
+                             bool deferFull, bool spreadFill)
 {
     m_previewSize = previewSize;
     m_lastRequestedPath = path;
-    m_previewSeq.fetch_add(1, std::memory_order_acq_rel);
+    m_previewSeq->fetch_add(1, std::memory_order_acq_rel);
     markForeground();
     // #40：启动预解码结果只在「图源 + 选项」全一致时才收；收下后直接进缓存，
     // 下面的命中路径照常走，不会出现第二次全量解码，也不改变上屏时序。
@@ -331,7 +347,9 @@ void ImageCache::requestFull(const QString &path, const QSize &previewSize, bool
     // S2.5 高频连按 Latest-Wins（§4.3）：180ms 内连续 requestFull 或待解队列深度
     // ≥ 2 时，即使不是显式跳转也按「最新目标优先」处理——推进代次、作废旧在飞
     // 结果、清掉中间未开始帧，保证手停在哪张就秒出哪张，旧帧不串入。
-    if (!preempt) {
+    // spreadFill（双页补拼）不参与：第一页刚落地立刻补拼第二页会被误判成高频连按，
+    // 误 bumpGeneration 清队把补拼帧杀掉。
+    if (!preempt && !spreadFill) {
         const bool highFreq = DecodeService::instance().registerRequest();
         if (highFreq || m_queue.size() >= 2) {
             bumpGeneration();
@@ -494,7 +512,7 @@ void ImageCache::startNextPreload()
     const float hdrEv = m_hdrEv;
     const quint64 exposureGeneration = m_hdrExposureGeneration;
     auto slot = std::make_shared<LaneSlot>(LaneSlot{DecodeService::Lane::Background, true});
-    QtConcurrent::run(DecodeService::instance().pool(), [this, path, hdrEv, exposureGeneration, slot]() {
+    QtConcurrent::run(DecodeService::instance().pool(), [this, guard = QPointer<ImageCache>(this), path, hdrEv, exposureGeneration, slot]() {
         QImage img;
         if (ArchiveStore::isEntryPath(path)) {
             // 包内条目：解压到内存再解码，解完即弃
@@ -531,7 +549,7 @@ void ImageCache::startNextPreload()
                 img = reader.read();
             }
         }
-        QMetaObject::invokeMethod(this, [this, path, img, exposureGeneration]() {
+        QMetaObject::invokeMethod(guard, [this, path, img, exposureGeneration]() {
             if (m_preloadPath != path || exposureGeneration != m_hdrExposureGeneration) {
                 return;   // clearFull() 已作废这轮预读
             }
@@ -583,11 +601,13 @@ void ImageCache::requestDragPreview(const QString &path, const QSize &size)
     // 全图缓存优先（拖动方向已经走过的那张站住就用它，0ms），其次拖动预览缓存
     if (cacheFresh(path)) {
         m_dragPending.clear();
+        unmarkIfIdle();   // 同步命中：无后台解码，别把 Background 车道冻住
         emit dragPreviewReady(path, *m_fullCache.object(path));
         return;
     }
     if (m_dragCache.contains(path)) {
         m_dragPending.clear();
+        unmarkIfIdle();   // 同步命中：无后台解码，别把 Background 车道冻住
         emit dragPreviewReady(path, *m_dragCache.object(path));
         return;
     }
@@ -611,7 +631,7 @@ void ImageCache::startDragDecode()
         DecodeService::Lane::InteractiveFast,
         DecodeService::instance().tryAcquire(DecodeService::Lane::InteractiveFast)});
     QtConcurrent::run(DecodeService::instance().pool(),
-                      [this, path, size, hdrEv, exposureGeneration, slot]() {
+                      [this, guard = QPointer<ImageCache>(this), path, size, hdrEv, exposureGeneration, slot]() {
         QImage img;
         if (ArchiveStore::isEntryPath(path)) {
             QString ignored;
@@ -655,7 +675,7 @@ void ImageCache::startDragDecode()
                 img = reader.read();
             }
         }
-        QMetaObject::invokeMethod(this, [this, path, img, exposureGeneration]() {
+        QMetaObject::invokeMethod(guard, [this, path, img, exposureGeneration]() {
             if (m_dragInFlight != path || exposureGeneration != m_hdrExposureGeneration) {
                 return;   // clearFull() 已作废这轮
             }
@@ -796,19 +816,22 @@ bool ImageCache::startPreviewDecode(const QString &path, const QSize &previewSiz
         return true;   // 同代次已有预览在飞：调用方可以安全地只等它
     }
     m_previewInFlight.insert(path, generation);
-    const quint64 previewSeq = m_previewSeq.load(std::memory_order_acquire);
+    const quint64 previewSeq = m_previewSeq->load(std::memory_order_acquire);
 
     // 预览快车道走 InteractiveFast 车道（轻活、专接普通图与快帧，不被大图堵死）。
     auto slot = std::make_shared<LaneSlot>(LaneSlot{
         DecodeService::Lane::InteractiveFast,
         DecodeService::instance().tryAcquire(DecodeService::Lane::InteractiveFast)});
+    const auto previewSeqPtr = m_previewSeq;   // shared_ptr 副本，worker 跨线程读不碰 this
     QtConcurrent::run(DecodeService::instance().pool(),
-                      [this, path, previewSize, generation, previewSeq, cancel,
-                       rawThumb, slot]() {
-        const auto stale = [this, generation, previewSeq, cancel]() {
+                      [this, guard = QPointer<ImageCache>(this), path, previewSize, generation,
+                       previewSeq, cancel, rawThumb, slot, previewSeqPtr]() {
+        // 取消/换代检测：cancel 在换代时被置真，previewSeq 落后表示又有新 requestFull。
+        // 不读 this 的 m_generation/m_previewSeq——那些是 owner 成员，退出时 worker
+        // 若还在跑会悬空。
+        const auto stale = [previewSeq, cancel, previewSeqPtr]() {
             return cancel->load()
-                || generation != m_generation.load()
-                || previewSeq != m_previewSeq.load(std::memory_order_acquire);
+                || previewSeq != previewSeqPtr->load(std::memory_order_acquire);
         };
         QImage img;
         if (ArchiveStore::isEntryPath(path)) {
@@ -832,7 +855,8 @@ bool ImageCache::startPreviewDecode(const QString &path, const QSize &previewSiz
             img = scaledReaderPreview(path, previewSize);
         }
         // 取消后也回主线程清在飞标记；img 为空时 finishPreview 只做清理。
-        QMetaObject::invokeMethod(this, [this, path, img, generation]() {
+        // 回主线程用 guard 判活（owner 销毁后不投递），functor 捕获 this（执行时存活）。
+        QMetaObject::invokeMethod(guard, [this, path, img, generation]() {
             finishPreview(path, img, generation);
         }, Qt::QueuedConnection);
     });
@@ -893,21 +917,25 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
     auto slot = std::make_shared<LaneSlot>(LaneSlot{
         DecodeService::Lane::Heavy,
         DecodeService::instance().tryAcquire(DecodeService::Lane::Heavy)});
-    QtConcurrent::run(DecodeService::instance().pool(), [this, path, previewSize, generation, noRaw,
+    QtConcurrent::run(DecodeService::instance().pool(), [this, guard = QPointer<ImageCache>(this), path, previewSize, generation, noRaw,
                                       hdrTonemap, imageIcc, hdrEv, cancel, seq, slot]() {
         // 后台帧准备：与基线主线程旧路径同一操作、同一顺序（先 toneMap 再 ICC→sRGB）。
         const DisplayFrame::PrepareOptions frameOpt{imageIcc, hdrTonemap};
         auto prepareFrame = [&frameOpt, seq](const QImage &im) {
             return DisplayFrame::prepare(im, frameOpt, seq);
         };
-        // D1-5 / D2-2：取消令牌 + 代次双判。令牌在换代时立刻置真，worker 在进入
-        // 每一道重活之前先看它：已被作废的任务不再继续解码与后处理，结果回主线程
-        // 由 finishFullDecode 按 stale 静默丢弃（不上屏、不发 loadFailed）。
-        const auto stillCurrent = [this, generation, cancel]() {
-            return !cancel->load() && generation == m_generation.load();
+        // D1-5 / D2-2：取消令牌检测。令牌在换代时立刻置真，worker 在进入每一道重活
+        // 之前先看它：已被作废的任务不再继续解码与后处理，结果回主线程由
+        // finishFullDecode 按 stale 静默丢弃（不上屏、不发 loadFailed）。
+        // 只读捕获的 cancel（shared_ptr），不读 this 的 m_generation——owner 析构后
+        // 在飞 worker 若还在读成员会悬空。
+        const auto stillCurrent = [cancel]() {
+            return !cancel->load();
         };
-        const auto abandon = [this, path, generation, seq]() {
-            QMetaObject::invokeMethod(this, [this, path, generation, seq]() {
+        // 回主线程一律用 guard 判活（owner 析构后 invokeMethod 不投递、Qt 连同事件
+        // 一起丢弃），functor 仍捕获 this——它只在「this 确定存活」时执行。
+        const auto abandon = [this, guard, path, generation, seq]() {
+            QMetaObject::invokeMethod(guard, [this, path, generation, seq]() {
                 PerfProbe::mark(seq, "decode-full", "abandoned");
                 finishFullDecode(path, QImage(), generation, QString(),
                                  LoadErrorCategory::None);
@@ -962,7 +990,7 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
         // 预检必须使用上面这一次探测到的尺寸（含 BMP 手工头），不得重新探测覆盖。
         if (probeSize.isValid() && DecodeLimits::exceeds(probeSize)) {
             // BMP 探到的尺寸若已超门限，直接走 TooLarge（文案由 UI 统一给），不去解码。
-            QMetaObject::invokeMethod(this, [this, path, generation, seq]() {
+            QMetaObject::invokeMethod(guard, [this, path, generation, seq]() {
                 PerfProbe::mark(seq, "decode-full", "too-large");
                 finishFullDecode(path, QImage(), generation, QString(),
                                  LoadErrorCategory::TooLarge);
@@ -976,7 +1004,7 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
                     "ImageCache", "图片约需 %1 GB 内存，当前可用 %2 GB，已跳过解码")
                     .arg(est.needBytes / double(1 << 30), 0, 'f', 1)
                     .arg(est.availBytes / double(1 << 30), 0, 'f', 1);
-                QMetaObject::invokeMethod(this, [this, path, msg, generation, seq]() {
+                QMetaObject::invokeMethod(guard, [this, path, msg, generation, seq]() {
                     PerfProbe::mark(seq, "decode-full", "short-memory");
                     finishFullDecode(path, QImage(), generation, msg,
                                      LoadErrorCategory::None);
@@ -999,7 +1027,7 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
                     const QString msg = QCoreApplication::translate(
                         "ImageCache", "内存预算不足，已跳过解码（约需 %1 MB）")
                         .arg(estBytes / double(1024 * 1024), 0, 'f', 0);
-                    QMetaObject::invokeMethod(this, [this, path, msg, generation, seq]() {
+                    QMetaObject::invokeMethod(guard, [this, path, msg, generation, seq]() {
                         PerfProbe::mark(seq, "decode-full", "budget-short");
                         finishFullDecode(path, QImage(), generation, msg,
                                          LoadErrorCategory::None);
@@ -1019,7 +1047,7 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
                     return;
                 }
                 PerfProbe::mark(seq, "read-decode-done", "boot-reuse");
-                QMetaObject::invokeMethod(this, [this, path, bootImg, generation, seq]() {
+                QMetaObject::invokeMethod(guard, [this, path, bootImg, generation, seq]() {
                     PerfProbe::mark(seq, "decode-full", "boot-reuse");
                     finishFullDecode(path, bootImg, generation, QString(),
                                      LoadErrorCategory::None);
@@ -1040,7 +1068,7 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
                 ArchiveStore::decode(path, QSize(), &entryError, &entryCategory);
             PerfProbe::mark(seq, "read-decode-done", "archive");
             const QImage img = prepareFrame(decoded);
-            QMetaObject::invokeMethod(this, [this, path, img, entryError, entryCategory,
+            QMetaObject::invokeMethod(guard, [this, path, img, entryError, entryCategory,
                                              generation, seq]() {
                 PerfProbe::mark(seq, "decode-full", "archive");
                 finishFullDecode(path, img, generation, entryError, entryCategory);
@@ -1060,7 +1088,7 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
             const QString err = psdDoc.error;   // 例如「ZIP 压缩的 PSD 暂不支持」
             // 类别由 PsdLoader 判定（含 PSD 专属的 NoCompatPreview），UI 只取文案
             const LoadErrorCategory cat = psdDoc.errorCategory;
-            QMetaObject::invokeMethod(this, [this, path, img, err, cat, generation, seq]() {
+            QMetaObject::invokeMethod(guard, [this, path, img, err, cat, generation, seq]() {
                 PerfProbe::mark(seq, "decode-full", "psd");
                 finishFullDecode(path, img, generation, err, cat);
             }, Qt::QueuedConnection);
@@ -1080,7 +1108,7 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
             const QImage decoded = SvgLoader::render(path, previewSize, true, &svgErr, &svgCat);
             PerfProbe::mark(seq, "read-decode-done", "svg");
             const QImage img = prepareFrame(decoded);
-            QMetaObject::invokeMethod(this, [this, path, img, svgErr, svgCat, generation, seq]() {
+            QMetaObject::invokeMethod(guard, [this, path, img, svgErr, svgCat, generation, seq]() {
                 PerfProbe::mark(seq, "decode-full", "svg");
                 finishFullDecode(path, img, generation, svgErr, svgCat);
             }, Qt::QueuedConnection);
@@ -1099,7 +1127,7 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
                                                           &extraCat, hdrTonemap, hdrEv);
             PerfProbe::mark(seq, "read-decode-done", "extra");
             const QImage img = prepareFrame(decoded);
-            QMetaObject::invokeMethod(this, [this, path, img, extraErr, extraCat, generation, seq]() {
+            QMetaObject::invokeMethod(guard, [this, path, img, extraErr, extraCat, generation, seq]() {
                 PerfProbe::mark(seq, "decode-full", "extra");
                 finishFullDecode(path, img, generation, extraErr, extraCat);
             }, Qt::QueuedConnection);
@@ -1128,7 +1156,7 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
                     heifErr = QCoreApplication::translate("ImageCache", "HEIC/AVIF 解码失败");
                 }
             }
-            QMetaObject::invokeMethod(this, [this, path, img, heifErr, heifCat, generation, seq]() {
+            QMetaObject::invokeMethod(guard, [this, path, img, heifErr, heifCat, generation, seq]() {
                 PerfProbe::mark(seq, "decode-full", "heif");
                 finishFullDecode(path, img, generation, heifErr, heifCat);
             }, Qt::QueuedConnection);
@@ -1140,7 +1168,7 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
         // libraw，结果开关打开仍然上屏，等于没关。这里不给任何解码路径留口子，
         // 直接按失败回主线程 → onLoadFailed 给「已在设置中禁用 RAW 解码」。
         if (rawFile && noRaw) {
-            QMetaObject::invokeMethod(this, [this, path, generation, seq]() {
+            QMetaObject::invokeMethod(guard, [this, path, generation, seq]() {
                 PerfProbe::mark(seq, "decode-full", "raw-disabled");
                 finishFullDecode(path, QImage(), generation, QString(),
                                  LoadErrorCategory::None);
@@ -1207,7 +1235,7 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
                         rawFile ? "raw" : (viaHeif ? "heif-sniff" : "qimagereader"));
         const QImage img = viaHeif ? DisplayFrame::prepare(rawImg, {imageIcc, false}, seq)
                                    : prepareFrame(rawImg);
-        QMetaObject::invokeMethod(this, [this, path, img, readerError, loadCategory, generation, seq]() {
+        QMetaObject::invokeMethod(guard, [this, path, img, readerError, loadCategory, generation, seq]() {
             PerfProbe::mark(seq, "decode-full", "");
             finishFullDecode(path, img, generation, readerError, loadCategory);
         }, Qt::QueuedConnection);
@@ -1274,7 +1302,7 @@ void ImageCache::cancelPending()
     // 进入新代次：在飞任务收到取消令牌后会在下一个检查点放弃剩余重活；即使
     // loader 内部停不下来，结果到达时也会因代次不符只入缓存不上屏（A→B→A 往返
     // 靠代次区分「哪一代的 A」）。
-    m_previewSeq.fetch_add(1, std::memory_order_acq_rel);
+    m_previewSeq->fetch_add(1, std::memory_order_acq_rel);
     bumpGeneration();
     m_queue.clear();
     // 旧页面的邻居预读在新位置已经没意义：待预读清掉
@@ -1576,7 +1604,7 @@ void ImageCache::clear()
 
 void ImageCache::clearFull()
 {
-    m_previewSeq.fetch_add(1, std::memory_order_acq_rel);
+    m_previewSeq->fetch_add(1, std::memory_order_acq_rel);
     m_fullInFlight.clear();
     bumpGeneration();   // 已清掉的任务即使回来也不再被认作当前结果
     m_fullCache.clear();

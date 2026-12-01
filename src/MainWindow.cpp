@@ -10859,7 +10859,7 @@ void MainWindow::requestSpreadSecond(const QString &first, const QString &second
     m_pendingSpreadFirst = first;
     m_pendingSpreadSecond = second;
     if (!PyramidEngine::isTiffPath(second) || ArchiveStore::isEntryPath(second)) {
-        m_cache->requestFull(second, QSize(), false);
+        m_cache->requestFull(second, QSize(), false, false, /*spreadFill=*/true);
         return;
     }
     const quint64 token = m_pyramidProbeToken;
@@ -10877,7 +10877,7 @@ void MainWindow::requestSpreadSecond(const QString &first, const QString &second
             m_pendingSpreadSecond.clear();
             return;
         }
-        m_cache->requestFull(second, QSize(), false);
+        m_cache->requestFull(second, QSize(), false, false, /*spreadFill=*/true);
     });
     // S2.5：双页铺开时第二页的金字塔资格探测收口到共享工作池的 Heavy 车道。
     auto lane = acquireMainLane(DecodeService::Lane::Heavy);

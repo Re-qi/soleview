@@ -23,7 +23,7 @@ constexpr qint64 kMiB = qint64(1) << 20;
 
 int main()
 {
-    // 1. 三档选档（§4.4 表格）。
+    // 1. 三档选档（§4.4 表格，阈值留硬件保留余量：<7GiB 低档 / <28GiB 中档 / ≥28GiB 高档）。
     {
         const auto low = MemoryBudgetLedger::limitsFor(4 * kGiB);
         CHECK(low.mainCacheBytes == 192 * kMiB);
@@ -42,6 +42,16 @@ int main()
         CHECK(high.thumbCacheBytes == 128 * kMiB);
         CHECK(high.inFlightBytes == 1024 * kMiB);
         CHECK(high.lookahead == 3);
+
+        // 硬件保留余量边界：7 GiB / 28 GiB 是分档线。
+        CHECK(MemoryBudgetLedger::limitsFor(7 * kGiB - 1).mainCacheBytes == 192 * kMiB);
+        CHECK(MemoryBudgetLedger::limitsFor(7 * kGiB).mainCacheBytes == 512 * kMiB);
+        CHECK(MemoryBudgetLedger::limitsFor(28 * kGiB - 1).mainCacheBytes == 512 * kMiB);
+        CHECK(MemoryBudgetLedger::limitsFor(28 * kGiB).mainCacheBytes == 1536 * kMiB);
+
+        // 真实 8 GiB 机报 ~7.4 GiB → 应落中档而非低档；真实 32 GiB 机报 ~31.84 GiB → 高档。
+        CHECK(MemoryBudgetLedger::limitsFor(7578 * kMiB).mainCacheBytes == 512 * kMiB);
+        CHECK(MemoryBudgetLedger::limitsFor(32604 * kMiB).mainCacheBytes == 1536 * kMiB);
     }
 
     // 2. 预留与释放：累计正确，释放多于预留也不为负。

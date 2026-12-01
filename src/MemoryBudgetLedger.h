@@ -10,10 +10,13 @@
 // 替代现网 ImageCache 里写死的 300 MB 主帧缓存与各 64 MB 的缩略图/拖动缓存，
 // 按本机物理内存分三档（§4.4）：
 //
-//   | 机器物理内存          | 主帧缓存上限 | 缩略图 L1/L2 | 在飞预留水位 | 预读前瞻 |
-//   | < 8 GB               | 192 MB       | 32 MB        | ≤ 192 MB     | 前后各 1  |
-//   | 8 GB ~ < 32 GB       | 512 MB       | 64 MB        | ≤ 512 MB     | 前后 1–2  |
-//   | ≥ 32 GB              | 1536 MB      | 128 MB       | ≤ 1024 MB    | 前后各 3  |
+//   | 实际报值物理内存（GiB）| 主帧缓存上限 | 缩略图 L1/L2 | 在飞预留水位 | 预读前瞻 |
+//   | < 7 GiB（≈6GB 级）   | 192 MB       | 32 MB        | ≤ 192 MB     | 前后各 1  |
+//   | 7 ~ < 28 GiB（中档） | 512 MB       | 64 MB        | ≤ 512 MB     | 前后 1–2  |
+//   | ≥ 28 GiB（≈32GB 级） | 1536 MB      | 128 MB       | ≤ 1024 MB    | 前后各 3  |
+//
+// 阈值以「实际报值」为准并留硬件保留余量（Windows 会为显卡/BIOS 保留一部分内存，
+// 32 GB 机报 ~31.7 GiB、8 GB 机报 ~7.4 GiB），见 limitsFor()。
 //
 // 核心职责是「在飞预留」记账：每次重解码（估算缓冲 > 16 MB）开始前先
 // reserveInFlight(estimatedBytes)，超水位先回调 LRU 淘汰未显示的缓存条目，
@@ -94,7 +97,14 @@ public:
 
     // 注入 LRU 淘汰器：入参为需要腾出的字节数，返回实际腾出的字节数。
     using EvictFn = std::function<qint64(qint64 neededBytes)>;
-    void setEvictor(EvictFn fn) { m_evictor = std::move(fn); }
+    void setEvictor(EvictFn fn)
+    {
+        // 加锁：reserveInFlight 会在 worker 线程持锁拷贝 m_evictor 后调用，若不锁住
+        // 读写就是 std::function 的数据竞争（析构时 setEvictor(nullptr) 解绑也会与
+        // 在飞 worker 的拷贝/调用并发）。
+        QMutexLocker lock(&m_mutex);
+        m_evictor = std::move(fn);
+    }
 
 private:
     mutable QMutex m_mutex;

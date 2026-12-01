@@ -54,12 +54,16 @@ inline void memProbe(const char *event, qint64 inflight, qint64 cache, qint64 th
 MemoryBudgetLedger::Limits MemoryBudgetLedger::limitsFor(qint64 totalPhysBytes)
 {
     Limits l;
-    if (totalPhysBytes < 8 * kGiB) {
+    // §4.4 三档以「标称容量」为准，但 Windows 会为显卡/BIOS 保留一部分物理内存，
+    // 实际报值比标称略低（32 GB 机报 ~31.7 GiB、8 GB 机报 ~7.4 GiB）。阈值按
+    // 实际报值留出硬件保留余量，否则 32 GB 机会掉进中档、8 GB 机会掉进低档，
+    // 合法大图被低水位误拒。
+    if (totalPhysBytes < 7 * kGiB) {
         l.mainCacheBytes = 192 * kMiB;
         l.thumbCacheBytes = 32 * kMiB;
         l.inFlightBytes = 192 * kMiB;
         l.lookahead = 1;
-    } else if (totalPhysBytes < 32 * kGiB) {
+    } else if (totalPhysBytes < 28 * kGiB) {
         l.mainCacheBytes = 512 * kMiB;
         l.thumbCacheBytes = 64 * kMiB;
         l.inFlightBytes = 512 * kMiB;
@@ -128,8 +132,15 @@ bool MemoryBudgetLedger::reserveInFlight(qint64 estimatedBytes)
     // 越档位总水位：先 LRU 淘汰未显示缓存条目腾空间。evictor 可能跨线程 marshal
     // 回 GUI 线程，绝不能持锁调用（否则 evictForBudget 回填 setMainCacheBytes 时
     // 会拿同一把锁 → 死锁）。淘汰器内部保证不碰当前显示帧。
-    if (m_evictor) {
-        m_evictor(need);
+    // 持锁拷贝 evictor 后释放锁再调用：m_evictor 是 std::function，若在锁外直接
+    // 读写会与 setEvictor（含析构时的 setEvictor(nullptr)）并发，构成数据竞争。
+    EvictFn evictor;
+    {
+        QMutexLocker lock(&m_mutex);
+        evictor = m_evictor;
+    }
+    if (evictor) {
+        evictor(need);
     }
     QMutexLocker lock(&m_mutex);
     const qint64 total = m_mainCacheBytes + m_thumbCacheBytes + m_inFlightBytes
