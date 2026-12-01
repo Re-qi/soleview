@@ -4,8 +4,10 @@
 
 // 360° 全景识别（派单 2026-11-20）。
 // ---------------------------------------------------------------------------
-// 只做「这张 JPG 能不能按完整球形打开」的判定，不渲染、不碰界面。
-// 判定依据是 JPG 内嵌 XMP 的 GPano 字段
+// 只做「这张图能不能按球形打开」的判定，不渲染、不碰界面。
+// JPEG 判定依据内嵌 XMP 的 GPano 字段；HDR/EXR 无标记，按文件头真实宽高
+// 走 2:1 手动入口（与全景组件 HdrExrDecode 的解码口径一致）。
+// GPano 字段（JPEG）：
 // （https://developers.google.com/streetview/spherical-metadata）：
 //   ProjectionType / UsePanoramaViewer / CroppedAreaImageWidthPixels /
 //   CroppedAreaImageHeightPixels / FullPanoWidthPixels / FullPanoHeightPixels /
@@ -48,8 +50,8 @@ struct Info {
     bool eligible() const { return autoEntry || manualEntry; }
 };
 
-// 路径探针：仅支持本地存在的 JPG（含 .jpeg/.jfif）。压缩包内条目、其它格式、
-// 文件不可读一律返回 NotFound（detail 写原因）。
+// 路径探针：支持本地存在的 JPG（含 .jpeg/.jfif）与 HDR/EXR（.hdr/.pic/.exr）。
+// 压缩包内条目、其它格式、文件不可读一律返回 NotFound（detail 写原因）。
 Info probeFile(const QString &path);
 
 QString kindName(Kind kind);

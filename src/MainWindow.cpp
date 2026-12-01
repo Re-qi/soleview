@@ -123,6 +123,7 @@
 #include "PanoChip.h"
 #include "PanoExtension.h"
 #include "PanoMetadata.h"
+#include "HdrExrDecode.h"
 
 // 版本号由 CMakeLists 的 project(VERSION ...) 注入（见 SOLEVIEW_VERSION），
 // 这里只做兜底，避免脱离 CMake 直接编译时报未定义。
@@ -5692,9 +5693,13 @@ void MainWindow::updatePanoProbe(const QString &path)
         return;
     }
     const QString suffix = QFileInfo(path).suffix().toLower();
-    if (suffix != QLatin1String("jpg") && suffix != QLatin1String("jpeg")
-        && suffix != QLatin1String("jfif")) {
-        return;   // 首版只认 JPG：其它格式连头部扫描都不做
+    const bool jpegLike = suffix == QLatin1String("jpg")
+                          || suffix == QLatin1String("jpeg")
+                          || suffix == QLatin1String("jfif");
+    const bool hdrLike = HdrExrDecode::isHdrSuffix(suffix)
+                         || HdrExrDecode::isExrSuffix(suffix);
+    if (!jpegLike && !hdrLike) {
+        return;   // 只认 JPEG 与 HDR/EXR：其它格式连头部扫描都不做
     }
 
     auto *watcher = new QFutureWatcher<Pano::Info>(this);
@@ -5760,9 +5765,13 @@ void MainWindow::openFramesAsync(const QString &path)
 // 沿用 GPano 真实初始视角。识别口径与主窗胶囊（PanoChip）条件均不在此改动。
 void MainWindow::onOpenPano()
 {
-    const QString path = !m_panoPath.isEmpty() ? m_panoPath
-                        : (!m_currentPath.isEmpty() ? m_currentPath : m_displayedPath);
-    if (path.isEmpty()) {
+    // 路径口径：以「真正上屏的图」为准（m_displayedPath），不是识别探测的
+    // m_panoPath。快帧预览会清空 m_panoPath，换图/关闭弹窗后若沿用旧探测路径，
+    // 会把组件的 --image 指向已翻走的图，表现为「点右键完全没反应」。
+    // m_currentPath 是「正在加载的目标」，仅在还没上屏时兜底；探测路径最后兜底。
+    const QString path = !m_displayedPath.isEmpty() ? m_displayedPath
+                        : (!m_currentPath.isEmpty() ? m_currentPath : m_panoPath);
+    if (path.isEmpty() || !QFileInfo::exists(path)) {
         if (m_toast) {
             m_toast->showMessage(tr("当前图片不可用"), Chrome::Toast::Tone::Warning);
         }

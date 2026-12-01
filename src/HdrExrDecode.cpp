@@ -3,6 +3,9 @@
 #include "DecodeLimits.h"   // 全量解码门限（BUG-20261127-02）与主程序同源
 #include "HdrPreview.h"
 
+#include <QFile>
+#include <QFileInfo>
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -57,6 +60,113 @@ bool isHdrSuffix(const QString &suffixLower)
 bool isExrSuffix(const QString &suffixLower)
 {
     return suffixLower == QLatin1String("exr");
+}
+
+// 从 EXR 头部（magic + version + 属性表）里取 dataWindow 的 box2i。
+// 只扫开头一段字节，不读像素、不需要 OpenEXR 库，16K 大图也只花一次小读。
+bool probeExrHeader(const QByteArray &head, int *w, int *h)
+{
+    const int n = head.size();
+    const uchar *p = reinterpret_cast<const uchar *>(head.constData());
+    if (n < 12 || p[0] != 0x76 || p[1] != 0x2f || p[2] != 0x31 || p[3] != 0x01) {
+        return false;
+    }
+    auto le32 = [p](int off) -> quint32 {
+        return quint32(p[off]) | (quint32(p[off + 1]) << 8)
+               | (quint32(p[off + 2]) << 16) | (quint32(p[off + 3]) << 24);
+    };
+    int pos = 8;   // 4 字节 magic + 4 字节 version
+    while (pos < n && p[pos] != 0) {
+        const int nameStart = pos;
+        while (pos < n && p[pos] != 0) {
+            ++pos;
+        }
+        if (pos >= n) {
+            return false;
+        }
+        const QByteArray name = head.mid(nameStart, pos - nameStart);
+        ++pos;   // 跳过 name 结尾 0
+        const int typeStart = pos;
+        while (pos < n && p[pos] != 0) {
+            ++pos;
+        }
+        if (pos >= n) {
+            return false;
+        }
+        const QByteArray type = head.mid(typeStart, pos - typeStart);
+        ++pos;   // 跳过 type 结尾 0
+        if (pos + 4 > n) {
+            return false;
+        }
+        const quint32 size = le32(pos);
+        pos += 4;
+        if (size > quint32(n - pos)) {
+            return false;   // 头部被截断
+        }
+        if (name == "dataWindow" && type == "box2i" && size == 16) {
+            const int xMin = int(le32(pos));
+            const int yMin = int(le32(pos + 4));
+            const int xMax = int(le32(pos + 8));
+            const int yMax = int(le32(pos + 12));
+            *w = xMax - xMin + 1;
+            *h = yMax - yMin + 1;
+            return *w > 0 && *h > 0;
+        }
+        pos += int(size);
+    }
+    return false;
+}
+
+bool probeHeader(const QString &path, int *widthOut, int *heightOut)
+{
+    if (!widthOut || !heightOut) {
+        return false;
+    }
+    *widthOut = 0;
+    *heightOut = 0;
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+    const QByteArray head = f.read(65536);
+    f.close();
+    const QString suffix = QFileInfo(path).suffix().toLower();
+    if (isExrSuffix(suffix)) {
+        return probeExrHeader(head, widthOut, heightOut);
+    }
+    if (!isHdrSuffix(suffix)) {
+        return false;
+    }
+    // Radiance HDR：头部是文本，空行后紧跟 "-Y <h> +X <w>" 分辨率行。
+    const QList<QByteArray> lines = head.split('\n');
+    bool afterBlank = false;
+    for (const QByteArray &raw : lines) {
+        const QByteArray line = raw.trimmed();
+        if (!afterBlank) {
+            if (line.isEmpty()) {
+                afterBlank = true;
+            }
+            continue;
+        }
+        const QList<QByteArray> parts = line.simplified().split(' ');
+        if (parts.size() != 4) {
+            continue;
+        }
+        if ((parts[0] != "-Y" && parts[0] != "+Y")
+            || (parts[2] != "+X" && parts[2] != "-X")) {
+            continue;
+        }
+        bool okH = false, okW = false;
+        const int h = parts[1].toInt(&okH);
+        const int w = parts[3].toInt(&okW);
+        if (okH && okW && w > 0 && h > 0) {
+            *widthOut = w;
+            *heightOut = h;
+            return true;
+        }
+        return false;
+    }
+    return false;
 }
 
 // ---------------------------------------------------------------------------
