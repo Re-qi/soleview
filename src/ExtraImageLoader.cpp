@@ -10,6 +10,7 @@
 
 #include <QBuffer>
 #include <QByteArray>
+#include <QColorSpace>
 #include <QCoreApplication>
 #include <QFile>
 #include <QFileInfo>
@@ -2085,6 +2086,79 @@ bool hasJxlAnimationFast(const QString &path)
     return false;
 }
 
+// JXL 颜色描述回填（BUG-20261129-08 / #54）。
+// 解码器固定按 RGBA8888 出图，像素值处在文件声明的颜色空间里（P3 之类）；
+// 不标注 QImage::colorSpace 时 DisplayFrame::prepare 会当 sRGB 上屏 → 欠饱和。
+// nclx 编码字段只在能无损对上 Qt 预置空间时才认：BT.2020/PQ 这类交给内嵌 ICC，
+// 没有 ICC 就保持无标注（宁可不转换，也不拿错空间去映射，与 HeifLoader 同口径）。
+QColorSpace colorSpaceFromJxlEncoding(const JxlColorEncoding &enc)
+{
+    if (enc.color_space != JXL_COLOR_SPACE_RGB) {
+        return QColorSpace();
+    }
+    QColorSpace::TransferFunction trc = QColorSpace::TransferFunction::SRgb;
+    float gamma = 0.0f;
+    switch (enc.transfer_function) {
+    case JXL_TRANSFER_FUNCTION_LINEAR: trc = QColorSpace::TransferFunction::Linear; break;
+    case JXL_TRANSFER_FUNCTION_SRGB:   trc = QColorSpace::TransferFunction::SRgb;   break;
+    // 709 传输曲线与 sRGB 在 8bit 显示口径上按同一支处理（HeifLoader 的 nclx 口径相同）
+    case JXL_TRANSFER_FUNCTION_709:    trc = QColorSpace::TransferFunction::SRgb;   break;
+    case JXL_TRANSFER_FUNCTION_PQ:     trc = QColorSpace::TransferFunction::St2084; break;
+    case JXL_TRANSFER_FUNCTION_HLG:    trc = QColorSpace::TransferFunction::Hlg;    break;
+    case JXL_TRANSFER_FUNCTION_GAMMA:
+        trc = QColorSpace::TransferFunction::Gamma;
+        gamma = float(enc.gamma);
+        break;
+    case JXL_TRANSFER_FUNCTION_DCI:
+        trc = QColorSpace::TransferFunction::Gamma;
+        gamma = 2.6f;
+        break;
+    default:
+        return QColorSpace();
+    }
+    switch (enc.primaries) {
+    case JXL_PRIMARIES_SRGB:
+        return QColorSpace(QColorSpace::Primaries::SRgb, trc, gamma);
+    case JXL_PRIMARIES_P3:   // SMPTE EG 432-1 = Display P3（D65 白点）
+        return QColorSpace(QColorSpace::Primaries::DciP3D65, trc, gamma);
+    case JXL_PRIMARIES_2100:
+        return QColorSpace(QColorSpace::Primaries::Bt2020, trc, gamma);
+    case JXL_PRIMARIES_CUSTOM:
+        return QColorSpace(QPointF(qreal(enc.white_point_xy[0]), qreal(enc.white_point_xy[1])),
+                           QPointF(qreal(enc.primaries_red_xy[0]), qreal(enc.primaries_red_xy[1])),
+                           QPointF(qreal(enc.primaries_green_xy[0]), qreal(enc.primaries_green_xy[1])),
+                           QPointF(qreal(enc.primaries_blue_xy[0]), qreal(enc.primaries_blue_xy[1])),
+                           trc, gamma);
+    default:
+        return QColorSpace();
+    }
+}
+
+// 取一帧（或整个序列）共用的颜色描述：先内嵌 ICC，再退回 nclx 编码字段。
+// 只在 JXL_DEC_BASIC_INFO 之后调用——那之前解码器还没有颜色头信息。
+QColorSpace jxlFrameColorSpace(JxlDecoder *dec)
+{
+    size_t iccSize = 0;
+    if (JxlDecoderGetICCProfileSize(dec, JXL_COLOR_PROFILE_TARGET_DATA, &iccSize) == JXL_DEC_SUCCESS
+        && iccSize > 0 && iccSize <= 4u * 1024u * 1024u) {
+        QByteArray icc(int(iccSize), Qt::Uninitialized);
+        if (JxlDecoderGetColorAsICCProfile(dec, JXL_COLOR_PROFILE_TARGET_DATA,
+                                           reinterpret_cast<uint8_t *>(icc.data()), iccSize)
+            == JXL_DEC_SUCCESS) {
+            const QColorSpace cs = QColorSpace::fromIccProfile(icc);
+            if (cs.isValid()) {
+                return cs;
+            }
+        }
+    }
+    JxlColorEncoding enc{};
+    if (JxlDecoderGetColorAsEncodedProfile(dec, JXL_COLOR_PROFILE_TARGET_DATA, &enc)
+        == JXL_DEC_SUCCESS) {
+        return colorSpaceFromJxlEncoding(enc);
+    }
+    return QColorSpace();
+}
+
 bool decodeJxlFrames(const QByteArray &data, bool onlyFirst, QVector<QImage> &frames,
                      QVector<int> &delaysMs, QString *errOut, LoadErrorCategory *catOut)
 {
@@ -2097,7 +2171,9 @@ bool decodeJxlFrames(const QByteArray &data, bool onlyFirst, QVector<QImage> &fr
         return false;
     }
     if (JxlDecoderSetParallelRunner(dec.get(), JxlThreadParallelRunner, runner.get()) != JXL_DEC_SUCCESS
-        || JxlDecoderSubscribeEvents(dec.get(), JXL_DEC_BASIC_INFO | JXL_DEC_FRAME | JXL_DEC_FULL_IMAGE) != JXL_DEC_SUCCESS) {
+        || JxlDecoderSubscribeEvents(dec.get(), JXL_DEC_BASIC_INFO | JXL_DEC_COLOR_ENCODING
+                                                  | JXL_DEC_FRAME | JXL_DEC_FULL_IMAGE)
+               != JXL_DEC_SUCCESS) {
         setFail(QStringLiteral("jxl subscribe failed"), LoadErrorCategory::Corrupt, errOut, catOut);
         return false;
     }
@@ -2110,6 +2186,7 @@ bool decodeJxlFrames(const QByteArray &data, bool onlyFirst, QVector<QImage> &fr
     QByteArray buf;
     int curDelayMs = 100;
     quint64 totalBytes = 0;
+    QColorSpace frameCs;   // 颜色描述整份文件共用，BASIC_INFO 之后取一次
 
     for (;;) {
         const JxlDecoderStatus status = JxlDecoderProcessInput(dec.get());
@@ -2127,6 +2204,10 @@ bool decodeJxlFrames(const QByteArray &data, bool onlyFirst, QVector<QImage> &fr
                 setFail(QStringLiteral("jxl invalid basic info"), LoadErrorCategory::Corrupt, errOut, catOut);
                 return false;
             }
+            frameCs = jxlFrameColorSpace(dec.get());
+        } else if (status == JXL_DEC_COLOR_ENCODING) {
+            // 颜色头在 BASIC_INFO 之后才完整；ICC/编码字段都只有这之后才读得到。
+            frameCs = jxlFrameColorSpace(dec.get());
         } else if (status == JXL_DEC_FRAME) {
             JxlFrameHeader fh{};
             if (info.have_animation && JxlDecoderGetFrameHeader(dec.get(), &fh) == JXL_DEC_SUCCESS
@@ -2153,6 +2234,10 @@ bool decodeJxlFrames(const QByteArray &data, bool onlyFirst, QVector<QImage> &fr
                          int(info.xsize), int(info.ysize),
                          int(info.xsize) * 4, QImage::Format_RGBA8888);
             QImage copy = frame.copy();
+            // 颜色描述跟着像素走：只补缺失，不覆盖解码器已经给出的标注。
+            if (frameCs.isValid() && !copy.colorSpace().isValid()) {
+                copy.setColorSpace(frameCs);
+            }
             totalBytes += quint64(copy.sizeInBytes());
             if (totalBytes > kMaxAnimTotalBytes) break;
             frames.append(std::move(copy));

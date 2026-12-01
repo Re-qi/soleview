@@ -238,6 +238,8 @@ target_link_libraries(soleview PRIVATE
     ole32
     shell32
     uuid
+    # 主窗口断开 IME（BUG-20261129-09 / #55）：ImmAssociateContext 在 imm32
+    imm32
 )
 
 soleview_reset_integrity_label(soleview)
@@ -520,6 +522,16 @@ if(BUILD_TESTING)
     add_test(NAME migration.pure COMMAND soleview-migration-test)
     soleview_reset_integrity_label(soleview-migration-test)
 
+    # BUG-20261129-03（#49）：便携包标记与配置归属判定（纯函数，不碰真实 AppData）。
+    add_executable(soleview-portable-config-test
+        tests/unit/portable_config_test.cpp
+        src/Config.cpp
+        src/DockLayout.cpp)
+    target_include_directories(soleview-portable-config-test PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR}/shared)
+    target_link_libraries(soleview-portable-config-test PRIVATE Qt6::Gui)
+    add_test(NAME portable-config.pure COMMAND soleview-portable-config-test)
+    soleview_reset_integrity_label(soleview-portable-config-test)
+
     # DOCK-2 底栏三档样式：映射回落 + 宽/窄档几何与轨道档位（离屏控件实测）。
     add_executable(soleview-dockstyle-test
         tests/unit/dock_style_test.cpp
@@ -764,6 +776,46 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME heif-icc.pure COMMAND soleview-heif-icc-test)
     soleview_reset_integrity_label(soleview-heif-icc-test)
+    # BUG-20261129-08：JXL 解码回填颜色描述（内嵌 ICC 优先，nclx 兜底）。
+    # 样本是 64×64 的 Display P3 JXL/PNG 与无 ICC 的 sRGB JXL（tests/fixtures/jxl），共 1 KB。
+    # 解码器只有全量一条链路，把 ExtraImageLoader 需要的最小依赖一起带上。
+    add_executable(soleview-jxl-icc-test
+        tests/unit/jxl_icc_test.cpp
+        src/ExtraImageLoader.cpp
+        src/HeifLoader.cpp
+        src/HdrPreview.cpp
+        src/HdrExrDecode.cpp
+        src/DisplayFrame.cpp
+        src/ToneMap.cpp
+        src/PsdLoader.cpp
+        src/SvgLoader.cpp
+        src/RawImageLoader.cpp
+        src/ZipArchive.cpp)
+    target_include_directories(soleview-jxl-icc-test PRIVATE src third_party/psd_sdk ${CMAKE_CURRENT_SOURCE_DIR}/shared)
+    target_compile_definitions(soleview-jxl-icc-test PRIVATE
+        SOLEVIEW_JXL_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/jxl")
+    target_link_libraries(soleview-jxl-icc-test PRIVATE Qt6::Widgets Qt6::Svg Psd)
+    if(WIN32)
+        target_link_libraries(soleview-jxl-icc-test PRIVATE windowscodecs gdiplus)
+    endif()
+    if(LIBHEIF_FOUND)
+        target_link_libraries(soleview-jxl-icc-test PRIVATE PkgConfig::LIBHEIF)
+        target_compile_definitions(soleview-jxl-icc-test PRIVATE HAS_LIBHEIF=1)
+    endif()
+    if(LIBOPENJP2_FOUND)
+        target_link_libraries(soleview-jxl-icc-test PRIVATE PkgConfig::LIBOPENJP2)
+        target_compile_definitions(soleview-jxl-icc-test PRIVATE HAS_LIBOPENJP2=1)
+    endif()
+    if(LIBJXL_FOUND)
+        target_link_libraries(soleview-jxl-icc-test PRIVATE PkgConfig::LIBJXL)
+        target_compile_definitions(soleview-jxl-icc-test PRIVATE HAS_LIBJXL=1)
+    endif()
+    if(OPENEXR_FOUND)
+        target_link_libraries(soleview-jxl-icc-test PRIVATE PkgConfig::OPENEXR)
+        target_compile_definitions(soleview-jxl-icc-test PRIVATE HAS_OPENEXR=1)
+    endif()
+    add_test(NAME jxl-icc.pure COMMAND soleview-jxl-icc-test)
+    soleview_reset_integrity_label(soleview-jxl-icc-test)
     # ImageCache 行为测试（issue #39）：缓存失效 / 旧结果丢弃 / 异步交付 / 淘汰边界。
     # 离屏事件循环驱动，不起真实窗口；素材运行时生成到 QTemporaryDir。
     add_executable(soleview-imagecache-test
