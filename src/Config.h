@@ -105,6 +105,7 @@ public:
     // S1.5 视口档解码（方案 §5.2）：顺序翻页先按视口尺寸出帧、放大/停手再升全分辨率。
     // 键 config/decode/viewport_scaled；置 false 回退「每张都解全量」的旧行为。
     bool decodeViewportScaled() const;
+    bool gpuCanvas() const;
 
     // 图像处理
     QString interpolation() const;     // "bilinear" | "bicubic" | "lanczos"（默认 "bicubic"）

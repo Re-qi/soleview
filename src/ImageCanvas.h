@@ -19,6 +19,7 @@ class QGraphicsPixmapItem;
 class QGraphicsRectItem;
 class PyramidEngine;
 class TiledImageItem;
+class RhiCanvas;
 class QLabel;
 class QVariantAnimation;
 class QWheelEvent;
@@ -32,6 +33,9 @@ class ImageCanvas : public QGraphicsView
     Q_OBJECT
 public:
     explicit ImageCanvas(QWidget *parent = nullptr);
+#ifdef Q_OS_WIN
+    void enableGpuCanvas();
+#endif
 
     // fitAfter=false 时不做适配，只装图（调用方随后自行 fit/setZoomMode），
     // 用于消除「setPixmap 内部 fit 一次 + setZoomMode 又 fit 一次」的双重计算。
@@ -171,6 +175,7 @@ public:
     void setLogoVisible(bool on);
 
 signals:
+    void gpuCanvasFailed(const QString &reason);
     // 任何缩放来源（滚轮/按钮/适配模式）变更后发出，供控制栏滑条与浮标联动
     void zoomChanged(qreal zoom);
     // 画布两侧 40px 箭头带内「点击」（位移 <3px、按压 <300ms）翻页：
@@ -217,6 +222,11 @@ protected:
     void scrollContentsBy(int dx, int dy) override;
 
 private:
+#ifdef Q_OS_WIN
+    bool syncGpuCanvas();
+    RhiCanvas *m_rhiCanvas = nullptr;
+    bool m_gpuAnimationFrame = false;
+#endif
     // 把场景点重新对回指定的视口点（用于边距/缩放变化后还原缩放锚点）
     void keepScenePointAt(const QPointF &scenePt, const QPoint &viewportPt);
     void applyZoomAtInternal(qreal zoom, const QPoint &anchorViewportPt, bool deferSampling);

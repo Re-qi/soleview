@@ -68,7 +68,7 @@ class MainWindow : public QMainWindow
 {
     Q_OBJECT
 public:
-    explicit MainWindow(QWidget *parent = nullptr);
+    explicit MainWindow(QWidget *parent = nullptr, bool gpuCanvas = false);
     ~MainWindow() override;
 
     void openFile(const QString &path, bool transient = false);
