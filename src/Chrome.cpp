@@ -1,6 +1,8 @@
 #include "Chrome.h"
 #include "Config.h"
 #include "DockLayout.h"
+#include "LanguageRuntime.h"
+#include "UiFont.h"
 #include "UiStyle.h"
 #include "AppIcon.h"
 #include "HudShell.h"
@@ -48,12 +50,12 @@ namespace {
 
 enum class CaptionGlyph { Minimize, Maximize, Restore, Close };
 
+// 铬件统一字体（#57）：族栈按界面语言选，拉丁仍走 Segoe UI，CJK 显式点名
+// 简中 / 繁中 / 日文字体，不再把中文字形交给系统回退（详见 UiFont.h 说明）。
 QFont uiFont(int pixelSize, int weight = QFont::Normal)
 {
-    QFont f(QStringLiteral("Segoe UI"));
-    f.setPixelSize(pixelSize);
-    f.setWeight(static_cast<QFont::Weight>(weight));
-    return f;
+    return UiFont::font(pixelSize, static_cast<QFont::Weight>(weight),
+                        LangRuntime::Manager::instance().effectiveCode());
 }
 
 // 顶栏/底岛功能图标统一走 AppIcon（图标派单 2026-11-18）。
@@ -557,6 +559,12 @@ void TooltipHint::reveal()
 // ===========================================================================
 // 皮肤贴图兼容接口（旧布局代码仍可能引用）
 // ===========================================================================
+
+// 当前界面语言的铬件字体族栈（#57 取证用：验收探针与单测都看这一份）。
+QStringList uiFontFamilies()
+{
+    return UiFont::familiesFor(LangRuntime::Manager::instance().effectiveCode());
+}
 
 QString skinDir()
 {
