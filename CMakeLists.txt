@@ -94,8 +94,10 @@ add_executable(soleview WIN32
     src/ImageProbe.cpp
     src/ImageProbe.h
     src/MappedFile.h
+    src/PathNormalize.cpp
     src/DirectoryLoader.cpp
     src/DirectoryLoader.h
+    src/PathNormalize.h
     src/RawJpgGroup.cpp
     src/RawJpgGroup.h
     src/ImageEffects.cpp
@@ -568,6 +570,7 @@ if(BUILD_TESTING)
 
     add_executable(soleview-rotate-lossless-test
         tests/unit/rotate_lossless_test.cpp
+        src/PathNormalize.cpp
         src/DirectoryLoader.cpp
         src/ArchiveStore.cpp
         src/ZipArchive.cpp
@@ -641,6 +644,7 @@ if(BUILD_TESTING)
 
     add_executable(soleview-formats-test
         tests/unit/extra_formats_test.cpp
+        src/PathNormalize.cpp
         src/DirectoryLoader.cpp
         src/ArchiveStore.cpp
         src/ZipArchive.cpp
@@ -696,6 +700,7 @@ if(BUILD_TESTING)
     add_executable(soleview-display-frame-test
         tests/unit/display_frame_test.cpp
         src/DisplayFrame.cpp
+        src/PathNormalize.cpp
         src/DirectoryLoader.cpp
         src/ArchiveStore.cpp
         src/ZipArchive.cpp
@@ -747,6 +752,62 @@ if(BUILD_TESTING)
     add_test(NAME display-frame.pure COMMAND soleview-display-frame-test)
     soleview_enable_rar(soleview-display-frame-test)
 
+    # #48 短路径索引：PathNormalize 纯函数 + 真目录 8.3 短路径建索引回归。
+    # 与 display-frame 共用同一套源码（DirectoryLoader 的依赖链一致），素材运行时
+    # 生成到 QTemporaryDir，用完即删。
+    add_executable(soleview-shortpath-test
+        tests/unit/path_normalize_test.cpp
+        src/PathNormalize.cpp
+        src/DisplayFrame.cpp
+        src/DirectoryLoader.cpp
+        src/ArchiveStore.cpp
+        src/ZipArchive.cpp
+        src/PsdLoader.cpp
+        src/SvgLoader.cpp
+        src/RawImageLoader.cpp
+        src/HeifLoader.cpp
+        src/ExtraImageLoader.cpp
+        src/HdrPreview.cpp
+        src/HdrExrDecode.cpp
+        src/FrameNavigator.cpp
+        src/RawJpgGroup.cpp
+        src/RotateLossless.cpp
+        src/ToneMap.cpp
+        src/Config.cpp
+        src/DockLayout.cpp
+    )
+    target_include_directories(soleview-shortpath-test PRIVATE src third_party/psd_sdk ${CMAKE_CURRENT_SOURCE_DIR}/shared)
+    target_link_libraries(soleview-shortpath-test PRIVATE Qt6::Widgets Qt6::Svg Psd)
+    if(WIN32)
+        target_link_libraries(soleview-shortpath-test PRIVATE windowscodecs gdiplus)
+    endif()
+    if(LIBRAW_FOUND)
+        target_link_libraries(soleview-shortpath-test PRIVATE PkgConfig::LIBRAW)
+        target_compile_definitions(soleview-shortpath-test PRIVATE HAS_LIBRAW=1)
+    endif()
+    if(LIBHEIF_FOUND)
+        target_link_libraries(soleview-shortpath-test PRIVATE PkgConfig::LIBHEIF)
+        target_compile_definitions(soleview-shortpath-test PRIVATE HAS_LIBHEIF=1)
+    endif()
+    if(LIBWEBPDEMUX_FOUND)
+        target_link_libraries(soleview-shortpath-test PRIVATE PkgConfig::LIBWEBPDEMUX)
+        target_compile_definitions(soleview-shortpath-test PRIVATE HAS_LIBWEBPDEMUX=1)
+    endif()
+    if(LIBOPENJP2_FOUND)
+        target_link_libraries(soleview-shortpath-test PRIVATE PkgConfig::LIBOPENJP2)
+        target_compile_definitions(soleview-shortpath-test PRIVATE HAS_LIBOPENJP2=1)
+    endif()
+    if(LIBJXL_FOUND)
+        target_link_libraries(soleview-shortpath-test PRIVATE PkgConfig::LIBJXL)
+        target_compile_definitions(soleview-shortpath-test PRIVATE HAS_LIBJXL=1)
+    endif()
+    if(OPENEXR_FOUND)
+        target_link_libraries(soleview-shortpath-test PRIVATE PkgConfig::OPENEXR)
+        target_compile_definitions(soleview-shortpath-test PRIVATE HAS_OPENEXR=1)
+    endif()
+    add_test(NAME shortpath.pure COMMAND soleview-shortpath-test)
+    soleview_enable_rar(soleview-shortpath-test)
+
     # BUG-20261129-01：HEIC/AVIF 的 ICC 回填 + HEIF 路径识别（后缀与 ftyp 头）。
     # 样本是 64×64 的 Display P3 HEIC/AVIF（tests/fixtures/heif），只有几 KB。
     add_executable(soleview-heif-icc-test
@@ -775,6 +836,7 @@ if(BUILD_TESTING)
         src/DecodeService.cpp
         src/MemoryBudgetLedger.cpp
         src/DisplayFrame.cpp
+        src/PathNormalize.cpp
         src/DirectoryLoader.cpp
         src/ArchiveStore.cpp
         src/ZipArchive.cpp
@@ -839,6 +901,7 @@ if(BUILD_TESTING)
     add_executable(soleview-display-bench
         tests/bench/display_bench.cpp
         src/DisplayFrame.cpp
+        src/PathNormalize.cpp
         src/DirectoryLoader.cpp
         src/ArchiveStore.cpp
         src/ZipArchive.cpp

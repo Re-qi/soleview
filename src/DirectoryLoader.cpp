@@ -5,6 +5,7 @@
 #include "Config.h"
 #include "ExtraImageLoader.h"
 #include "PerfProbe.h"
+#include "PathNormalize.h"
 #include "PsdLoader.h"
 #include "RawImageLoader.h"
 #include "SvgLoader.h"
@@ -119,6 +120,36 @@ QStringList archiveImageExts()
         }
     }
     return out;
+}
+
+// 锚点在清单里的下标（#48）。目录扫描给出的永远是磁盘上的长名，而锚点可能来自
+// 8.3 短路径（旧快捷方式、COM/脚本调用）或盘符/文件名大小写不同的串：
+//   ① 先逐字找（绝大多数情况一次命中，不打系统调用）；
+//   ② 再大小写不敏感找（用户手打盘符小写最常见）；
+//   ③ 最后按长路径归一后的键找（短名跨目录段不同，前两步都救不回来）。
+int indexOfAnchor(const QStringList &files, const QString &path)
+{
+    if (path.isEmpty()) {
+        return -1;
+    }
+    const int exact = files.indexOf(path);
+    if (exact >= 0) {
+        return exact;
+    }
+    const int folded = files.indexOf(path, 0, Qt::CaseInsensitive);
+    if (folded >= 0) {
+        return folded;
+    }
+    const QString key = PathNormalize::pathKey(path);
+    if (key.isEmpty()) {
+        return -1;
+    }
+    for (int i = 0; i < files.size(); ++i) {
+        if (PathNormalize::pathKey(files.at(i)) == key) {
+            return i;
+        }
+    }
+    return -1;
 }
 
 }   // namespace
@@ -268,7 +299,10 @@ DirectoryLoader::Index DirectoryLoader::buildIndex(const QString &filePath, int 
                                                    bool sortDesc, bool skipRawWhenJpg,
                                                    bool groupRawJpg, bool showRaw)
 {
-    const QFileInfo fi(filePath);
+    // #48：8.3 短路径（`LONGNA~1.PNG`）先还原成长名再进扫描——目录枚举拿到的
+    // 永远是长名，两边不同形就 indexOf == -1，页位被 qBound 夹成首张。
+    const QString longPath = PathNormalize::toLongPath(filePath);
+    const QFileInfo fi(longPath);
     if (!fi.exists()) {
         return Index{};
     }
@@ -285,7 +319,9 @@ DirectoryLoader::Index DirectoryLoader::buildIndexDir(const QString &dirPath,
                                                       bool groupRawJpg, bool showRaw)
 {
     Index out;
-    const QFileInfo anchorInfo(anchorPath);
+    // 锚点同样先还原长名：本入口的调用方可能是「外部删除后重扫」传入的旧路径，
+    // 也可能是短路径打开留下的短名（#48）。
+    const QFileInfo anchorInfo(PathNormalize::toLongPath(anchorPath));
     out.found = !anchorPath.isEmpty() && anchorInfo.exists();
     const QDir dir(dirPath);
     if (!dir.exists()) {
@@ -387,7 +423,7 @@ DirectoryLoader::Index DirectoryLoader::buildIndexDir(const QString &dirPath,
             e.grouped = false;
             out.entries << e;
         }
-        out.anchor = canonical.isEmpty() ? -1 : out.files.indexOf(canonical);
+        out.anchor = indexOfAnchor(out.files, canonical);
     }
     out.scanMs = scanClock.elapsed();
     return out;
