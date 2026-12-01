@@ -729,6 +729,68 @@ int main(int argc, char **argv)
         }
     }
 
+    // —— 用例 20：畸形 TIFF（photometric=RGB 但 spp=1）不得走 stride 采样 ——
+    // QA2 复核发现的非阻断健壮性缺口：旧 parse 只验 spp∈1..8 与 photo∈{1,2}，
+    // photo=2+spp=1 会让 sampleAt(0/1/2) 越过单样本缓冲读出垃圾像素。
+    // 这里拼一个最小畸形文件，守卫应把它交回 QImageReader，快帧车道不出图。
+    {
+        const int w = 64, h = 32;
+        QByteArray bytes;
+        auto w16 = [&](quint16 v) {
+            bytes.append(char(v & 0xff));
+            bytes.append(char((v >> 8) & 0xff));
+        };
+        auto w32 = [&](quint32 v) {
+            for (int k = 0; k < 4; ++k) bytes.append(char((v >> (8 * k)) & 0xff));
+        };
+        bytes.append("II", 2);
+        w16(42);
+        w32(8);
+        constexpr int kEntries = 10;
+        w16(kEntries);
+        const quint32 dataOff = 8 + 2 + kEntries * 12 + 4;
+        const quint32 pixelBytes = quint32(w * h);
+        struct Tag { quint16 tag, type; quint32 count, value; };
+        const Tag tags[kEntries] = {
+            { 256, 3, 1, quint32(w) }, { 257, 3, 1, quint32(h) },
+            { 258, 3, 1, 8 },          { 259, 3, 1, 1 },           // compression=RAW
+            { 262, 3, 1, 2 },          { 273, 4, 1, dataOff },     // photometric=RGB
+            { 277, 3, 1, 1 },          { 278, 4, 1, quint32(h) },  // 畸形：spp=1
+            { 279, 4, 1, pixelBytes }, { 284, 3, 1, 1 }
+        };
+        for (const Tag &tag : tags) {
+            w16(tag.tag); w16(tag.type); w32(tag.count); w32(tag.value);
+        }
+        w32(0);
+        bytes.append(QByteArray(int(pixelBytes), char(0x80)));
+
+        const QString p = tmp.filePath(QStringLiteral("malformed_rgb_spp1.tif"));
+        QFile out(p);
+        CHECK_MSG(out.open(QIODevice::WriteOnly), "无法写入畸形 TIFF");
+        CHECK(out.write(bytes) == bytes.size());
+        out.close();
+
+        ImageCache cache;
+        cache.setPreviewModeLive(true, true);
+        QImage preview;
+        bool settled = false;
+        QObject::connect(&cache, &ImageCache::previewReady, &cache,
+                         [&](const QString &path, const QImage &img) {
+                             if (path == p) preview = img;
+                         });
+        auto markSettled = [&](const QString &path) {
+            if (path == p) settled = true;
+        };
+        QObject::connect(&cache, &ImageCache::fullReady, &cache,
+                         [&](const QString &path, const QImage &, bool) { markSettled(path); });
+        QObject::connect(&cache, &ImageCache::loadFailed, &cache,
+                         [&](const QString &path, const QString &, LoadErrorCategory) { markSettled(path); });
+        cache.requestFull(p, QSize(80, 60), true, true);
+        CHECK_MSG(waitUntil(cache, [&]() { return settled && cache.isIdle(); }),
+                  "等待畸形 TIFF 解码结束超时");
+        CHECK(preview.isNull());   // 守卫拦下后没有 stride 快帧，更没有垃圾像素
+    }
+
     BootPreloader::reset();
 
     if (g_failures == 0) {
