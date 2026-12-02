@@ -21,7 +21,7 @@ class QJsonObject;
 namespace TileStore {
 
 constexpr int kTileSize = 256;
-constexpr int kMaxLevels = 4;   // L0 全分辨率 + 3 级 2×2 降采样
+constexpr int kMaxLevels = 6;   // L0 + 5 级 2×2 降采样（最小边缩到 ~350px 停）
 
 struct Key
 {

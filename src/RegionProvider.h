@@ -29,9 +29,25 @@ QSize probeSize(const QString &path);
 // src 是源图尺寸，viewport 是当前视口（用于判断降采样是否真有意义）。
 bool wantsOverview(const QSize &src, const QSize &viewport);
 
+// #25 K2b：行带接收器。RegionProvider 只负责「解一行、攒一带、交出去」，
+// 不认识 TileStore；降采样与落盘由 TileBuilder 实现。
+class TileSink
+{
+public:
+    virtual ~TileSink() = default;
+    // level=0 时 argb 是 width×bandRows 的 ARGB32 行带（紧密排列，无 padding）。
+    virtual void onBandReady(int level, int bandRows, const uchar *argb, int width) = 0;
+    // 每交完一带查一次；true 表示立即停止解码并清理。
+    virtual bool isCancelled() const = 0;
+};
+
 // 按 maxSize 约束读出一张全览。失败返回空图，调用方静默回退全量解码。
 // 峰值内存：一条扫描线 + 目标图。不读整图，不分配整图。
-QImage readOverview(const QString &path, const QSize &maxSize, QString *errOut = nullptr);
+// sink != nullptr 时，同一遍 inflate 里额外把每个源行写进 256 行行带并整带交出
+// （只多一块 width×256×4 的缓冲），用于流式建瓦片；全览输出行为不变。
+// 取消返回空图且 errOut="cancelled"。
+QImage readOverview(const QString &path, const QSize &maxSize,
+                    TileSink *sink = nullptr, QString *errOut = nullptr);
 
 // —— #25 阶段二（第一刀 PNG）专用 ——
 

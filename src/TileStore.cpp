@@ -242,26 +242,28 @@ bool writeTile(const Key &key, int level, int tx, int ty, const QImage &rgb,
         ds << quint8(3) << quint8(1);           // channels=RGB, codec=deflate
         ds << quint32(raw.size()) << quint32(crc);
     }
-    payload.append(qCompress(raw, 3));
+    payload.append(qCompress(raw, 1));   // 1 级：4500 块时 3 级 deflate 是建层主耗时
 
     const QString path = tilePath(key, level, tx, ty);
     if (!ensureDir(QFileInfo(path).path(), err)) {
         return false;
     }
-    QSaveFile f(path);
+    // 瓦片不走 QSaveFile：半成品目录由 manifest.complete 兜底，逐块 rename 只会
+    // 让 4500 次写盘翻倍（实测是建层主耗时之一）。
+    QFile f(path);
     if (!f.open(QIODevice::WriteOnly)) {
         if (err) {
             *err = QStringLiteral("无法写入瓦片: %1").arg(f.errorString());
         }
         return false;
     }
-    f.write(payload);
-    if (!f.commit()) {
+    if (f.write(payload) != payload.size()) {
         if (err) {
-            *err = QStringLiteral("提交瓦片失败: %1").arg(f.errorString());
+            *err = QStringLiteral("瓦片写入不完整");
         }
         return false;
     }
+    f.close();
     return true;
 }
 

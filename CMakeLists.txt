@@ -105,6 +105,9 @@ add_executable(soleview WIN32
     # #25 阶段二 D1：磁盘瓦片金字塔存储（第一刀仅 PNG 生产者使用）
     src/TileStore.cpp
     src/TileStore.h
+    # #25 K2b：PNG 流式建层（一遍 inflate 同时出全览与多级瓦片）
+    src/TileBuilder.cpp
+    src/TileBuilder.h
     # S3a 原生分块 TIFF 瓦片引擎（Refs #60）：libtiff 客户端读取 + 独立瓦片项
     src/PyramidEngine.cpp
     src/PyramidEngine.h
@@ -586,6 +589,24 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME pngfacts.pure COMMAND soleview-pngfacts-test)
     soleview_reset_integrity_label(soleview-pngfacts-test)
+
+    # #25 K2b：流式建层端到端（小图），依赖 RegionProvider + TileStore + 账本。
+    add_executable(soleview-tilebuild-test
+        tests/unit/tile_builder_test.cpp
+        src/TileBuilder.cpp
+        src/TileStore.cpp
+        src/RegionProvider.cpp
+        src/MemoryBudgetLedger.cpp
+        src/DecodeService.cpp)
+    target_include_directories(soleview-tilebuild-test PRIVATE src)
+    target_link_libraries(soleview-tilebuild-test PRIVATE Qt6::Gui Qt6::Concurrent Qt6::Network)
+    if(LIBPNG_FOUND)
+        target_include_directories(soleview-tilebuild-test PRIVATE ${LIBPNG_INCLUDE_DIRS})
+        target_compile_definitions(soleview-tilebuild-test PRIVATE ${SOLEVIEW_PNG_DEFS})
+        target_link_libraries(soleview-tilebuild-test PRIVATE ${SOLEVIEW_PNG_LIBS})
+    endif()
+    add_test(NAME tilebuild.pure COMMAND soleview-tilebuild-test)
+    soleview_reset_integrity_label(soleview-tilebuild-test)
 
     # #25 D1：TileStore 纯文件系统语义（键/目录/manifest/瓦片 CRC/LRU/版本清理），
     # 使用 QTemporaryDir 覆盖缓存根，不碰真实 %LOCALAPPDATA%。

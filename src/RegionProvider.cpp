@@ -69,7 +69,8 @@ void pngErrorCallback(png_structp png, png_const_charp msg)
     png_longjmp(png, 1);
 }
 
-QImage readPngOverview(const QString &path, const QSize &maxSize, QString *errOut)
+QImage readPngOverview(const QString &path, const QSize &maxSize,
+                       RegionProvider::TileSink *sink, QString *errOut)
 {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) {
@@ -166,11 +167,41 @@ QImage readPngOverview(const QString &path, const QSize &maxSize, QString *errOu
     }
 
     std::vector<uchar> row(static_cast<size_t>(rowBytes));
+    // #25 K2b：流式建层用的 ARGB 行带（仅 sink 非空时分配）。
+    std::vector<QRgb> band;
+    int bandRows = 0;
+    if (sink) {
+        band.resize(size_t(width) * size_t(256));
+    }
+    auto flushBand = [&](int rows) -> bool {
+        if (!sink || rows <= 0) {
+            return true;
+        }
+        sink->onBandReady(0, rows, reinterpret_cast<const uchar *>(band.data()),
+                          int(width));
+        return !sink->isCancelled();
+    };
     const qint64 srcH = qint64(height);
     const int outH = target.height();
     int outRow = 0;
     for (png_uint_32 y = 0; y < height; ++y) {
         png_read_row(png, row.data(), nullptr);
+        if (sink) {
+            QRgb *dst = band.data() + size_t(bandRows) * size_t(width);
+            for (png_uint_32 x = 0; x < width; ++x) {
+                const uchar *p = row.data() + size_t(x) * size_t(channels);
+                dst[x] = (channels >= 3) ? qRgb(p[0], p[1], p[2])
+                                         : qRgb(p[0], p[0], p[0]);
+            }
+            if (++bandRows == 256) {
+                if (!flushBand(bandRows)) {
+                    png_destroy_read_struct(&png, &info, nullptr);
+                    if (errOut) *errOut = QStringLiteral("cancelled");
+                    return QImage();
+                }
+                bandRows = 0;
+            }
+        }
         // 每个目标行只认第一条命中的源行，保证 outRow 单调推进、不重复写
         if (outRow < outH && qint64(y) == qint64(outRow) * srcH / qint64(outH)) {
             QRgb *line = reinterpret_cast<QRgb *>(out.scanLine(outRow));
@@ -181,6 +212,13 @@ QImage readPngOverview(const QString &path, const QSize &maxSize, QString *errOu
                 line[x] = (channels >= 3) ? qRgb(p[0], p[1], p[2]) : qRgb(p[0], p[0], p[0]);
             }
             ++outRow;
+        }
+    }
+    if (sink && bandRows > 0) {
+        if (!flushBand(bandRows)) {
+            png_destroy_read_struct(&png, &info, nullptr);
+            if (errOut) *errOut = QStringLiteral("cancelled");
+            return QImage();
         }
     }
     png_read_end(png, nullptr);
@@ -352,7 +390,8 @@ bool wantsOverview(const QSize &src, const QSize &viewport)
     return true;   // 视口未知按大图处理
 }
 
-QImage readOverview(const QString &path, const QSize &maxSize, QString *errOut)
+QImage readOverview(const QString &path, const QSize &maxSize,
+                    TileSink *sink, QString *errOut)
 {
     if (errOut) {
         errOut->clear();
@@ -362,10 +401,11 @@ QImage readOverview(const QString &path, const QSize &maxSize, QString *errOut)
         if (errOut) *errOut = QStringLiteral("not png");
         return QImage();
     }
-    return readPngOverview(path, maxSize, errOut);
+    return readPngOverview(path, maxSize, sink, errOut);
 #else
     Q_UNUSED(path);
     Q_UNUSED(maxSize);
+    Q_UNUSED(sink);
     if (errOut) *errOut = QStringLiteral("libpng not compiled in");
     return QImage();
 #endif
