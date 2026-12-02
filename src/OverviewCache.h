@@ -42,6 +42,9 @@ bool store(const QString &path, const QImage &level, const QSize &sourceSize);
 // 总量超预算时按最久未访问淘汰。budgetBytes 默认 512 MB。
 void trimBudget(qint64 budgetBytes = 512LL * 1024 * 1024);
 
+// 当前缓存占用（字节）。设置页展示用。
+qint64 totalBytes();
+
 // 清空（设置页「清缓存」与测试用）。
 void clear();
 

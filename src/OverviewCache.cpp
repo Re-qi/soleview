@@ -173,9 +173,24 @@ void trimBudget(qint64 budgetBytes)
     }
 }
 
-void clear()
+qint64 totalBytes()
 {
-    QMutexLocker lock(&g_trimMutex);
+    QDir dir(baseDir());
+    if (!dir.exists()) {
+        return 0;
+    }
+    qint64 total = 0;
+    const QFileInfoList entries = dir.entryInfoList(
+        QStringList{QStringLiteral("*") + QLatin1String(kSuffix), QStringLiteral("*.tmp")},
+        QDir::Files);
+    for (const QFileInfo &fi : entries) {
+        total += fi.size();
+    }
+    return total;
+}
+
+void clear()
+{    QMutexLocker lock(&g_trimMutex);
     QDir dir(baseDir());
     if (!dir.exists()) {
         return;

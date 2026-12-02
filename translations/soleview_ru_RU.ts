@@ -4579,7 +4579,43 @@ https://github.com/xdsT2/soleview</translation>
 「不保存」只放弃这些草稿；浏览页与图像处理/外观页的即时项（缩放记忆 / 文件名浮层 / 动画帧号 / 悬浮提示 / 强锐化 / 缓存下一张 / 缓存大小 / 大图顶部对齐 / 插值 / 快帧策略 / 翻页效果 / GIF 底色 / 画布背景）会回到进入设置时的状态，其余即时设置保留。</source>
             <translation>Ожидают сохранения: %1\n\n«Не сохранять» отменяет только эти черновики; немедленные пункты страниц «Просмотр» и «Обработка изображений/Оформление» (память масштаба / слой имени файла / номера кадров анимации / подсказки при наведении / сильное повышение резкости / кэш следующего / размер кэша / выравнивание больших изображений по верху / интерполяция / стратегия быстрого кадра / эффект перелистывания / фон GIF / фон холста) вернутся к состоянию при открытии настроек, остальные немедленные настройки сохранятся.</translation>
         </message>
-    <message><source>旋转保存</source><translation>Сохранение поворота</translation></message><message><source>图片旋转保存方式</source><translation>Режим сохранения поворота</translation></message><message><source>仅改预览角度，或把旋转 / 翻转无损写回原文件（不改动压缩数据）</source><translation>Только предпросмотр угла либо запись поворота/отражения в исходный файл без потерь (сжатые данные не меняются)</translation></message><message><source>仅预览</source><translation>Только предпросмотр</translation></message><message><source>手动保存</source><translation>Сохранять вручную</translation></message><message><source>自动保存</source><translation>Сохранять автоматически</translation></message></context>
+    <message><source>旋转保存</source><translation>Сохранение поворота</translation></message><message><source>图片旋转保存方式</source><translation>Режим сохранения поворота</translation></message><message><source>仅改预览角度，或把旋转 / 翻转无损写回原文件（不改动压缩数据）</source><translation>Только предпросмотр угла либо запись поворота/отражения в исходный файл без потерь (сжатые данные не меняются)</translation></message><message><source>仅预览</source><translation>Только предпросмотр</translation></message><message><source>手动保存</source><translation>Сохранять вручную</translation></message><message><source>自动保存</source><translation>Сохранять автоматически</translation></message>        <message>
+            <source>缓存</source>
+            <translation>Кэш</translation>
+        </message>
+        <message>
+            <source>大图预览缓存</source>
+            <translation>Кэш предпросмотра больших изображений</translation>
+        </message>
+        <message>
+            <source>大图第二次打开时直接读这份缓存，跳过重新解码</source>
+            <translation>При повторном открытии читается этот кэш вместо повторного декодирования</translation>
+        </message>
+        <message>
+            <source>清除</source>
+            <translation>Очистить</translation>
+        </message>
+        <message>
+            <source>只删除降采样缓存，不动任何图片文件；清除后下次打开会重新生成</source>
+            <translation>Удаляется только уменьшенный кэш; файлы изображений не затрагиваются. Он создаётся заново при следующем открытии.</translation>
+        </message>
+        <message>
+            <source>暂无缓存</source>
+            <translation>Кэша пока нет</translation>
+        </message>
+        <message>
+            <source>%1 MB</source>
+            <translation>%1 MB</translation>
+        </message>
+        <message>
+            <source>%1 KB</source>
+            <translation>%1 KB</translation>
+        </message>
+        <message>
+            <source>缓存只存降采样层，删除后重新生成，不影响任何图片文件。</source>
+            <translation>В кэше хранятся только уменьшенные уровни. Очистка не влияет на файлы изображений.</translation>
+        </message>
+</context>
         <context>
         <name>ThumbnailBrowser</name>
         <message>

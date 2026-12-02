@@ -4579,7 +4579,43 @@ Restored the original value; nothing was written to the config.</translation>
 「不保存」只放弃这些草稿；浏览页与图像处理/外观页的即时项（缩放记忆 / 文件名浮层 / 动画帧号 / 悬浮提示 / 强锐化 / 缓存下一张 / 缓存大小 / 大图顶部对齐 / 插值 / 快帧策略 / 翻页效果 / GIF 底色 / 画布背景）会回到进入设置时的状态，其余即时设置保留。</source>
             <translation>Pending changes: %1\n\n"Don't save" drops only these drafts; instant items on the Browsing and Image processing/Appearance pages (zoom memory / filename overlay / animation frame numbers / hover hints / strong sharpen / cache next image / cache size / align large images to top / interpolation / fast-frame policy / page-turn effect / GIF backdrop / canvas background) return to the state when you opened settings, and other instant settings are kept.</translation>
         </message>
-    <message><source>旋转保存</source><translation>Rotation Save</translation></message><message><source>图片旋转保存方式</source><translation>Rotation save mode</translation></message><message><source>仅改预览角度，或把旋转 / 翻转无损写回原文件（不改动压缩数据）</source><translation>Preview the angle only, or write the rotation/flip back to the original file losslessly (compressed data unchanged)</translation></message><message><source>仅预览</source><translation>Preview only</translation></message><message><source>手动保存</source><translation>Save manually</translation></message><message><source>自动保存</source><translation>Save automatically</translation></message></context>
+    <message><source>旋转保存</source><translation>Rotation Save</translation></message><message><source>图片旋转保存方式</source><translation>Rotation save mode</translation></message><message><source>仅改预览角度，或把旋转 / 翻转无损写回原文件（不改动压缩数据）</source><translation>Preview the angle only, or write the rotation/flip back to the original file losslessly (compressed data unchanged)</translation></message><message><source>仅预览</source><translation>Preview only</translation></message><message><source>手动保存</source><translation>Save manually</translation></message><message><source>自动保存</source><translation>Save automatically</translation></message>        <message>
+            <source>缓存</source>
+            <translation>Cache</translation>
+        </message>
+        <message>
+            <source>大图预览缓存</source>
+            <translation>Large image preview cache</translation>
+        </message>
+        <message>
+            <source>大图第二次打开时直接读这份缓存，跳过重新解码</source>
+            <translation>The second open reads this cache instead of decoding again</translation>
+        </message>
+        <message>
+            <source>清除</source>
+            <translation>Clear</translation>
+        </message>
+        <message>
+            <source>只删除降采样缓存，不动任何图片文件；清除后下次打开会重新生成</source>
+            <translation>Deletes the downsampled cache only; image files are untouched. It is rebuilt on the next open.</translation>
+        </message>
+        <message>
+            <source>暂无缓存</source>
+            <translation>No cache yet</translation>
+        </message>
+        <message>
+            <source>%1 MB</source>
+            <translation>%1 MB</translation>
+        </message>
+        <message>
+            <source>%1 KB</source>
+            <translation>%1 KB</translation>
+        </message>
+        <message>
+            <source>缓存只存降采样层，删除后重新生成，不影响任何图片文件。</source>
+            <translation>The cache stores downsampled levels only. Clearing it never affects your image files.</translation>
+        </message>
+</context>
         <context>
         <name>ThumbnailBrowser</name>
         <message>

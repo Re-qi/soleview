@@ -90,6 +90,7 @@
 #endif
 
 #include "Config.h"
+#include "OverviewCache.h"
 #include "MainWindow.h"
 #include "MenuCatalog.h"
 #include "MenuIcons.h"
@@ -3772,6 +3773,38 @@ void SettingsDialog::buildViewPage(QWidget *page)
     }
     addHint(sec, tr("文件移动或重命名后原条目失效；书签只存本机配置，不随安装包或账户同步。"));
     // 批次05 页内状态行：翻页效果切换后说明「下一次换页就按新档位走」。
+    // 大图缓存（#74）：二次打开靠它省掉重新解码，但必须让用户看得见、清得掉——
+    // 悄悄占掉几百 MB 的缓存是不能接受的。
+    sec = beginSection(page, tr("缓存"));
+    {
+        SettingRowParts parts = addSettingRow(
+            sec, tr("大图预览缓存"),
+            tr("大图第二次打开时直接读这份缓存，跳过重新解码"));
+        auto *sizeLabel = new QLabel(parts.row);
+        sizeLabel->setObjectName(QStringLiteral("overviewCacheSize"));
+        parts.controls->addWidget(sizeLabel, 0, Qt::AlignVCenter);
+        auto *btnClear = addButton(nullptr, tr("清除"));
+        btnClear->setToolTip(
+            tr("只删除降采样缓存，不动任何图片文件；清除后下次打开会重新生成"));
+        parts.controls->addWidget(btnClear, 0, Qt::AlignVCenter);
+        auto refresh = [sizeLabel]() {
+            const qint64 bytes = OverviewCache::totalBytes();
+            if (bytes <= 0) {
+                sizeLabel->setText(tr("暂无缓存"));
+            } else if (bytes >= 1024LL * 1024) {
+                sizeLabel->setText(tr("%1 MB").arg(QString::number(bytes / 1048576.0, 'f', 1)));
+            } else {
+                sizeLabel->setText(tr("%1 KB").arg(bytes / 1024));
+            }
+        };
+        refresh();
+        connect(btnClear, &QPushButton::clicked, this, [refresh]() {
+            OverviewCache::clear();
+            refresh();
+        });
+    }
+    addHint(sec, tr("缓存只存降采样层，删除后重新生成，不影响任何图片文件。"));
+
     m_viewLiveNote = addLiveNote(page);
     applyPageRhythm(page);
 }
@@ -6200,6 +6233,14 @@ void SettingsDialog::probeVisitAllPages()
         probeMark((QByteArrayLiteral("visit") + QByteArray::number(i)).constData(),
                   t.nsecsElapsed() / 1000);
         if (!shotDir.isEmpty()) {
+            // 可选：把当前页滚到底再抓（SOLEVIEW_SETTINGS_PAGES_SCROLL=bottom）。
+            // 页尾区块（如浏览页「缓存」）不在首屏内，不滚就永远截不到。
+            if (qEnvironmentVariable("SOLEVIEW_SETTINGS_PAGES_SCROLL") == QLatin1String("bottom")) {
+                if (auto *sa = qobject_cast<QScrollArea *>(m_stack->currentWidget())) {
+                    sa->verticalScrollBar()->setValue(sa->verticalScrollBar()->maximum());
+                    QCoreApplication::processEvents();
+                }
+            }
             // 自渲染取证（QWidget::grab，不经屏幕合成）：每页一张整窗图。
             grab().save(shotDir + QStringLiteral("/page%1.png").arg(i));
         }
