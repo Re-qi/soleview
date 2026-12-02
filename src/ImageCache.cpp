@@ -379,7 +379,18 @@ struct MemoryReserve
     MemoryReserve &operator=(const MemoryReserve &) = delete;
     MemoryReserve(MemoryReserve &&) = delete;
     MemoryReserve &operator=(MemoryReserve &&) = delete;
-    ~MemoryReserve() { if (bytes > 0) DecodeService::instance().ledger().releaseInFlight(bytes); }
+    ~MemoryReserve() { release(); }
+
+    // #77：显式交接。额度从「在飞」变成「缓存字节」时由 GUI 侧调用一次，
+    // 之后析构不会二次释放（bytes 归零）。任何提前 return / 结果作废的路径
+    // 仍由析构兜底，保证「恰好释放一次」。
+    void release()
+    {
+        if (bytes > 0) {
+            DecodeService::instance().ledger().releaseInFlight(bytes);
+            bytes = 0;
+        }
+    }
 
     qint64 bytes = 0;
 };
@@ -760,27 +771,21 @@ void ImageCache::startNextPreload()
     const float hdrEv = m_hdrEv;
     const quint64 exposureGeneration = m_hdrExposureGeneration;
     auto slot = std::make_shared<LaneSlot>(DecodeService::Lane::Background);
-    QtConcurrent::run(DecodeService::instance().pool(), [this, guard = QPointer<ImageCache>(this), path, hdrEv, exposureGeneration, slot]() {
+    QtConcurrent::run(DecodeService::instance().pool(), [this, guard = QPointer<ImageCache>(this), path, exposureGeneration, slot]() {
         QImage img;
-        if (ArchiveStore::isEntryPath(path)) {
-            // 包内条目：解压到内存再解码，解完即弃
-            QString ignored;
-            img = ArchiveStore::decode(path, QSize(), &ignored);
-        } else if (PsdLoader::isPsdPath(path)) {
-            img = PsdLoader::load(path, false).composite;
-        } else if (SvgLoader::isSvgPath(path)) {
-            // 预读不接矢量：SVG 必须按视口尺寸栅格化，预读时拿不到视口宽度，
-            // 存一张「自带尺寸」的位图，fit 查看时会被放大成糊图（图标型 SVG
-            // 尤其明显，16×16 的标志放大会糊），而 SvgLoader 单张只要几十毫秒，
-            // 省这点时间不值。这里不解，走「空结果」让预读队列自然跳过这张。
-        } else if (ExtraImageLoader::isExtraPath(path)) {
-            if (!ExtraImageLoader::isVectorExtraPath(path)) {
-                img = ExtraImageLoader::load(path, QSize(), nullptr, nullptr, false, hdrEv);
-            }
-        } else if (isHeifPath(path)) {
-            // 预读不接 HEIC/AVIF：libheif 只有整图解码，预读等于替用户把下一张
-            // 13MP 全解一遍；而且本车道的产出不经 DisplayFrame::prepare（ICC 未
-            // 应用），升级成上屏帧会闪一张偏色图。空结果让预读队列自然跳过。
+        // #77：预读必须先在账本里占额度，否则解码期间的像素缓冲对账本完全不可见
+        // （inFlightBytes 不抬、overBudget 判不出、inFlightHeadroom 虚高）。
+        std::shared_ptr<MemoryReserve> memGuard;
+        // #77：估算不出来的分支一律不预读。归档条目要「解压到内存再解码」（压缩
+        // 条目 + 解压缓冲 + 位图三份同时在内存）、PSD 是整图 composite、HDR/EXR
+        // 每像素 ≥8 字节，三者都拿不到可靠估算；宁可少预读一张，也不在账外分配。
+        // SVG（必须按视口栅格化，预读尺寸会出糊图）与 HEIF（libheif 只有整图
+        // 解码、ICC 未应用会闪偏色）本来就不预读，这里统一记 reason 便于对账。
+        if (ArchiveStore::isEntryPath(path) || PsdLoader::isPsdPath(path)
+            || SvgLoader::isSvgPath(path) || isHeifPath(path)
+            || ExtraImageLoader::isExtraPath(path)) {
+            probeLog(QStringLiteral("preload_skip file=%1 reason=unestimable")
+                         .arg(QFileInfo(path).fileName()));
         } else {
             QImageReader reader(path);
             reader.setAutoTransform(true);
@@ -794,10 +799,23 @@ void ImageCache::startNextPreload()
                 && !DecodeLimits::exceeds(preloadSize)
                 && quint64(preloadSize.width()) * quint64(preloadSize.height())
                        <= kPreloadMaxPixels) {
-                img = reader.read();
+                const qint64 estBytes =
+                    qint64(preloadSize.width()) * preloadSize.height() * 4;
+                if (DecodeService::instance().ledger().reserveInFlight(estBytes)) {
+                    memGuard = std::make_shared<MemoryReserve>(estBytes);
+                    img = reader.read();
+                } else {
+                    // 放不下就跳过这张，绝不降级成前台阻塞、也不打穿水位。
+                    probeLog(QStringLiteral("preload_skip file=%1 reason=budget est_mb=%2")
+                                 .arg(QFileInfo(path).fileName())
+                                 .arg(estBytes / double(1024 * 1024), 0, 'f', 0));
+                }
+            } else {
+                probeLog(QStringLiteral("preload_skip file=%1 reason=oversize")
+                             .arg(QFileInfo(path).fileName()));
             }
         }
-        QMetaObject::invokeMethod(guard, [this, path, img, exposureGeneration]() {
+        QMetaObject::invokeMethod(guard, [this, path, img, exposureGeneration, memGuard]() {
             if (m_preloadPath != path || exposureGeneration != m_hdrExposureGeneration) {
                 return;   // clearFull() 已作废这轮预读
             }
@@ -806,6 +824,12 @@ void ImageCache::startNextPreload()
             m_preloadPromote = false;
             if (!img.isNull()) {
                 insertFull(path, img);
+                // #77：入缓存后把「在飞额度」交接掉，只释放一次。放在 insertFull
+                // 之后是刻意的：宁可短时间内 cache+inflight 双计（会让并发解码
+                // 偏保守），也不要先释放再入缓存造成瞬时低水位、放大并发峰值。
+                if (memGuard) {
+                    memGuard->release();
+                }
                 if (promote) {
                     m_fullEmitted.insert(path);
                     emit fullReady(path, img, false);
