@@ -8267,6 +8267,10 @@ void MainWindow::runSmokeCommand(const QString &cmd)
         auto *dlg = new SettingsDialog(this);
         dlg->setAttribute(Qt::WA_DeleteOnClose);
         dlg->show();
+        // 与 settingspage / switchprobe 一致：未激活的对话框上 showPopup()，
+        // 弹层会因父窗口非激活被 Qt 立即收起，探针读到 popup=0。
+        dlg->raise();
+        dlg->activateWindow();
         dlg->probeOpenCombo(a.value(0).toInt(), a.value(1).toInt());
     }
     // 视觉回归探针：打开设置并切到指定页（settingspage:<序号>，0=通用）。
