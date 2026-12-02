@@ -33,6 +33,7 @@
 #include <QTimer>
 #include <QVariantAnimation>
 #include <QWheelEvent>
+#include <QtConcurrent/QtConcurrentRun>
 
 #include <cmath>
 #include <vector>
@@ -663,6 +664,11 @@ ImageCanvas::ImageCanvas(QWidget *parent)
         if (!m_sampleRunning) {
             startPendingSample();
         }
+    });
+
+    // SVG 缩放落点防抖：连续滚轮只重启闸门，停手 160ms 后才重栅格化一次。
+    m_vectorGate.setCallback([this](qreal zoom, QSize target) {
+        startVectorRaster(zoom, target);
     });
 }
 
@@ -1313,7 +1319,10 @@ QPixmap ImageCanvas::toMonitorSpace(const QPixmap &src) const
         logOnce(QStringLiteral("%1 色彩空间转换失败，保持 sRGB 显示").arg(screen->name()));
         return src;
     }
-    const QPixmap out = QPixmap::fromImage(img);
+    QPixmap out = QPixmap::fromImage(img);
+    // DPR 必须跟着走：SVG 的栅格位图 DPR > 1，丢掉会让 item 的场景几何变成
+    // 栅格像素尺寸，100% 又错回「位图尺寸」语义。
+    out.setDevicePixelRatio(src.devicePixelRatio());
     if (m_monitorFrameCache.size() >= 8) {
         m_monitorFrameCache.clear();   // 只留当前会话少量帧，防止跨页堆积位图
     }
@@ -1335,9 +1344,126 @@ void ImageCanvas::reapplyMonitorIcc()
     }
 }
 
+void ImageCanvas::setVectorSource(const QString &path, const QSize &intrinsicSize)
+{
+    const bool valid = !path.isEmpty() && intrinsicSize.isValid() && !intrinsicSize.isEmpty();
+    m_vectorPath = valid ? path : QString();
+    m_logicalSourceSize = valid ? intrinsicSize : QSize();
+    m_vectorGate.cancel();
+    ++m_vectorGeneration;   // 让在飞的重栅格结果过期
+    m_vectorBaseKey = 0;
+    m_vectorRasterPending = false;
+    m_vectorRasterCount = 0;
+    if (m_vectorWatcher) {
+        m_vectorWatcher->disconnect(this);
+        m_vectorWatcher->cancel();
+        m_vectorWatcher->deleteLater();
+        m_vectorWatcher = nullptr;
+    }
+}
+
+QSize ImageCanvas::sourceRasterSize() const
+{
+    return m_sourcePixmap.isNull() ? QSize() : m_sourcePixmap.size();
+}
+
+QPixmap ImageCanvas::adaptVectorPixmap(const QPixmap &src) const
+{
+    if (src.isNull() || m_vectorPath.isEmpty() || !m_logicalSourceSize.isValid()
+        || m_logicalSourceSize.isEmpty()) {
+        return src;
+    }
+    const QSizeF logical = src.deviceIndependentSize();
+    if (qFuzzyCompare(logical.width(), qreal(m_logicalSourceSize.width()))
+        && qFuzzyCompare(logical.height(), qreal(m_logicalSourceSize.height()))) {
+        return src;   // 已经是 intrinsic 逻辑尺寸（重栅格结果）
+    }
+    if (src.width() < m_logicalSourceSize.width()
+        || src.height() < m_logicalSourceSize.height()) {
+        return src;   // 栅格比原始还小，不伪造 DPR
+    }
+    QPixmap out = src;
+    out.setDevicePixelRatio(qreal(src.width()) / qreal(m_logicalSourceSize.width()));
+    return out;
+}
+
+// 缩放落点后判断是否值得重栅格化：目标 = natural × zoom × 屏幕 DPR，
+// 已过 clampRasterSize 的硬上限；连续滚轮由 m_vectorGate 只留最后一次。
+void ImageCanvas::scheduleVectorRaster()
+{
+    if (m_vectorPath.isEmpty() || !m_logicalSourceSize.isValid()
+        || m_logicalSourceSize.isEmpty() || !m_item || m_sourcePixmap.isNull()) {
+        m_vectorGate.cancel();
+        return;
+    }
+    const QSize target = SvgLoader::SvgRasterGate::targetSize(
+        m_logicalSourceSize, m_zoom, devicePixelRatioF());
+    if (SvgLoader::SvgRasterGate::needsReraster(m_sourcePixmap.size(), target)) {
+        m_vectorGate.schedule(m_zoom, target);
+    } else {
+        m_vectorGate.cancel();
+    }
+}
+
+void ImageCanvas::startVectorRaster(qreal, const QSize &target)
+{
+    if (m_vectorPath.isEmpty() || !m_item || m_sourcePixmap.isNull() || m_vectorRasterPending) {
+        return;
+    }
+    const QString path = m_vectorPath;
+    const qint64 baseKey = m_sourcePixmap.cacheKey();
+    const quint64 gen = ++m_vectorGeneration;
+    m_vectorRasterPending = true;
+    auto *watcher = new QFutureWatcher<QImage>(this);
+    m_vectorWatcher = watcher;
+    connect(watcher, &QFutureWatcherBase::finished, this,
+            [this, watcher, gen, path, target, baseKey]() {
+        const QImage result = watcher->result();
+        watcher->deleteLater();
+        if (m_vectorWatcher == watcher) {
+            m_vectorWatcher = nullptr;
+        }
+        applyVectorRaster(gen, path, result, target, baseKey);
+    });
+    watcher->setFuture(QtConcurrent::run(DecodeService::instance().pool(),
+                                         [path, target]() {
+        return SvgLoader::render(path, target, true);
+    }));
+}
+
+void ImageCanvas::applyVectorRaster(quint64 generation, const QString &path,
+                                    const QImage &image, const QSize &target, qint64 baseKey)
+{
+    m_vectorRasterPending = false;
+    Q_UNUSED(target)
+    if (generation != m_vectorGeneration || path != m_vectorPath || !m_item) {
+        return;   // 换图/再次缩放：迟到结果直接丢弃
+    }
+    if (image.isNull() || m_sourcePixmap.cacheKey() != baseKey) {
+        return;
+    }
+    ++m_vectorRasterCount;
+    QPixmap pm = QPixmap::fromImage(image);
+    if (m_logicalSourceSize.width() > 0) {
+        pm.setDevicePixelRatio(qreal(pm.width()) / qreal(m_logicalSourceSize.width()));
+    }
+    m_sourcePixmap = pm;
+    m_sourceImage = image;
+    invalidateSampling();   // 源位图换了，旧的 Lanczos 记账/在飞结果一并作废
+    m_item->setPixmap(toMonitorSpace(pm));
+    m_item->setTransformationMode(m_interp == InterpBilinear ? Qt::FastTransformation
+                                                            : Qt::SmoothTransformation);
+    updateSceneRect();
+    viewport()->update();
+    updateMinimap();
+    // 重栅格在飞期间若又有缩放落点，闸门那次会被单飞挡掉；这里按新栅格
+    // 重新评估一次，保证最终停在足够清晰的档位（不需要时 gate.cancel）。
+    scheduleVectorRaster();
+}
+
 void ImageCanvas::setPixmap(const QPixmap &pixmap, bool fitAfter, bool fitAllowUpscale)
 {
-    m_fitAllowUpscale = fitAllowUpscale;
+    const QPixmap adapted = adaptVectorPixmap(pixmap);
 #ifdef Q_OS_WIN
     m_gpuAnimationFrame = false;
 #endif
@@ -1355,10 +1481,10 @@ void ImageCanvas::setPixmap(const QPixmap &pixmap, bool fitAfter, bool fitAllowU
         m_tileConn = QMetaObject::Connection();
     }
     m_tiledItem = nullptr;
-    m_sourcePixmap = pixmap;
-    m_sourceImage = pixmap.toImage();   // 隐式共享（raster 后端不复制像素），后台线程只读
+    m_sourcePixmap = adapted;
+    m_sourceImage = adapted.toImage();   // 隐式共享（raster 后端不复制像素），后台线程只读
     scene()->clear();
-    m_item = scene()->addPixmap(toMonitorSpace(pixmap));
+    m_item = scene()->addPixmap(toMonitorSpace(adapted));
     invalidateSampling();   // 换图后旧结果必是假命中（源都换了），在飞任务一并作废
     // QGraphicsPixmapItem 默认 FastTransformation——painter 的
     // SmoothPixmapTransform 不覆盖 item 自身采样，缩放必须显式开平滑。
@@ -1369,7 +1495,7 @@ void ImageCanvas::setPixmap(const QPixmap &pixmap, bool fitAfter, bool fitAllowU
     // 长图开图一次「适合宽度」（条漫阅读）：这里只记意图，由随后的
     // fitToWindow 消费。直接改模式会和调用方的 applyCurrentZoom /
     // 缩放状态恢复打架，也会让「用户主动选适合窗口」无法回到全览。
-    const QSizeF isz = pixmap.deviceIndependentSize();
+    const QSizeF isz = adapted.deviceIndependentSize();
     m_pendingLongStripFitWidth = isz.width() > 0.0
                                  && isz.height() / isz.width() >= kLongStripAspect;
     // QGraphicsScene 的 sceneRect 只涨不缩：换图后必须显式重置。
@@ -1463,6 +1589,12 @@ QSizeF ImageCanvas::imageDisplaySize() const
     if (m_tiledItem) {
         return QSizeF(m_tiledItem->sourceSize());
     }
+    // SVG：几何按 intrinsic size 算（pixmap 是更高分辨率的栅格，DPR 折算后
+    // 逻辑尺寸也等于它）；其它格式沿用 pixmap 的 DPR 语义，不改位图 100%。
+    if (!m_vectorPath.isEmpty() && m_logicalSourceSize.isValid()
+        && !m_logicalSourceSize.isEmpty()) {
+        return QSizeF(m_logicalSourceSize);
+    }
     if (!m_item) {
         return QSizeF();
     }
@@ -1472,6 +1604,7 @@ QSizeF ImageCanvas::imageDisplaySize() const
 void ImageCanvas::setPixmapPreservingView(const QPixmap &pixmap, const QPointF &anchorNorm,
                                           qreal zoom, bool fitWindow, bool fitWidth)
 {
+    const QPixmap adapted = adaptVectorPixmap(pixmap);
     stopZoomAnimation();
     m_fitAllowUpscale = false;   // 原地替换的是真图，恢复「拉伸小图像」规则
     const bool hadItem = (m_item != nullptr);
@@ -1487,10 +1620,10 @@ void ImageCanvas::setPixmapPreservingView(const QPixmap &pixmap, const QPointF &
             m_tileConn = QMetaObject::Connection();
         }
         m_tiledItem = nullptr;
-        m_sourcePixmap = pixmap;
-        m_sourceImage = pixmap.toImage();   // 隐式共享，同 setPixmap
+        m_sourcePixmap = adapted;
+        m_sourceImage = adapted.toImage();   // 隐式共享，同 setPixmap
         scene()->clear();
-        m_item = scene()->addPixmap(toMonitorSpace(pixmap));
+        m_item = scene()->addPixmap(toMonitorSpace(adapted));
         m_item->setTransformationMode(Qt::SmoothTransformation);
         m_rubber = nullptr;
         invalidateSampling();   // 换图后旧的目标尺寸命中必是假命中（源都换了）
@@ -1522,6 +1655,7 @@ void ImageCanvas::setPixmapPreservingView(const QPixmap &pixmap, const QPointF &
 
 void ImageCanvas::replacePixmapInPlace(const QPixmap &pixmap, bool animated)
 {
+    const QPixmap adapted = adaptVectorPixmap(pixmap);
 #ifdef Q_OS_WIN
     m_gpuAnimationFrame = animated;
 #endif
@@ -1533,19 +1667,19 @@ void ImageCanvas::replacePixmapInPlace(const QPixmap &pixmap, bool animated)
         return;
     }
     // 空态（无 item）：直接走保视图路径装图；hadItem=false 时其内部会按 fit 装图
-    if (!m_item || pixmap.isNull()) {
-        setPixmapPreservingView(pixmap, viewCenterNormalized(), zoom(),
+    if (!m_item || adapted.isNull()) {
+        setPixmapPreservingView(adapted, viewCenterNormalized(), zoom(),
                                 m_fitToWindow, m_fitWidth);
         return;
     }
-    const bool sameSize = pixmap.deviceIndependentSize()
+    const bool sameSize = adapted.deviceIndependentSize()
                           == m_sourcePixmap.deviceIndependentSize();
 
     // 同尺寸直接替换位图。重建 scene 后用 centerOn 恢复视口会再次舍入滚动条坐标，
     // 连续调整曝光时会逐帧漂移。动画帧仍跳过 Lanczos，以免逐帧投后台重采样。
     if (sameSize) {
-        m_sourcePixmap = pixmap;
-        m_sourceImage = pixmap.toImage();   // 隐式共享，同 setPixmap
+        m_sourcePixmap = adapted;
+        m_sourceImage = adapted.toImage();   // 隐式共享，同 setPixmap
         invalidateSampling();
         m_item->setPixmap(toMonitorSpace(m_sourcePixmap));
         // 采样模式与当前插值档对齐（口径同 setInterpolationMode）；不重建 item/effect。
@@ -1559,7 +1693,7 @@ void ImageCanvas::replacePixmapInPlace(const QPixmap &pixmap, bool animated)
     }
 
     // 尺寸变化时按图内视口中心及原倍率替换。
-    setPixmapPreservingView(pixmap, viewCenterNormalized(), zoom(),
+    setPixmapPreservingView(adapted, viewCenterNormalized(), zoom(),
                             m_fitToWindow, m_fitWidth);
 }
 
@@ -1596,6 +1730,7 @@ void ImageCanvas::centerImageAt(const QPointF &normalized)
 void ImageCanvas::clear()
 {
     stopZoomAnimation();
+    setVectorSource(QString(), QSize());
     if (m_tileConn) {
         QObject::disconnect(m_tileConn);
         m_tileConn = QMetaObject::Connection();
@@ -1712,6 +1847,9 @@ void ImageCanvas::setStretchSmall(bool on)
 // 交互闸门只保留拖窗口（m_resizeBurst）：拖动期几何每帧都在变，等收尾再算一次。
 void ImageCanvas::refreshSampling()
 {
+    // SVG 重栅格化与 Lanczos 采样并列：缩放落点（fit / 按钮 / 滚轮动画收尾）
+    // 都会走这里，闸门负责把连续事件收敛成一次重解码。
+    scheduleVectorRaster();
     if (!m_item || m_sourcePixmap.isNull()) {
         return;
     }

@@ -4617,6 +4617,14 @@ QSize MainWindow::currentImageLogicalSize() const
     if (pyramidActive()) {
         return m_pyramid->info().size();
     }
+    // SVG 的「原始尺寸」是 intrinsic size，不是按视口栅格化后的位图尺寸——
+    // 状态栏/元数据与画布 100% 必须同一口径（Issue #56）。
+    if (SvgLoader::isSvgPath(m_currentPath)) {
+        const QSize intrinsic = SvgLoader::intrinsicSizeHint(m_currentImage);
+        if (!intrinsic.isEmpty()) {
+            return intrinsic;
+        }
+    }
     return m_currentImage.size();
 }
 
@@ -5431,6 +5439,14 @@ void MainWindow::positionLoadStatus()
 
 void MainWindow::showImage(const QImage &image, const QString &path, bool preview)
 {
+    // Issue #56：SVG 的「100%」= intrinsic size，不是按视口栅格化后的位图尺寸。
+    // intrinsic size 由 SvgLoader 随 QImage 元数据带出来（缓存命中也不丢）。
+    // 必须在任何 setPixmap/fit 之前下发，非 SVG 传空恢复位图原有语义。
+    if (m_canvas) {
+        const QSize intrinsic = SvgLoader::isSvgPath(path)
+                                ? SvgLoader::intrinsicSizeHint(image) : QSize();
+        m_canvas->setVectorSource(intrinsic.isEmpty() ? QString() : path, intrinsic);
+    }
     // 冷开去阻塞：show() 期间暂停了重绘（见 main.cpp），首帧到达先把整窗放出来。
     if (!updatesEnabled()) {
         setUpdatesEnabled(true);
@@ -6384,6 +6400,44 @@ void MainWindow::runSmokeCommand(const QString &cmd)
     else if (c == QLatin1String("fit"))        setZoomMode(1);
     else if (c == QLatin1String("fitwidth"))   setZoomMode(2);
     else if (c == QLatin1String("actual"))     setZoomMode(0);
+    // Issue #56 取证探针（不参与产品行为）：
+    // zoomset:<z>       —— 精确落到指定倍率（如 4.0 = 400%）
+    // svgprobe[:out]   —— 落盘 intrinsic / 逻辑尺寸 / 栅格尺寸 / 重栅格次数
+    // svgwheelburst:n  —— 同一事件循环里连续 n 档缩放，验证防抖只重解码一次
+    else if (c.startsWith(QLatin1String("zoomset:"))) {
+        if (m_canvas) {
+            m_canvas->setZoom(c.mid(8).trimmed().toDouble());
+        }
+    }
+    else if (c.startsWith(QLatin1String("svgwheelburst:"))
+             || c.startsWith(QLatin1String("svgprobe"))) {
+        if (c.startsWith(QLatin1String("svgwheelburst:")) && m_canvas) {
+            const int n = qBound(1, c.mid(14).trimmed().toInt(), 32);
+            for (int i = 0; i < n; ++i) {
+                // 8.0 起跳：越过视口栅格的等效倍率，确保能触发重栅格化。
+                m_canvas->setZoom(8.0 + 0.5 * i);
+            }
+            QTimer::singleShot(600, this, [this]() { runSmokeCommand(QStringLiteral("svgprobe")); });
+        } else {
+            const QString out = c.startsWith(QLatin1String("svgprobe:"))
+                                ? c.mid(9).trimmed() : QStringLiteral("Temp/svg-probe.txt");
+            QFile f(out);
+            if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+                QTextStream ts(&f);
+                const QSize intrinsic = SvgLoader::isSvgPath(m_currentPath)
+                                        ? SvgLoader::intrinsicSizeHint(m_currentImage) : QSize();
+                ts << "path=" << m_currentPath << "\n";
+                ts << "intrinsic=" << intrinsic.width() << "x" << intrinsic.height() << "\n";
+                ts << "logical=" << (m_canvas ? m_canvas->logicalSourceSize().width() : 0)
+                   << "x" << (m_canvas ? m_canvas->logicalSourceSize().height() : 0) << "\n";
+                ts << "raster=" << (m_canvas ? m_canvas->sourceRasterSize().width() : 0)
+                   << "x" << (m_canvas ? m_canvas->sourceRasterSize().height() : 0) << "\n";
+                ts << "zoom=" << QString::number(m_canvas ? m_canvas->zoom() : 0.0, 'f', 3) << "\n";
+                ts << "reraster=" << (m_canvas ? m_canvas->vectorRasterCount() : 0) << "\n";
+                ts << "pending=" << (m_canvas && m_canvas->vectorRasterPending() ? 1 : 0) << "\n";
+            }
+        }
+    }
     // zoomtoggle —— 触发底岛缩放胶囊的点击循环（验收 42%→100%→适合 状态机）
     else if (c == QLatin1String("zoomtoggle")) onZoomCapsuleToggle();
     // focusdock —— 测试: 给底岛键盘焦点（Tab 已是信息面板快捷键, 真实用户到不了

@@ -17,11 +17,9 @@ namespace {
 // 不读到内存里再谈解析（与壳扩展缩略图处理器的 8MB 上限同口径）。
 const qint64 kMaxSvgBytes = 8 * 1024 * 1024;
 
-// 栅格上限：单边 4096 px、总像素 800 万（ARGB32 约 32 MB）。
-// SVG 是矢量，放大查看靠重采样，不靠把位图开到画布量级；上限只影响
-// 「超大 viewBox」这类病态文件，正常 SVG 取自带尺寸即可。
-const int kMaxRasterEdge = 4096;
-const qint64 kMaxRasterPixels = 8000000;
+// intrinsic size 作为 QImage 文本元数据随图走，避免下游为了「100%」语义
+// 再读一次 SVG 文件（QCache 命中时尤其划算）。
+const QLatin1String kIntrinsicKey("soleview/svg-intrinsic-size");
 
 void fail(const QString &reason, LoadErrorCategory cat, QString *error,
           LoadErrorCategory *category)
@@ -166,20 +164,12 @@ QSize rasterSize(const QSize &natural, const QSize &box, bool allowUpscale)
                         qMax(1, int(natural.height() * s)));
         }
     }
-    if (out.width() > kMaxRasterEdge || out.height() > kMaxRasterEdge) {
-        out.scale(QSize(kMaxRasterEdge, kMaxRasterEdge), Qt::KeepAspectRatio);
-    }
-    const qint64 px = qint64(out.width()) * qint64(out.height());
-    if (px > kMaxRasterPixels) {
-        const double k = std::sqrt(double(kMaxRasterPixels) / double(px));
-        out = QSize(qMax(1, int(out.width() * k)), qMax(1, int(out.height() * k)));
-    }
-    return out;
+    return SvgLoader::clampRasterSize(out);
 }
 
 // SVG 自带尺寸：width/height 属性优先，其次 viewBox。两者都没有的文件
 // 没有「画布多大」的定义，按不支持处理（不猜一个尺寸出来）。
-QSize intrinsicSize(QSvgRenderer &renderer)
+QSize intrinsicSizeOf(QSvgRenderer &renderer)
 {
     const QSize def = renderer.defaultSize();
     if (def.isValid() && !def.isEmpty()) {
@@ -191,6 +181,54 @@ QSize intrinsicSize(QSvgRenderer &renderer)
         return fromBox;
     }
     return QSize();
+}
+
+// 读文件 + 解 svgz + 头部嗅探 + QSvgRenderer.load，intrinsicSize 与 render 共用。
+bool loadRenderer(const QString &path, QSvgRenderer *renderer, QString *error,
+                  LoadErrorCategory *category)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) {
+        fail(QStringLiteral("svg open failed"), LoadErrorCategory::Corrupt, error, category);
+        return false;
+    }
+    if (f.size() > kMaxSvgBytes) {
+        fail(QStringLiteral("svg exceeds 8 MB"), LoadErrorCategory::Corrupt, error, category);
+        return false;
+    }
+    const QByteArray rawData = f.read(kMaxSvgBytes);
+    f.close();
+    if (rawData.isEmpty()) {
+        fail(QStringLiteral("svg read empty"), LoadErrorCategory::Corrupt, error, category);
+        return false;
+    }
+
+    QByteArray data;
+    const bool expectGzip = QFileInfo(path).suffix().compare(QLatin1String("svgz"), Qt::CaseInsensitive) == 0
+                            || isGzipMagic(rawData);
+    if (expectGzip) {
+        if (!decompressSvgz(rawData, &data, category, error)) {
+            return false;
+        }
+        if (!looksLikeSvgText(data.left(4096))) {
+            fail(QStringLiteral("svgz content not svg"), LoadErrorCategory::Unsupported,
+                 error, category);
+            return false;
+        }
+    } else {
+        if (!looksLikeSvgText(rawData.left(4096))) {
+            fail(QStringLiteral("svg header not recognized"), LoadErrorCategory::Unsupported,
+                 error, category);
+            return false;
+        }
+        data = rawData;
+    }
+    if (!renderer->load(data)) {
+        // 能认成 SVG/XML 文本但解析不了：截断、标签未闭合、用了 Tiny 不支持的特性。
+        fail(QStringLiteral("svg parse failed"), LoadErrorCategory::Corrupt, error, category);
+        return false;
+    }
+    return true;
 }
 
 }   // namespace
@@ -206,6 +244,92 @@ bool isSvgPath(const QString &path)
     return s == QLatin1String("svg") || s == QLatin1String("svgz");
 }
 
+QSize clampRasterSize(const QSize &requested)
+{
+    if (!requested.isValid() || requested.isEmpty()) {
+        return QSize();
+    }
+    QSize out = requested;
+    if (out.width() > kRasterEdgeLimit || out.height() > kRasterEdgeLimit) {
+        out.scale(QSize(kRasterEdgeLimit, kRasterEdgeLimit), Qt::KeepAspectRatio);
+    }
+    const qint64 px = qint64(out.width()) * qint64(out.height());
+    if (px > kRasterPixelLimit) {
+        const double k = std::sqrt(double(kRasterPixelLimit) / double(px));
+        out = QSize(qMax(1, int(out.width() * k)), qMax(1, int(out.height() * k)));
+    }
+    return out;
+}
+
+void setIntrinsicSizeHint(QImage *image, const QSize &intrinsic)
+{
+    if (!image || image->isNull()) {
+        return;
+    }
+    if (intrinsic.isValid() && !intrinsic.isEmpty()) {
+        image->setText(kIntrinsicKey,
+                       QStringLiteral("%1x%2").arg(intrinsic.width()).arg(intrinsic.height()));
+    } else {
+        image->setText(kIntrinsicKey, QString());
+    }
+}
+
+QSize intrinsicSizeHint(const QImage &image)
+{
+    const QString raw = image.text(kIntrinsicKey);
+    const int x = raw.indexOf(QLatin1Char('x'));
+    if (x <= 0) {
+        return QSize();
+    }
+    bool okW = false;
+    bool okH = false;
+    const int w = raw.left(x).toInt(&okW);
+    const int h = raw.mid(x + 1).toInt(&okH);
+    return (okW && okH && w > 0 && h > 0) ? QSize(w, h) : QSize();
+}
+
+QSize intrinsicSize(const QString &path, QString *error, LoadErrorCategory *category)
+{
+    if (error) {
+        error->clear();
+    }
+    if (category) {
+        *category = LoadErrorCategory::None;
+    }
+    if (path.isEmpty()) {
+        return QSize();
+    }
+    QSvgRenderer renderer;
+    if (!loadRenderer(path, &renderer, error, category)) {
+        return QSize();
+    }
+    return intrinsicSizeOf(renderer);
+}
+
+QSize SvgRasterGate::targetSize(const QSize &intrinsic, qreal zoom, qreal dpr)
+{
+    if (!intrinsic.isValid() || intrinsic.isEmpty() || zoom <= 0.0) {
+        return QSize();
+    }
+    const qreal d = dpr > 0.0 ? dpr : 1.0;
+    const int w = qMax(1, int(std::ceil(intrinsic.width() * zoom * d)));
+    const int h = qMax(1, int(std::ceil(intrinsic.height() * zoom * d)));
+    return clampRasterSize(QSize(w, h));
+}
+
+bool SvgRasterGate::needsReraster(const QSize &currentRaster, const QSize &target)
+{
+    if (!target.isValid() || target.isEmpty()) {
+        return false;
+    }
+    if (!currentRaster.isValid() || currentRaster.isEmpty()) {
+        return true;
+    }
+    // 5% 以内的差距不值得一次栅格化；连续滚轮每次 +25% 仍会越过阈值。
+    return qreal(target.width()) > qreal(currentRaster.width()) * 1.05
+           || qreal(target.height()) > qreal(currentRaster.height()) * 1.05;
+}
+
 QImage render(const QString &path, const QSize &box, bool allowUpscale, QString *error,
               LoadErrorCategory *category)
 {
@@ -219,50 +343,11 @@ QImage render(const QString &path, const QSize &box, bool allowUpscale, QString 
         return QImage();
     }
 
-    QFile f(path);
-    if (!f.open(QIODevice::ReadOnly)) {
-        fail(QStringLiteral("svg open failed"), LoadErrorCategory::Corrupt, error, category);
-        return QImage();
-    }
-    if (f.size() > kMaxSvgBytes) {
-        fail(QStringLiteral("svg exceeds 8 MB"), LoadErrorCategory::Corrupt, error, category);
-        return QImage();
-    }
-    const QByteArray rawData = f.read(kMaxSvgBytes);
-    f.close();
-    if (rawData.isEmpty()) {
-        fail(QStringLiteral("svg read empty"), LoadErrorCategory::Corrupt, error, category);
-        return QImage();
-    }
-
-    QByteArray data;
-    const bool expectGzip = QFileInfo(path).suffix().compare(QLatin1String("svgz"), Qt::CaseInsensitive) == 0
-                            || isGzipMagic(rawData);
-    if (expectGzip) {
-        if (!decompressSvgz(rawData, &data, category, error)) {
-            return QImage();
-        }
-        if (!looksLikeSvgText(data.left(4096))) {
-            fail(QStringLiteral("svgz content not svg"), LoadErrorCategory::Unsupported,
-                 error, category);
-            return QImage();
-        }
-    } else {
-        if (!looksLikeSvgText(rawData.left(4096))) {
-            fail(QStringLiteral("svg header not recognized"), LoadErrorCategory::Unsupported,
-                 error, category);
-            return QImage();
-        }
-        data = rawData;
-    }
-
     QSvgRenderer renderer;
-    if (!renderer.load(data)) {
-        // 能认成 SVG/XML 文本但解析不了：截断、标签未闭合、用了 Tiny 不支持的特性。
-        fail(QStringLiteral("svg parse failed"), LoadErrorCategory::Corrupt, error, category);
+    if (!loadRenderer(path, &renderer, error, category)) {
         return QImage();
     }
-    const QSize natural = intrinsicSize(renderer);
+    const QSize natural = intrinsicSizeOf(renderer);
     const QSize target = rasterSize(natural, box, allowUpscale);
     if (!target.isValid() || target.isEmpty()) {
         fail(QStringLiteral("svg has no intrinsic size"), LoadErrorCategory::Unsupported,
@@ -286,7 +371,9 @@ QImage render(const QString &path, const QSize &box, bool allowUpscale, QString 
         p.end();
     }
     // 与 PsdLoader 一致交出 ARGB32（非预乘），下游效果/保存不再区分两种 alpha 约定
-    return img.convertToFormat(QImage::Format_ARGB32);
+    QImage out = img.convertToFormat(QImage::Format_ARGB32);
+    setIntrinsicSizeHint(&out, natural);
+    return out;
 }
 
 }   // namespace SvgLoader
