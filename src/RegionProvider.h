@@ -47,7 +47,7 @@ public:
 // （只多一块 width×256×4 的缓冲），用于流式建瓦片；全览输出行为不变。
 // 取消返回空图且 errOut="cancelled"。
 QImage readOverview(const QString &path, const QSize &maxSize,
-                    TileSink *sink = nullptr, QString *errOut = nullptr);
+                    QString *errOut = nullptr, TileSink *sink = nullptr);
 
 // —— #25 阶段二（第一刀 PNG）专用 ——
 

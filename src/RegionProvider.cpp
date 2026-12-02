@@ -70,7 +70,7 @@ void pngErrorCallback(png_structp png, png_const_charp msg)
 }
 
 QImage readPngOverview(const QString &path, const QSize &maxSize,
-                       RegionProvider::TileSink *sink, QString *errOut)
+                       QString *errOut, RegionProvider::TileSink *sink)
 {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) {
@@ -391,7 +391,7 @@ bool wantsOverview(const QSize &src, const QSize &viewport)
 }
 
 QImage readOverview(const QString &path, const QSize &maxSize,
-                    TileSink *sink, QString *errOut)
+                    QString *errOut, TileSink *sink)
 {
     if (errOut) {
         errOut->clear();
@@ -401,7 +401,7 @@ QImage readOverview(const QString &path, const QSize &maxSize,
         if (errOut) *errOut = QStringLiteral("not png");
         return QImage();
     }
-    return readPngOverview(path, maxSize, sink, errOut);
+    return readPngOverview(path, maxSize, errOut, sink);
 #else
     Q_UNUSED(path);
     Q_UNUSED(maxSize);

@@ -257,7 +257,7 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err)
     Sink sink(key, src, levels, cancel);
     QString ovErr;
     const QImage overview = RegionProvider::readOverview(path, QSize(2048, 2048),
-                                                         &sink, &ovErr);
+                                                         &ovErr, &sink);
     if (overview.isNull() && ovErr == QLatin1String("cancelled")) {
         TileStore::remove(key);   // 取消：不留半成品
         if (err) *err = QStringLiteral("cancelled");
