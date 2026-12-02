@@ -4618,6 +4618,20 @@ QSize MainWindow::currentImageLogicalSize() const
     if (pyramidActive()) {
         return m_pyramid->info().size();
     }
+    // #73：大图走全览降采样时，画布里的位图比源图小，但文件的真实像素尺寸是
+    // 挂在图上的 sourceWidth/sourceHeight。状态栏与 100% 必须按源尺寸报，
+    // 否则 32000×9038 会被显示成 2046×578。
+    {
+        const QString sw = m_currentImage.text(QStringLiteral("soleview/sourceWidth"));
+        const QString sh = m_currentImage.text(QStringLiteral("soleview/sourceHeight"));
+        if (!sw.isEmpty() && !sh.isEmpty()) {
+            const int w = sw.toInt();
+            const int h = sh.toInt();
+            if (w > 0 && h > 0) {
+                return QSize(w, h);
+            }
+        }
+    }
     // SVG 的「原始尺寸」是 intrinsic size，不是按视口栅格化后的位图尺寸——
     // 状态栏/元数据与画布 100% 必须同一口径（Issue #56）。
     if (SvgLoader::isSvgPath(m_currentPath)) {
@@ -6018,6 +6032,11 @@ void MainWindow::updateInfoOverlay()
     }
     if (m_pyramid && m_pyramidPath == m_currentPath && !m_pyramid->info().hasReduced) {
         parts << tr("无缩略层·总览为抽样");
+    }
+    // #73：位图是按视口降采样的全览，不是逐像素原图。明确标出来，避免用户
+    // 以为放大后看到的就是原始细节（补细节属 #25 阶段二）。
+    if (!m_currentImage.text(QStringLiteral("soleview/sourceWidth")).isEmpty()) {
+        parts << tr("概览");
     }
     if (!m_iccFallbackPath.isEmpty() && m_iccFallbackPath == m_currentPath) {
         parts << tr("ICC·已回退安全解码");

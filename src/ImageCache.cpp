@@ -4,6 +4,7 @@
 
 #include "BootPreloader.h"
 #include "PerfProbe.h"
+#include "RegionProvider.h"
 #include <QCoreApplication>
 
 #include <QFutureWatcher>
@@ -1016,6 +1017,15 @@ bool ImageCache::startPreviewDecode(const QString &path, const QSize &previewSiz
     if (!previewOn) {
         return false;
     }
+    // #73：能走全览降采样的大图，全量车道已经是一次低成本读取（3.3 s / 十几 MB），
+    // 预览车道再解一遍只会互相抢 CPU（实测同一张 152 MB PNG 并行解，两条路各慢到
+    // 6.2 s）。这里直接放弃预览，把这张图完全交给全量车道。
+    if (RegionProvider::supportsOverview(path)) {
+        QImageReader probe(path);
+        if (RegionProvider::wantsOverview(probe.size(), previewSize)) {
+            return false;
+        }
+    }
     const bool noRaw = Config::instance().noRawLoad();
     const bool rawThumb = Config::instance().rawThumbnail();
     if (isRawFilePath(path) && (noRaw || !rawThumb)) {
@@ -1417,31 +1427,54 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
         QString readerError;
         LoadErrorCategory loadCategory = LoadErrorCategory::None;
         bool viaHeif = false;   // 扩展名被改坏的 HEIF：已由 libheif 解出，勿二次 tone map
+        bool viaOverview = false;   // #73：大图走全览降采样，不是全量解码
         if (!rawFile) {
-            QImageReader reader(path);
-            reader.setAutoTransform(true);
-            // BUG-20261127-02：门限外不落到 QImage 申请内存（1-bit 亿级 TIF 展开
-            // 就是几十 GB，OOM 闪退）。这里只读头部拿尺寸，直接按 TooLarge 回主
-            // 线程；门限内的图照旧全量解。
-            const QSize srcSize = reader.size();
-            if (DecodeLimits::exceeds(srcSize)) {
-                readerError = QStringLiteral("too-large: %1x%2").arg(srcSize.width()).arg(srcSize.height());
-                loadCategory = LoadErrorCategory::TooLarge;
-            } else {
-                rawImg = reader.read();
-                if (rawImg.isNull() && sniffHeifHeader(path)) {
-                    // 后缀被改坏（.bin / 无后缀）的 HEIC/AVIF：标准解码失败后按
-                    // ftyp 头认一次，认得出再交给 libheif。
-                    QString heifErr;
-                    rawImg = loadHeifImage(path, &heifErr, hdrTonemap);
-                    viaHeif = !rawImg.isNull();
+            // #73 / #25 阶段一：大图先出全览，不分配整图。
+            // 关键：必须用 RegionProvider::probeSize 读 IHDR 拿尺寸，不能先构造
+            // QImageReader —— 实测 `QImageReader(path)` + setAutoTransform 在
+            // 152 MB 的 PNG 上要 3002 ms，而 size() 本身只要 0.2 ms。绕开它，
+            // 32000×9038 从 6.2 s 降到 3.1 s；不绕开，省下的时间会被探测吃回去。
+            if (RegionProvider::supportsOverview(path)) {
+                const QSize ovSize = RegionProvider::probeSize(path);
+                if (ovSize.isValid() && DecodeLimits::exceeds(ovSize)) {
+                    readerError = QStringLiteral("too-large: %1x%2")
+                                      .arg(ovSize.width())
+                                      .arg(ovSize.height());
+                    loadCategory = LoadErrorCategory::TooLarge;
+                } else if (ovSize.isValid()
+                           && RegionProvider::wantsOverview(ovSize, previewSize)) {
+                    QString overviewErr;
+                    rawImg = RegionProvider::readOverview(path, previewSize, &overviewErr);
+                    viaOverview = !rawImg.isNull();
                 }
-                if (rawImg.isNull()) {
-                    const QByteArray formats = QImageReader::supportedImageFormats().join(',');
-                    readerError = QStringLiteral("QImageReader: %1; format=%2; supported=%3")
-                                      .arg(reader.errorString(),
-                                           QString::fromLatin1(reader.format()),
-                                           formats);
+            }
+            // 全览未接管（格式不支持 / 尺寸不够 / 读失败）才走原路径，行为不变。
+            if (!viaOverview && loadCategory == LoadErrorCategory::None) {
+                QImageReader reader(path);
+                reader.setAutoTransform(true);
+                // BUG-20261127-02：门限外不落到 QImage 申请内存（1-bit 亿级 TIF 展开
+                // 就是几十 GB，OOM 闪退）。这里只读头部拿尺寸，直接按 TooLarge 回主
+                // 线程；门限内的图照旧全量解。
+                const QSize srcSize = reader.size();
+                if (DecodeLimits::exceeds(srcSize)) {
+                    readerError = QStringLiteral("too-large: %1x%2").arg(srcSize.width()).arg(srcSize.height());
+                    loadCategory = LoadErrorCategory::TooLarge;
+                } else {
+                    rawImg = reader.read();
+                    if (rawImg.isNull() && sniffHeifHeader(path)) {
+                        // 后缀被改坏（.bin / 无后缀）的 HEIC/AVIF：标准解码失败后按
+                        // ftyp 头认一次，认得出再交给 libheif。
+                        QString heifErr;
+                        rawImg = loadHeifImage(path, &heifErr, hdrTonemap);
+                        viaHeif = !rawImg.isNull();
+                    }
+                    if (rawImg.isNull()) {
+                        const QByteArray formats = QImageReader::supportedImageFormats().join(',');
+                        readerError = QStringLiteral("QImageReader: %1; format=%2; supported=%3")
+                                          .arg(reader.errorString(),
+                                               QString::fromLatin1(reader.format()),
+                                               formats);
+                    }
                 }
                 // TIFF 容器套 RAW（Kodak DCS 等）：QImageReader 读出内嵌小缩略图并
                 // 「成功」返回（见 isEmbeddedPreview），全尺寸图永远上不了屏。这里
@@ -1478,7 +1511,8 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
         // 全图解码完成：后台一次性做完 ICC→sRGB / tone map，就绪帧再回主线程。
         // libheif 已在解码层做过 tone map / 抖动，只补 ICC。
         PerfProbe::mark(seq, "read-decode-done",
-                        rawFile ? "raw" : (viaHeif ? "heif-sniff" : "qimagereader"));
+                        viaOverview ? "overview"
+                                    : (rawFile ? "raw" : (viaHeif ? "heif-sniff" : "qimagereader")));
         const QImage img = viaHeif ? DisplayFrame::prepare(path, rawImg, {imageIcc, false}, seq)
                                    : prepareFrame(rawImg);
         QMetaObject::invokeMethod(guard, [this, path, img, readerError, loadCategory, generation, seq]() {

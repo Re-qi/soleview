@@ -34,6 +34,29 @@ if(PkgConfig_FOUND)
     pkg_check_modules(LIBTIFF QUIET IMPORTED_TARGET libtiff-4)
     # RAR4/RAR5 直读（候选 #41）：libarchive 可选，缺失时 RarArchive 退化为明确拒绝。
     pkg_check_modules(LIBARCHIVE QUIET IMPORTED_TARGET libarchive)
+    # 大图全览降采样（#73 / #25 阶段一）：libpng 逐行读，缺失时 RegionProvider
+    # 全部返回空、回退原全量路径，不影响任何格式。
+    pkg_check_modules(LIBPNG QUIET IMPORTED_TARGET libpng)
+endif()
+
+# libpng 优先静态链接，避免发布包新增 libpng16.dll（pkg-config 的 -lpng16 会优先
+# 选中 import lib libpng16.dll.a）。主程序与 imagecache 测试共用这两个变量。
+set(SOLEVIEW_PNG_LIBS "")
+set(SOLEVIEW_PNG_DEFS "")
+if(LIBPNG_FOUND)
+    find_library(PNG_STATIC_LIB NAMES libpng16.a libpng.a
+                 PATHS ${LIBPNG_LIBRARY_DIRS} NO_DEFAULT_PATH)
+    find_library(Z_STATIC_LIB NAMES libz.a
+                 PATHS ${LIBPNG_LIBRARY_DIRS} NO_DEFAULT_PATH)
+    if(PNG_STATIC_LIB AND Z_STATIC_LIB)
+        set(SOLEVIEW_PNG_LIBS ${PNG_STATIC_LIB} ${Z_STATIC_LIB})
+    else()
+        set(SOLEVIEW_PNG_LIBS PkgConfig::LIBPNG)
+    endif()
+    set(SOLEVIEW_PNG_DEFS HAS_LIBPNG=1)
+    message(STATUS "libpng overview: ${SOLEVIEW_PNG_LIBS}")
+else()
+    message(STATUS "libpng not found: 大图全览降采样不可用，回退全量解码")
 endif()
 
 # 完整性级别标签修正（2026-11-28 排查纯逻辑红测与 GUI 弹窗用例）：
@@ -76,6 +99,9 @@ add_executable(soleview WIN32
     src/ZoomMotion.cpp
     src/ZoomMotion.h
     src/ImageCache.cpp
+    # 大图全览降采样（#73 / #25 阶段一）
+    src/RegionProvider.cpp
+    src/RegionProvider.h
     # S3a 原生分块 TIFF 瓦片引擎（Refs #60）：libtiff 客户端读取 + 独立瓦片项
     src/PyramidEngine.cpp
     src/PyramidEngine.h
@@ -221,6 +247,11 @@ qt_add_translations(soleview
 )
 
 target_include_directories(soleview PRIVATE third_party/psd_sdk)
+if(LIBPNG_FOUND)
+    target_include_directories(soleview PRIVATE ${LIBPNG_INCLUDE_DIRS})
+    target_compile_definitions(soleview PRIVATE ${SOLEVIEW_PNG_DEFS})
+    target_link_libraries(soleview PRIVATE ${SOLEVIEW_PNG_LIBS})
+endif()
 
 target_link_libraries(soleview PRIVATE
     Qt6::Widgets
@@ -953,9 +984,17 @@ if(BUILD_TESTING)
         src/ToneMap.cpp
         src/Config.cpp
         src/DockLayout.cpp
+        # ImageCache 引用 RegionProvider（#73），测试目标同样要编进来
+        src/RegionProvider.cpp
+        src/RegionProvider.h
     )
     target_include_directories(soleview-imagecache-test PRIVATE src third_party/psd_sdk ${CMAKE_CURRENT_SOURCE_DIR}/shared)
     target_link_libraries(soleview-imagecache-test PRIVATE Qt6::Widgets Qt6::Concurrent Qt6::Svg Psd)
+    if(LIBPNG_FOUND)
+        target_include_directories(soleview-imagecache-test PRIVATE ${LIBPNG_INCLUDE_DIRS})
+        target_compile_definitions(soleview-imagecache-test PRIVATE ${SOLEVIEW_PNG_DEFS})
+        target_link_libraries(soleview-imagecache-test PRIVATE ${SOLEVIEW_PNG_LIBS})
+    endif()
     if(WIN32)
         target_link_libraries(soleview-imagecache-test PRIVATE windowscodecs gdiplus)
     endif()

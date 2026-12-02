@@ -3,6 +3,7 @@
 #include "ArchiveStore.h"
 #include "Config.h"
 #include "DecodeLimits.h"
+#include "RegionProvider.h"
 #include "DecodeService.h"
 #include "DisplayFrame.h"
 #include "ExtraImageLoader.h"
@@ -94,16 +95,33 @@ QImage decodeAndPrepare(const QString &path, const Options &opt)
     QImage img;
     // #37 同源风险：任何整图解码入口在 read() 之前都要过同一道门限。
     // 门限外返回空图（不申请内存），前台会按原拒绝路径报 TooLarge。
-    QImageReader probe(path);
-    if (DecodeLimits::exceeds(probe.size())) {
+    // #73：PNG 用轻量头解析拿尺寸，绕开 QImageReader 的构造开销（152 MB 的图
+    // 上构造 + setAutoTransform 实测要 3 秒）。
+    QSize srcSize;
+    if (RegionProvider::supportsOverview(path)) {
+        srcSize = RegionProvider::probeSize(path);
+    }
+    if (!srcSize.isValid()) {
+        QImageReader probe(path);
+        srcSize = probe.size();
+    }
+    if (DecodeLimits::exceeds(srcSize)) {
         return QImage();
     }
-    if (ExtraImageLoader::isExtraPath(path)) {
-        img = ExtraImageLoader::load(path, QSize(), &err, &cat, opt.hdrTonemap, opt.hdrEv);
-    } else {
-        QImageReader reader(path);
-        reader.setAutoTransform(true);
-        img = reader.read();
+    // #73：预解码阶段对大图也走全览降采样。否则这里全量解 6 s，前台 worker
+    // 等 3 s 超时后再自己解一遍——同一张图解两次，首屏直接翻倍。
+    if (RegionProvider::supportsOverview(path)
+        && RegionProvider::wantsOverview(srcSize, QSize())) {
+        img = RegionProvider::readOverview(path, QSize(), &err);
+    }
+    if (img.isNull()) {
+        if (ExtraImageLoader::isExtraPath(path)) {
+            img = ExtraImageLoader::load(path, QSize(), &err, &cat, opt.hdrTonemap, opt.hdrEv);
+        } else {
+            QImageReader reader(path);
+            reader.setAutoTransform(true);
+            img = reader.read();
+        }
     }
     if (img.isNull()) {
         return QImage();
