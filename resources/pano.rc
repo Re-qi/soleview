@@ -1,0 +1,47 @@
+// SoleView 360 panorama viewer -- PE resources.
+//
+// Separate from app.rc because the panoramic component is a distinct executable:
+// Explorer's taskbar/Alt-Tab entry, shortcut icons and the "Details" tab all read
+// these values per-exe. Before this file existed soleview-pano.exe had no
+// RT_GROUP_ICON at all, so its taskbar button was a blank generic square.
+//
+// windres resolves the ICON path relative to its working directory, so CMake
+// passes --include-dir=<src>/resources. Keep this file ASCII-only.
+
+IDI_ICON1 ICON "soleview.ico"
+
+#include "qv_version.h"
+
+// windres does not pull in windows.h; spell the enums out instead.
+#define VOS_NT_WINDOWS32 0x00040004L
+#define VFT_APP          0x00000001L
+#define VFT2_UNKNOWN     0x00000000L
+
+1 VERSIONINFO
+FILEVERSION    QV_VER_MAJOR,QV_VER_MINOR,QV_VER_PATCH,QV_VER_BUILD
+PRODUCTVERSION QV_VER_MAJOR,QV_VER_MINOR,QV_VER_PATCH,QV_VER_BUILD
+FILEFLAGSMASK  0x3fL
+FILEFLAGS      0x0L
+FILEOS         VOS_NT_WINDOWS32
+FILETYPE       VFT_APP
+FILESUBTYPE    VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName",      "SoleView Project"
+            VALUE "FileDescription",  "SoleView 360 Panorama Viewer"
+            VALUE "FileVersion",      QV_VERSION_STR
+            VALUE "InternalName",     "soleview-pano"
+            VALUE "LegalCopyright",   "MIT License"
+            VALUE "OriginalFilename", "soleview-pano.exe"
+            VALUE "ProductName",      "SoleView"
+            VALUE "ProductVersion",   QV_VERSION_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

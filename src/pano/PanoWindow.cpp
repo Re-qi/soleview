@@ -3,6 +3,7 @@
 #include "PanoGlobe.h"
 
 #include <QFileInfo>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
@@ -10,6 +11,7 @@
 #include <QPushButton>
 #include <QScreen>
 #include <QVBoxLayout>
+#include <cmath>
 
 namespace {
 
@@ -36,29 +38,34 @@ QString hudQss()
 
 PanoWindow::PanoWindow(const QString &imagePath, double heading, double pitch, double fov,
                        QWidget *parent, float exposureEv)
-    : QWidget(parent, Qt::Window)
+    // 必须显式补齐装饰位：只写 Qt::Window 会让 Qt 跳过默认的标题栏/系统菜单/按钮，
+    // 窗口变成一块无边框黑屏——左上角没有图标与标题、无法拖动也无法点关闭，
+    // 任务栏里也只是一个认不出的空窗口。
+    : QWidget(parent, Qt::Window | Qt::WindowTitleHint | Qt::WindowSystemMenuHint
+                        | Qt::WindowMinimizeButtonHint | Qt::WindowMaximizeButtonHint
+                        | Qt::WindowCloseButtonHint)
 {
     setAttribute(Qt::WA_DeleteOnClose, false);
-    setWindowTitle(tr("360° 全景 — %1").arg(QFileInfo(imagePath).fileName()));
+    // 防止拖成一条缝后渲染区高度为 0（paintEvent 会除零取样子步长）。
+    setMinimumSize(640, 480);
     setStyleSheet(QStringLiteral("background:%1;").arg(QLatin1String(kBackdrop)));
 
+    buildUi();
+    // 首次加载：窗口首次 openImage 时还未显示，syncWindowForImage 会把它居中。
+    m_ok = openImage(imagePath, heading, pitch, fov, exposureEv);
+}
+
+void PanoWindow::buildUi()
+{
     auto *lay = new QVBoxLayout(this);
     lay->setContentsMargins(0, 0, 0, 0);
     lay->setSpacing(0);
 
     m_globe = new PanoGlobe(this);
-    QString error;
-    if (!m_globe->load(imagePath, &error, exposureEv)) {
-        // 主程序已在入口处确认过可读性；走到这里说明文件在打开瞬间被改/被锁，
-        // 直接把原因带回去，由主程序 toast 出来，不让用户面对一块黑屏。
-        setProperty("panoError", error);
-        return;
-    }
     lay->addWidget(m_globe);
-    m_globe->setInitialView(heading, pitch, fov);
-    m_ok = true;
 
     // —— 底部操作条（重置视角 / 当前视野 / 用法提示）——
+    // 独立浮层而不是参与布局：贴底居中、压在球面上，不挤压渲染区高度。
     m_hud = new QWidget(this);
     m_hud->setObjectName(QStringLiteral("panoHud"));
     m_hud->setAttribute(Qt::WA_StyledBackground, true);
@@ -84,24 +91,68 @@ PanoWindow::PanoWindow(const QString &imagePath, double heading, double pitch, d
     m_hud->adjustSize();
     connect(m_globe, &PanoGlobe::viewChanged, this, [this]() { syncHud(); });
     syncHud();
+}
 
-    // 初始尺寸：优先按图片宽高比的 70%，夹在屏幕可用区域内，居中。
+bool PanoWindow::openImage(const QString &imagePath, double heading, double pitch, double fov,
+                           float exposureEv)
+{
+    if (!m_globe)
+        return false;
+
+    QString error;
+    if (!m_globe->load(imagePath, &error, exposureEv)) {
+        // PanoGlobe::load 的所有失败分支都在改写 m_src 之前返回，当前画面保持原样。
+        setProperty("panoError", error);
+        return false;
+    }
+
+    m_imagePath = imagePath;
+    setProperty("panoError", QString());
+    m_globe->setInitialView(heading, pitch, std::fabs(fov) > 0.0 ? fov : 75.0);
+    syncHud();
+    // 首次（窗口尚未显示）居中到屏幕；换图时以原窗口中心为锚，避免窗口在屏幕上跳。
+    syncWindowForImage(!isVisible());
+    return true;
+}
+
+void PanoWindow::syncWindowForImage(bool recenter)
+{
+    setWindowTitle(tr("360° 全景 — %1").arg(QFileInfo(m_imagePath).fileName()));
+
+    // 目标尺寸：优先按图片宽高比推到 1280 宽，高度夹在 520~900，再收进屏幕可用区。
     QSize target(1280, 800);
-    const QSize src = m_globe->sourceSize();
+    const QSize src = m_globe ? m_globe->sourceSize() : QSize();
     if (src.isValid() && src.height() > 0) {
         const double aspect = static_cast<double>(src.width()) / src.height();
         target = QSize(1280, qRound(1280.0 / qMax(1.0, aspect)));
         target.setHeight(qBound(520, target.height(), 900));
     }
-    if (QScreen *screen = this->screen()) {
-        const QRect avail = screen->availableGeometry();
-        target.setWidth(qMin(target.width(), avail.width() - 80));
-        target.setHeight(qMin(target.height(), avail.height() - 80));
-        resize(target);
-        move(avail.center() - QRect(QPoint(0, 0), target).center());
-    } else {
-        resize(target);
+
+    QScreen *scr = this->screen();
+    if (!scr)
+        scr = QGuiApplication::primaryScreen();
+    if (scr) {
+        const QRect avail = scr->availableGeometry();
+        target.setWidth(qMin(target.width(), qMax(320, avail.width() - 80)));
+        target.setHeight(qMin(target.height(), qMax(240, avail.height() - 80)));
     }
+    resize(target);
+
+    if (!scr)
+        return;
+    const QRect avail = scr->availableGeometry();
+    QPoint topLeft;
+    if (recenter) {
+        topLeft = avail.center() - QRect(QPoint(0, 0), target).center();
+    } else {
+        // 换图时窗口中心保持不动：用户可能已经把窗口摆到了副屏或某个角落。
+        topLeft = frameGeometry().center() - QRect(QPoint(0, 0), target).center();
+    }
+    const int maxX = qMax(avail.left(), avail.right() - target.width() + 1);
+    const int maxY = qMax(avail.top(), avail.bottom() - target.height() + 1);
+    topLeft.setX(qBound(avail.left(), topLeft.x(), maxX));
+    topLeft.setY(qBound(avail.top(), topLeft.y(), maxY));
+    move(topLeft);
 }
 
 void PanoWindow::paintEvent(QPaintEvent *)

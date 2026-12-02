@@ -410,7 +410,7 @@ add_executable(soleview-pano WIN32
 target_include_directories(soleview-pano PRIVATE src)
 target_compile_definitions(soleview-pano PRIVATE
     SOLEVIEW_PANO_VERSION="${PROJECT_VERSION}")
-target_link_libraries(soleview-pano PRIVATE Qt6::Widgets)
+target_link_libraries(soleview-pano PRIVATE Qt6::Widgets Qt6::Network)
 if(OPENEXR_FOUND)
     target_link_libraries(soleview-pano PRIVATE PkgConfig::OPENEXR)
     target_compile_definitions(soleview-pano PRIVATE HAS_OPENEXR=1)
@@ -419,6 +419,16 @@ set_target_properties(soleview-pano PROPERTIES
     OUTPUT_NAME "soleview-pano"
     WIN32_EXECUTABLE TRUE
 )
+if(WIN32)
+    # 图标 + VERSIONINFO 必须编进 PE 本体：任务栏按钮、Alt+Tab、资源管理器
+    # 「详细信息」读取的都是 exe 自己的 RT_GROUP_ICON / 版本资源，窗口内
+    # setWindowIcon 覆盖不到这些位置（此前全景窗口在任务栏里是一个空白方块）。
+    target_sources(soleview-pano PRIVATE resources/pano.rc resources/pano.qrc)
+    set_source_files_properties(resources/pano.rc PROPERTIES
+        COMPILE_OPTIONS "--include-dir=${CMAKE_CURRENT_SOURCE_DIR}/resources;--include-dir=${CMAKE_CURRENT_BINARY_DIR}"
+        OBJECT_DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/qv_version.h"
+    )
+endif()
 soleview_reset_integrity_label(soleview-pano)
 
 # ===========================================================================
