@@ -568,6 +568,13 @@ void ImageCache::bumpGeneration()
 void ImageCache::requestFull(const QString &path, const QSize &previewSize, bool preempt,
                              bool deferFull, bool spreadFill)
 {
+    // #79 探针：谁在派发全量解码（打开/preempt/升级）。与 decode-task 按时间对齐。
+    {
+        const QByteArray d = QByteArrayLiteral("preempt=") + QByteArray::number(preempt ? 1 : 0)
+                           + QByteArrayLiteral(" defer=") + QByteArray::number(deferFull ? 1 : 0)
+                           + QByteArrayLiteral(" force=") + QByteArray::number(m_forceFull.contains(path) ? 1 : 0);
+        PerfProbe::mark(PerfProbe::currentSeq(), "req-full", d.constData());
+    }
     m_previewSize = previewSize;
     m_lastRequestedPath = path;
     m_previewSeq->fetch_add(1, std::memory_order_acq_rel);
@@ -1204,6 +1211,16 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
     DecodeService::instance().submit(DecodeService::Lane::Heavy, [this, guard = QPointer<ImageCache>(this), path, previewSize, generation, noRaw,
                                       hdrTonemap, imageIcc, hdrEv, cancel, seq, evictRetried,
                                       forceFull]() {
+        // #79 探针：给本次解码一个任务号，账本行与 perf 行都带上，用于判断
+        // 「同一张图被派发两次」还是「存在第二条未预留的解码路径」。
+        static std::atomic<quint64> s_taskSeq{0};
+        const quint64 taskId = s_taskSeq.fetch_add(1, std::memory_order_relaxed) + 1;
+        MemoryBudgetLedger::setThreadTaskTag(taskId);
+        {
+            const QByteArray taskDetail =
+                QByteArrayLiteral("task=") + QByteArray::number(qulonglong(taskId));
+            PerfProbe::mark(seq, "decode-task", taskDetail.constData());
+        }
         // 后台帧准备：与基线主线程旧路径同一操作、同一顺序（先 toneMap 再 ICC→sRGB）。
         const DisplayFrame::PrepareOptions frameOpt{imageIcc, hdrTonemap};
         auto prepareFrame = [&frameOpt, &path, seq](const QImage &im) {
@@ -1663,6 +1680,7 @@ void ImageCache::requestFullResolution(const QString &path, const QSize &preview
     }
     m_upgradePending.insert(path);
     m_forceFull.insert(path);
+    PerfProbe::mark(PerfProbe::currentSeq(), "req-resolution", "zoom>=95%");
     requestFull(path, previewSize, false, false, false);
 }
 
@@ -1699,6 +1717,7 @@ void ImageCache::scheduleUpgradeIfOverview(const QString &path, const QImage &sh
             }
             m_upgradePending.insert(p);
             m_forceFull.insert(p);
+            PerfProbe::mark(PerfProbe::currentSeq(), "req-dwell", "1500ms");
             requestFull(p, m_previewSize, false, false, false);
         });
     }

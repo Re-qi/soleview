@@ -81,8 +81,12 @@ public:
     bool reserveInFlight(qint64 estimatedBytes);
     void releaseInFlight(qint64 bytes);
 
-    // 下溢计数（#78）：releaseInFlight 收到的字节数超过当前在飞水位时累加。
-    // 正常流程应恒为 0；非 0 说明存在重复释放或额度归属错乱，是「只释放一次」
+    // #79 探针：给当前线程打一个解码任务号，memProbe 会在 detail 末尾追加
+    // " task=<n>"。用于把每次 reserve/release 与当次解码对齐，判断是「重复派发」
+    // 还是「第二条解码路径」。只影响探针输出，不参与任何账目计算。
+    static void setThreadTaskTag(quint64 tag);
+
+    // 下溢计数（#78）：releaseInFlight 收到的字节数超过当前在飞水位时累加。    // 正常流程应恒为 0；非 0 说明存在重复释放或额度归属错乱，是「只释放一次」
     // 这条验收条款唯一可自动取证的信号（探针 detail 会同步标 underflow）。
     qint64 underflowCount() const
     {

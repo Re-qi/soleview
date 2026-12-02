@@ -14,10 +14,30 @@ namespace {
 constexpr qint64 kGiB = qint64(1) << 30;
 constexpr qint64 kMiB = qint64(1) << 20;
 
+// #79：当前线程的解码任务号（0 = 未标注）。reserve/release 与解码在同一 worker
+// 线程上执行，所以 thread_local 足以把账目行与具体某次解码对齐。
+thread_local quint64 t_decodeTaskTag = 0;
+
 // 内存账本探针（验收专用，默认零开销）：SOLEVIEW_MEMORY_PROBE=<CSV> 时追加一行
 // elapsed_us,event,inflight_mb,cache_mb,thumb_mb,watermark_mb,detail。用于取证
 // 「三档内存水位不越界」（§4.4）。入参直接传账本内部原始值，不回调 getter（getter
 // 会再抢同一把锁，持锁调用必死锁）。
+// #79：探针秒表必须锚在进程启动（configure 时），不能锚在「第一次写探针」。
+// 否则若首个 reserve 发生在打开后数秒，它会打印 0，后续 release 打印的是相对
+// 那次 reserve 的差值，看起来就像「解码没记账」——曾据此误报过一单。
+QElapsedTimer &probeTimer()
+{
+    static QElapsedTimer t;
+    return t;
+}
+
+void memProbeAnchor()
+{
+    if (!probeTimer().isValid()) {
+        probeTimer().start();
+    }
+}
+
 inline void memProbe(const char *event, qint64 inflight, qint64 cache, qint64 thumb,
                      qint64 watermark, const char *detail)
 {
@@ -31,14 +51,10 @@ inline void memProbe(const char *event, qint64 inflight, qint64 cache, qint64 th
     }
     if (!f)
         return;
-    static QElapsedTimer t;
-    static bool started = false;
-    if (!started) {
-        t.start();
-        started = true;
-    }
+    memProbeAnchor();
+    const QElapsedTimer &t = probeTimer();
     const qint64 mib = 1024 * 1024;
-    std::fprintf(f, "%lld,%s,%lld,%lld,%lld,%lld,%s\n",
+    std::fprintf(f, "%lld,%s,%lld,%lld,%lld,%lld,%s",
                  static_cast<long long>(t.nsecsElapsed() / 1000),
                  event,
                  static_cast<long long>(inflight / mib),
@@ -46,10 +62,20 @@ inline void memProbe(const char *event, qint64 inflight, qint64 cache, qint64 th
                  static_cast<long long>(thumb / mib),
                  static_cast<long long>(watermark / mib),
                  detail ? detail : "");
+    if (t_decodeTaskTag != 0) {
+        // #79：追加在 detail 尾部而非新列，保持 7 列解析口径不变。
+        std::fprintf(f, " task=%llu", static_cast<unsigned long long>(t_decodeTaskTag));
+    }
+    std::fputc('\n', f);
     std::fflush(f);
 }
 
 } // namespace
+
+void MemoryBudgetLedger::setThreadTaskTag(quint64 tag)
+{
+    t_decodeTaskTag = tag;
+}
 
 MemoryBudgetLedger::Limits MemoryBudgetLedger::limitsFor(qint64 totalPhysBytes)
 {
@@ -114,6 +140,7 @@ void MemoryBudgetLedger::configure(qint64 totalPhysBytes)
             m_limits.lookahead = int(qMin<long long>(v, 16));
         }
     }
+    memProbeAnchor();   // #79：时间基准锚在进程启动
 }
 
 bool MemoryBudgetLedger::overBudget() const
