@@ -811,7 +811,11 @@ QImage decodePcx(const QByteArray &data, QString *errOut, LoadErrorCategory *cat
     const int h = ymax - ymin + 1;
     const int nPlanes = p[65];
     const int bytesPerLine = rd16le(p + 66);
-    if (!validRasterSize(w, h) || bytesPerLine <= 0 || (encoding != 0 && encoding != 1)) {
+    // 每行字节数必须装得下整行像素。PCX 头部可声明任意 bytesPerLine，
+    // 若小于 ceil(w*bpp/8)，后面按 x<w 取像素时会越界读 scan 缓冲区。
+    const qint64 minScanBytes = (qint64(w) * bpp + 7) / 8;
+    if (!validRasterSize(w, h) || bytesPerLine < minScanBytes
+        || (encoding != 0 && encoding != 1)) {
         setFail(QStringLiteral("pcx invalid header"), LoadErrorCategory::Corrupt, errOut, catOut);
         return QImage();
     }
