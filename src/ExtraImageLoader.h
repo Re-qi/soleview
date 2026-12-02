@@ -38,9 +38,12 @@ bool isArchiveExcludedExt(const QString &extLower);
 bool hasMultipleFrames(const QString &path);
 
 // 主解码入口（静态图或动画首帧）。viewportHint 对 WMF/EMF 等矢量格式生效。
+// hdrDecodeThreads：HDR/EXR 解码并行度；1 = 单线程（缩略图并发路径），
+// 0 = 用 HdrExrDecode::decodeThreadCount()（前台正常解码）。只影响速度，不改像素。
 QImage load(const QString &path, const QSize &viewportHint = QSize(),
             QString *errorOut = nullptr, LoadErrorCategory *categoryOut = nullptr,
-            bool toneMapSdr = false, float hdrExposureEv = 0.0f);
+            bool toneMapSdr = false, float hdrExposureEv = 0.0f,
+            int hdrDecodeThreads = 0);
 
 // 解码完整动画帧与每帧时长（毫秒）。支持 Animated WebP、APNG（.apng/.png）、
 // ANI 动标、Animated AVIF/HEICS（T3）、Animated JXL（T3）。

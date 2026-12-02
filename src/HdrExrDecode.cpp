@@ -5,10 +5,14 @@
 
 #include <QFile>
 #include <QFileInfo>
+#include <QRunnable>
+#include <QThread>
+#include <QThreadPool>
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -18,7 +22,9 @@
 #include <ImfChromaticitiesAttribute.h>
 #include <ImfIO.h>
 #include <ImfRgbaFile.h>
+#include <ImfThreading.h>
 #include <ImathBox.h>
+#include <mutex>
 #endif
 
 namespace {
@@ -48,6 +54,246 @@ int meterStep(int w, int h)
     return std::max(1, int(s));
 }
 
+// 解一行 Radiance 扫描线（新式 RLE / 旧式 RLE / 平铺）。
+// out 非空时写 4*w 字节的 RGBE 平面缓冲；out 为空时只走一遍码流、只算下一行起点，
+// 用于顺序生成行偏移表。skip 与 decode 共用这一份逻辑，避免两处解析产生偏差。
+bool decodeRadianceRow(const uchar *p, int n, int w, qint64 start,
+                       uchar *out, qint64 *nextOut, QString *errOut)
+{
+    qint64 pos = start;
+    auto fail = [errOut](QLatin1String msg) -> bool {
+        if (errOut) *errOut = QString(msg);
+        return false;
+    };
+    if (pos + 4 > n) {
+        return fail(QLatin1String("hdr truncated scanline"));
+    }
+    const bool newRle = (w >= 8 && w <= 0x7FFF
+                         && p[pos] == 2 && p[pos + 1] == 2
+                         && (p[pos + 2] & 0x80) == 0
+                         && ((int(p[pos + 2]) << 8) | p[pos + 3]) == w);
+    // 旧式 RLE 的 (1,1,1,e) 游程要复制上一像素；只在本行内回溯，块间无依赖。
+    uchar prev[4] = {0, 0, 0, 0};
+
+    if (newRle) {
+        pos += 4;
+        for (int ch = 0; ch < 4; ++ch) {
+            int x = 0;
+            uchar *plane = out ? out + size_t(ch) * size_t(w) : nullptr;
+            while (x < w) {
+                if (pos >= n) {
+                    return fail(QLatin1String("hdr rle eof"));
+                }
+                const uchar code = p[pos++];
+                if (code > 128) {
+                    const int cnt = code & 127;
+                    if (pos >= n || x + cnt > w) {
+                        return fail(QLatin1String("hdr rle overflow"));
+                    }
+                    const uchar val = p[pos++];
+                    if (plane) {
+                        std::memset(plane + x, val, size_t(cnt));
+                    }
+                    prev[ch] = val;
+                    x += cnt;
+                } else {
+                    const int cnt = code;
+                    if (cnt == 0 || pos + cnt > n || x + cnt > w) {
+                        return fail(QLatin1String("hdr rle raw overflow"));
+                    }
+                    if (plane) {
+                        std::memcpy(plane + x, p + pos, size_t(cnt));
+                    }
+                    pos += cnt;
+                    x += cnt;
+                }
+            }
+        }
+        *nextOut = pos;
+        return true;
+    }
+
+    // Flat / Old RLE
+    int x = 0;
+    int rshift = 0;
+    while (x < w) {
+        if (pos + 4 > n) {
+            return fail(QLatin1String("hdr flat eof"));
+        }
+        const uchar r = p[pos++];
+        const uchar g = p[pos++];
+        const uchar b = p[pos++];
+        const uchar e = p[pos++];
+        if (r == 1 && g == 1 && b == 1) {
+            if (x == 0 || rshift >= 24) {
+                return fail(QLatin1String("hdr old rle invalid"));
+            }
+            const int cnt = int(e) << rshift;
+            rshift += 8;
+            if (x + cnt > w) {
+                return fail(QLatin1String("hdr old rle overflow"));
+            }
+            if (out) {
+                std::memset(out + size_t(x), prev[0], size_t(cnt));
+                std::memset(out + size_t(w) + x, prev[1], size_t(cnt));
+                std::memset(out + size_t(w) * 2 + x, prev[2], size_t(cnt));
+                std::memset(out + size_t(w) * 3 + x, prev[3], size_t(cnt));
+            }
+            x += cnt;
+        } else {
+            if (out) {
+                out[size_t(x)] = r;
+                out[size_t(w) + x] = g;
+                out[size_t(w) * 2 + x] = b;
+                out[size_t(w) * 3 + x] = e;
+            }
+            prev[0] = r;
+            prev[1] = g;
+            prev[2] = b;
+            prev[3] = e;
+            ++x;
+            rshift = 0;
+        }
+    }
+    *nextOut = pos;
+    return true;
+}
+
+// 单像素 RGBE → 线性 RGB；e==0 表示精确黑。
+void linearFromScan(const uchar *scan, int w, int sx, float invExp, float rgb[3])
+{
+    const uchar e = scan[size_t(w) * 3 + sx];
+    if (e == 0) {
+        rgb[0] = rgb[1] = rgb[2] = 0.0f;
+        return;
+    }
+    const float f = std::ldexp(1.0f, int(e) - 128 - 8) * invExp;
+    rgb[0] = (scan[size_t(sx)] + 0.5f) * f;
+    rgb[1] = (scan[size_t(w) + sx] + 0.5f) * f;
+    rgb[2] = (scan[size_t(w) * 2 + sx] + 0.5f) * f;
+}
+
+// 分块解码 + 局部亮度统计：每块独占自己的 Meter 与行区间，块间无共享写入。
+class HdrDecodeTask : public QRunnable
+{
+public:
+    HdrDecodeTask(int y0, int y1, int w, int step, float invExp,
+                  const uchar *p, int n, const std::vector<qint64> &rowStart,
+                  uchar *rgbe, int chunk, std::vector<HdrPreview::Meter> *meters)
+        : m_y0(y0), m_y1(y1), m_w(w), m_step(step), m_invExp(invExp),
+          m_p(p), m_n(n), m_rowStart(rowStart), m_rgbe(rgbe),
+          m_chunk(chunk), m_meters(meters)
+    {
+        setAutoDelete(false);
+    }
+
+    void run() override
+    {
+        std::vector<uchar> scratch(size_t(m_w) * 4);
+        HdrPreview::Meter &meter = (*m_meters)[size_t(m_chunk)];
+        for (int y = m_y0; y < m_y1; ++y) {
+            uchar *dst = m_rgbe ? m_rgbe + size_t(y) * size_t(m_w) * 4 : scratch.data();
+            qint64 next = 0;
+            if (!decodeRadianceRow(m_p, m_n, m_w, m_rowStart[size_t(y)], dst, &next, &m_error)) {
+                m_ok = false;
+                return;
+            }
+            if (y % m_step != 0) {
+                continue;
+            }
+            for (int x = 0; x < m_w; x += m_step) {
+                float rgb[3];
+                linearFromScan(dst, m_w, x, m_invExp, rgb);
+                meter.add(rgb[0], rgb[1], rgb[2]);
+            }
+        }
+    }
+
+    bool ok() const { return m_ok; }
+    const QString &error() const { return m_error; }
+
+private:
+    int m_y0 = 0;
+    int m_y1 = 0;
+    int m_w = 0;
+    int m_step = 1;
+    float m_invExp = 1.0f;
+    const uchar *m_p = nullptr;
+    int m_n = 0;
+    const std::vector<qint64> &m_rowStart;
+    uchar *m_rgbe = nullptr;
+    int m_chunk = 0;
+    std::vector<HdrPreview::Meter> *m_meters = nullptr;
+    bool m_ok = true;
+    QString m_error;
+};
+
+// 分块色调映射：曲线只读共享，各行写入 QImage 的独立扫描线。
+class HdrMapTask : public QRunnable
+{
+public:
+    HdrMapTask(int y0, int y1, int w, int h, bool flipX, bool flipY, float invExp,
+               const uchar *p, int n, const std::vector<qint64> &rowStart,
+               const uchar *rgbe, uchar *base, int bytesPerLine,
+               const HdrPreview::Curve *curve)
+        : m_y0(y0), m_y1(y1), m_w(w), m_h(h), m_flipX(flipX), m_flipY(flipY),
+          m_invExp(invExp), m_p(p), m_n(n), m_rowStart(rowStart), m_rgbe(rgbe),
+          m_base(base), m_bytesPerLine(bytesPerLine), m_curve(curve)
+    {
+        setAutoDelete(false);
+    }
+
+    void run() override
+    {
+        std::vector<uchar> scratch(size_t(m_w) * 4);
+        for (int y = m_y0; y < m_y1; ++y) {
+            const uchar *src = nullptr;
+            if (m_rgbe) {
+                src = m_rgbe + size_t(y) * size_t(m_w) * 4;
+            } else {
+                qint64 next = 0;
+                if (!decodeRadianceRow(m_p, m_n, m_w, m_rowStart[size_t(y)],
+                                       scratch.data(), &next, &m_error)) {
+                    m_ok = false;
+                    return;
+                }
+                src = scratch.data();
+            }
+            const int dstY = m_flipY ? (m_h - 1 - y) : y;
+            uchar *dst = m_base + size_t(dstY) * size_t(m_bytesPerLine);
+            for (int x = 0; x < m_w; ++x) {
+                const int sx = m_flipX ? (m_w - 1 - x) : x;
+                float rgb[3];
+                linearFromScan(src, m_w, sx, m_invExp, rgb);
+                dst[x * 3 + 0] = (*m_curve)(rgb[0]);
+                dst[x * 3 + 1] = (*m_curve)(rgb[1]);
+                dst[x * 3 + 2] = (*m_curve)(rgb[2]);
+            }
+        }
+    }
+
+    bool ok() const { return m_ok; }
+    const QString &error() const { return m_error; }
+
+private:
+    int m_y0 = 0;
+    int m_y1 = 0;
+    int m_w = 0;
+    int m_h = 0;
+    bool m_flipX = false;
+    bool m_flipY = false;
+    float m_invExp = 1.0f;
+    const uchar *m_p = nullptr;
+    int m_n = 0;
+    const std::vector<qint64> &m_rowStart;
+    const uchar *m_rgbe = nullptr;
+    uchar *m_base = nullptr;
+    int m_bytesPerLine = 0;
+    const HdrPreview::Curve *m_curve = nullptr;
+    bool m_ok = true;
+    QString m_error;
+};
+
 } // namespace
 
 namespace HdrExrDecode {
@@ -60,6 +306,13 @@ bool isHdrSuffix(const QString &suffixLower)
 bool isExrSuffix(const QString &suffixLower)
 {
     return suffixLower == QLatin1String("exr");
+}
+
+int decodeThreadCount()
+{
+    // 写死上限 8：DecodeService 另有自己的 QThreadPool，喂满核数会过度订阅。
+    const int ideal = QThread::idealThreadCount();
+    return std::max(1, std::min(ideal, 8));
 }
 
 // 从 EXR 头部（magic + version + 属性表）里取 dataWindow 的 box2i。
@@ -172,12 +425,13 @@ bool probeHeader(const QString &path, int *widthOut, int *heightOut)
 // ---------------------------------------------------------------------------
 // Radiance HDR（.hdr / .pic，RGBE 编码）
 //
-// 两遍扫描：第一遍只累计亮度样本算白点，第二遍按白点曲线写像素。解码是按行
-// 游标推进的，第一遍读完必须回到像素起点重来；这样峰值内存仍只有一条扫描线，
-// 不会为 8K 图额外开一整幅浮点缓冲。
+// 行偏移表 + 分块并行：Radiance 每行 RLE 彼此独立，先用一次结构扫描记下每行
+// 起点，后续「解码 + 亮度统计」与「色调映射」都按行区间丢进专用 QThreadPool。
+// 亮度统计每块一个 Meter，按行序合并，白点与单线程路径逐样本一致。
+// RGBE 缓冲策略不变（16K 为 537 MB，落在 640 MB 门限内）；超大图回退重解 RLE。
 // ---------------------------------------------------------------------------
 QImage decodeRadiance(const QByteArray &data, QString *errOut, LoadErrorCategory *catOut,
-                      float exposureEv)
+                      float exposureEv, int numThreads)
 {
     if (data.size() < 16 || (!data.startsWith("#?RADIANCE") && !data.startsWith("#?RGBE"))) {
         setFail(QStringLiteral("hdr invalid magic"), LoadErrorCategory::Unsupported, errOut, catOut);
@@ -248,116 +502,21 @@ QImage decodeRadiance(const QByteArray &data, QString *errOut, LoadErrorCategory
     }
 
     const uchar *p = reinterpret_cast<const uchar *>(data.constData());
-    std::vector<uchar> scan(size_t(w) * 4);
     const float invExp = 1.0f / exposure;
     const int pixelStart = pos;
 
-    // 一行 RGBE 解码（新式 RLE / 旧式 RLE / 平铺三种编码都写进 scan）。
+    // 顺序结构扫描：只走 RLE 码流、不写像素，得到每行起点；之后各行即可独立解码。
+    std::vector<qint64> rowStart(size_t(h) + 1);
+    rowStart[0] = pixelStart;
     QString scanErr;
-    auto readScanline = [&]() -> bool {
-        if (pos + 4 > n) {
-            scanErr = QStringLiteral("hdr truncated scanline");
-            return false;
+    for (int y = 0; y < h; ++y) {
+        if (!decodeRadianceRow(p, n, w, rowStart[size_t(y)], nullptr,
+                               &rowStart[size_t(y) + 1], &scanErr)) {
+            setFail(scanErr, LoadErrorCategory::Corrupt, errOut, catOut);
+            return QImage();
         }
-        const bool newRle = (w >= 8 && w <= 0x7FFF && p[pos] == 2 && p[pos + 1] == 2
-                             && (p[pos + 2] & 0x80) == 0
-                             && ((int(p[pos + 2]) << 8) | p[pos + 3]) == w);
-        if (newRle) {
-            pos += 4;
-            for (int ch = 0; ch < 4; ++ch) {
-                int x = 0;
-                while (x < w) {
-                    if (pos >= n) {
-                        scanErr = QStringLiteral("hdr rle eof");
-                        return false;
-                    }
-                    const uchar code = p[pos++];
-                    if (code > 128) {
-                        const int cnt = code & 127;
-                        if (pos >= n || x + cnt > w) {
-                            scanErr = QStringLiteral("hdr rle overflow");
-                            return false;
-                        }
-                        const uchar val = p[pos++];
-                        for (int k = 0; k < cnt; ++k) {
-                            scan[size_t(ch) * w + x++] = val;
-                        }
-                    } else {
-                        const int cnt = code;
-                        if (cnt == 0 || pos + cnt > n || x + cnt > w) {
-                            scanErr = QStringLiteral("hdr rle raw overflow");
-                            return false;
-                        }
-                        for (int k = 0; k < cnt; ++k) {
-                            scan[size_t(ch) * w + x++] = p[pos++];
-                        }
-                    }
-                }
-            }
-            return true;
-        }
-        // Flat / Old RLE
-        int x = 0;
-        int rshift = 0;
-        while (x < w) {
-            if (pos + 4 > n) {
-                scanErr = QStringLiteral("hdr flat eof");
-                return false;
-            }
-            const uchar r = p[pos++];
-            const uchar g = p[pos++];
-            const uchar b = p[pos++];
-            const uchar e = p[pos++];
-            if (r == 1 && g == 1 && b == 1) {
-                if (x == 0 || rshift >= 24) {
-                    scanErr = QStringLiteral("hdr old rle invalid");
-                    return false;
-                }
-                const int cnt = int(e) << rshift;
-                rshift += 8;
-                const uchar pr = scan[size_t(x - 1)];
-                const uchar pg = scan[size_t(w) + x - 1];
-                const uchar pb = scan[size_t(w) * 2 + x - 1];
-                const uchar pe = scan[size_t(w) * 3 + x - 1];
-                if (x + cnt > w) {
-                    scanErr = QStringLiteral("hdr old rle overflow");
-                    return false;
-                }
-                for (int k = 0; k < cnt; ++k) {
-                    scan[size_t(x)] = pr;
-                    scan[size_t(w) + x] = pg;
-                    scan[size_t(w) * 2 + x] = pb;
-                    scan[size_t(w) * 3 + x] = pe;
-                    ++x;
-                }
-            } else {
-                scan[size_t(x)] = r;
-                scan[size_t(w) + x] = g;
-                scan[size_t(w) * 2 + x] = b;
-                scan[size_t(w) * 3 + x] = e;
-                ++x;
-                rshift = 0;
-            }
-        }
-        return true;
-    };
+    }
 
-    // 单像素取线性值；e==0 表示精确黑。
-    auto linearAt = [&](int sx, float rgb[3]) {
-        const uchar e = scan[size_t(w) * 3 + sx];
-        if (e == 0) {
-            rgb[0] = rgb[1] = rgb[2] = 0.0f;
-            return;
-        }
-        const float f = std::ldexp(1.0f, int(e) - 128 - 8) * invExp;
-        rgb[0] = (scan[size_t(sx)] + 0.5f) * f;
-        rgb[1] = (scan[size_t(w) + sx] + 0.5f) * f;
-        rgb[2] = (scan[size_t(w) * 2 + sx] + 0.5f) * f;
-    };
-
-    // 单遍解码 + RGBE 缓冲：RLE 是顺序游标，第二遍必然从头重走一遍，纯属重复劳动。
-    // 解码时把 RGBE 存下来（4 B/px），统计与映射都用这份；缓冲上限 144MB
-    // （8K HDR 约 132MB），超出就回退「解两遍」，宁可慢也不把峰值内存再抬一档。
     const quint64 rgbeBytes = quint64(w) * quint64(h) * 4u;
     const bool bufferRgbe = rgbeBytes <= (640ull << 20);   // 16K HDR 的 RGBE 是 537 MB
     std::vector<uchar> rgbe;
@@ -365,49 +524,77 @@ QImage decodeRadiance(const QByteArray &data, QString *errOut, LoadErrorCategory
         rgbe.resize(size_t(rgbeBytes));
     }
 
-    // 第一遍：解码（顺带落进缓冲）+ 统计亮度，定白点。天空穹顶下半球的黑不参与。
+    const int threads = (numThreads == 1) ? 1 : decodeThreadCount();
     const int step = meterStep(w, h);
-    HdrPreview::Meter meter;
-    for (int y = 0; y < h; ++y) {
-        if (!readScanline()) {
-            setFail(scanErr, LoadErrorCategory::Corrupt, errOut, catOut);
+    int chunks = std::max(1, std::min(threads, h));
+    // 每块样本数必须低于 Meter 容量，否则块内提前稀疏化会让合并后的样本序列
+    // 偏离单线程路径（白点/像素不再逐点一致）。绝大多数图片不会触发收缩。
+    const qint64 sampleRows = (qint64(h) + step - 1) / step;
+    const qint64 samplesPerRow = (qint64(w) + step - 1) / step;
+    while (chunks > 1
+           && sampleRows * samplesPerRow / chunks >= HdrPreview::Meter::kCapacity) {
+        --chunks;
+    }
+    std::vector<HdrPreview::Meter> meters(chunks);
+    std::vector<std::unique_ptr<HdrDecodeTask>> decodeTasks;
+    decodeTasks.reserve(size_t(chunks));
+    for (int c = 0; c < chunks; ++c) {
+        const int y0 = h * c / chunks;
+        const int y1 = h * (c + 1) / chunks;
+        decodeTasks.push_back(std::make_unique<HdrDecodeTask>(
+            y0, y1, w, step, invExp, p, n, rowStart,
+            bufferRgbe ? rgbe.data() : nullptr, c, &meters));
+    }
+    if (threads > 1) {
+        QThreadPool pool;
+        pool.setMaxThreadCount(threads);
+        for (const auto &task : decodeTasks) {
+            pool.start(task.get());
+        }
+        pool.waitForDone();
+    } else {
+        decodeTasks.front()->run();
+    }
+    for (const auto &task : decodeTasks) {
+        if (!task->ok()) {
+            setFail(task->error(), LoadErrorCategory::Corrupt, errOut, catOut);
             return QImage();
-        }
-        if (bufferRgbe) {
-            std::memcpy(rgbe.data() + size_t(y) * size_t(w) * 4, scan.data(), size_t(w) * 4);
-        }
-        if (y % step != 0) {
-            continue;
-        }
-        for (int x = 0; x < w; x += step) {
-            float rgb[3];
-            linearAt(x, rgb);
-            meter.add(rgb[0], rgb[1], rgb[2]);
         }
     }
 
+    // 按行序合并各块 Meter，等价于单线程按扫描序 add；白点与曲线逐像素一致。
+    HdrPreview::Meter meter;
+    for (const HdrPreview::Meter &part : meters) {
+        meter.merge(part);
+    }
     const HdrPreview::Curve curve(meter.whitePoint(), exposureEv);
 
-    // 第二遍：有缓冲就直接用它，不再重解 RLE；没有缓冲才回到像素起点重来。
-    if (!bufferRgbe) {
-        pos = pixelStart;
+    // 第二遍：色调映射按行分块并行；曲线只读共享，QImage 各行写入互不重叠。
+    uchar *const imgBase = img.bits();
+    const int bpl = img.bytesPerLine();
+    std::vector<std::unique_ptr<HdrMapTask>> mapTasks;
+    mapTasks.reserve(size_t(chunks));
+    for (int c = 0; c < chunks; ++c) {
+        const int y0 = h * c / chunks;
+        const int y1 = h * (c + 1) / chunks;
+        mapTasks.push_back(std::make_unique<HdrMapTask>(
+            y0, y1, w, h, flipX, flipY, invExp, p, n, rowStart,
+            bufferRgbe ? rgbe.data() : nullptr, imgBase, bpl, &curve));
     }
-    for (int y = 0; y < h; ++y) {
-        if (bufferRgbe) {
-            std::memcpy(scan.data(), rgbe.data() + size_t(y) * size_t(w) * 4, size_t(w) * 4);
-        } else if (!readScanline()) {
-            setFail(scanErr, LoadErrorCategory::Corrupt, errOut, catOut);
-            return QImage();
+    if (threads > 1) {
+        QThreadPool pool;
+        pool.setMaxThreadCount(threads);
+        for (const auto &task : mapTasks) {
+            pool.start(task.get());
         }
-        const int dstY = flipY ? (h - 1 - y) : y;
-        uchar *dst = img.scanLine(dstY);
-        for (int x = 0; x < w; ++x) {
-            const int sx = flipX ? (w - 1 - x) : x;
-            float rgb[3];
-            linearAt(sx, rgb);
-            dst[x * 3 + 0] = curve(rgb[0]);
-            dst[x * 3 + 1] = curve(rgb[1]);
-            dst[x * 3 + 2] = curve(rgb[2]);
+        pool.waitForDone();
+    } else {
+        mapTasks.front()->run();
+    }
+    for (const auto &task : mapTasks) {
+        if (!task->ok()) {
+            setFail(task->error(), LoadErrorCategory::Corrupt, errOut, catOut);
+            return QImage();
         }
     }
     return img;
@@ -476,16 +663,85 @@ bool chromaticitiesToSrgb(const Imf::Header &header, Imath::M44f *out)
     return false;
 }
 
+// EXR 色调映射分块：readPixels 已由 OpenEXR 并行，但逐像素「色彩矩阵 + 曲线」
+// 仍是 134M 次运算（16K 单线程约 5 s，成了新的主瓶颈），这里按行区间并行。
+// 各像素彼此独立、曲线只读共享，写入 QImage 的独立扫描线，输出与单线程逐像素一致。
+class ExrMapTask : public QRunnable
+{
+public:
+    ExrMapTask(int y0, int y1, int w, const Imf::Rgba *pixels, bool convert,
+               const Imath::M44f &matrix, const HdrPreview::Curve *curve,
+               uchar *base, int bytesPerLine)
+        : m_y0(y0), m_y1(y1), m_w(w), m_pixels(pixels), m_convert(convert),
+          m_matrix(matrix), m_curve(curve), m_base(base), m_bytesPerLine(bytesPerLine)
+    {
+        setAutoDelete(false);
+    }
+
+    void run() override
+    {
+        for (int y = m_y0; y < m_y1; ++y) {
+            uchar *dst = m_base + size_t(y) * size_t(m_bytesPerLine);
+            const Imf::Rgba *row = m_pixels + size_t(y) * size_t(m_w);
+            for (int x = 0; x < m_w; ++x) {
+                const Imf::Rgba &px = row[x];
+                float r = float(px.r);
+                float g = float(px.g);
+                float b = float(px.b);
+                if (m_convert) {
+                    const float nr = r * m_matrix[0][0] + g * m_matrix[1][0] + b * m_matrix[2][0];
+                    const float ng = r * m_matrix[0][1] + g * m_matrix[1][1] + b * m_matrix[2][1];
+                    const float nb = r * m_matrix[0][2] + g * m_matrix[1][2] + b * m_matrix[2][2];
+                    r = nr;
+                    g = ng;
+                    b = nb;
+                }
+                dst[x * 4 + 0] = (*m_curve)(r);
+                dst[x * 4 + 1] = (*m_curve)(g);
+                dst[x * 4 + 2] = (*m_curve)(b);
+                const float a = float(px.a);
+                dst[x * 4 + 3] = std::isfinite(a)
+                    ? uchar(std::clamp(int(std::lround(a * 255.0f)), 0, 255))
+                    : 255;
+            }
+        }
+    }
+
+private:
+    int m_y0 = 0;
+    int m_y1 = 0;
+    int m_w = 0;
+    const Imf::Rgba *m_pixels = nullptr;
+    bool m_convert = false;
+    Imath::M44f m_matrix;
+    const HdrPreview::Curve *m_curve = nullptr;
+    uchar *m_base = nullptr;
+    int m_bytesPerLine = 0;
+};
+
+// 进程级 OpenEXR 线程池只初始化一次。main.cpp 启动时也会设同一值；这里兜底覆盖
+// 测试程序与全景组件等不经 main.cpp 的调用方，避免它们仍走默认单线程。
+void ensureExrThreadPool()
+{
+    static std::once_flag once;
+    std::call_once(once, []() {
+        Imf::setGlobalThreadCount(decodeThreadCount());
+    });
+}
+
 } // namespace
 #endif
 
 QImage decodeExr(const QByteArray &data, QString *errOut, LoadErrorCategory *catOut,
-                 float exposureEv)
+                 float exposureEv, int numThreads)
 {
 #ifdef HAS_OPENEXR
     try {
+        ensureExrThreadPool();
         MemoryExrIStream stream(data);
-        Imf::RgbaInputFile file(stream);
+        // 缩略图等并发路径传 numThreads=1，避免多个文件抢进程级全局池；
+        // 前台正常解码用受控的 decodeThreadCount()，读流仍是串行化的安全路径。
+        Imf::RgbaInputFile file(stream, numThreads == 1 ? 1 : decodeThreadCount());
         if (!file.isComplete()) {
             setFail(QStringLiteral("exr incomplete file"), LoadErrorCategory::Corrupt, errOut, catOut);
             return QImage();
@@ -536,29 +792,28 @@ QImage decodeExr(const QByteArray &data, QString *errOut, LoadErrorCategory *cat
 
         QImage img(w, h, QImage::Format_RGBA8888);
         if (img.isNull()) return QImage();
-        for (int y = 0; y < h; ++y) {
-            uchar *dst = img.scanLine(y);
-            for (int x = 0; x < w; ++x) {
-                const Imf::Rgba &px = pixels[y][x];
-                float r = float(px.r);
-                float g = float(px.g);
-                float b = float(px.b);
-                if (convert) {
-                    const float nr = r * toSrgb[0][0] + g * toSrgb[1][0] + b * toSrgb[2][0];
-                    const float ng = r * toSrgb[0][1] + g * toSrgb[1][1] + b * toSrgb[2][1];
-                    const float nb = r * toSrgb[0][2] + g * toSrgb[1][2] + b * toSrgb[2][2];
-                    r = nr;
-                    g = ng;
-                    b = nb;
-                }
-                dst[x * 4 + 0] = curve(r);
-                dst[x * 4 + 1] = curve(g);
-                dst[x * 4 + 2] = curve(b);
-                const float a = float(px.a);
-                dst[x * 4 + 3] = std::isfinite(a)
-                    ? uchar(std::clamp(int(std::lround(a * 255.0f)), 0, 255))
-                    : 255;
+        const int exrThreads = (numThreads == 1) ? 1 : decodeThreadCount();
+        const int exrChunks = std::max(1, std::min(exrThreads, h));
+        uchar *const imgBase = img.bits();
+        const int bpl = img.bytesPerLine();
+        const Imf::Rgba *const pxBase = &pixels[0][0];
+        std::vector<std::unique_ptr<ExrMapTask>> mapTasks;
+        mapTasks.reserve(size_t(exrChunks));
+        for (int c = 0; c < exrChunks; ++c) {
+            const int y0 = h * c / exrChunks;
+            const int y1 = h * (c + 1) / exrChunks;
+            mapTasks.push_back(std::make_unique<ExrMapTask>(
+                y0, y1, w, pxBase, convert, toSrgb, &curve, imgBase, bpl));
+        }
+        if (exrThreads > 1) {
+            QThreadPool pool;
+            pool.setMaxThreadCount(exrThreads);
+            for (const auto &task : mapTasks) {
+                pool.start(task.get());
             }
+            pool.waitForDone();
+        } else {
+            mapTasks.front()->run();
         }
         return img;
     } catch (const std::exception &ex) {

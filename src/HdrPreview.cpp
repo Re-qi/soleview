@@ -63,6 +63,15 @@ void Meter::add(float r, float g, float b)
     addLuma(0.2126f * r + 0.7152f * g + 0.0722f * b);
 }
 
+void Meter::merge(const Meter &other)
+{
+    // 顺序回放 other 的 luma 样本，复用 addLuma 的过滤与恒定内存稀疏化逻辑。
+    // 调用方按行序合并各分块，得到的样本序列与单线程顺序解码逐样本一致。
+    for (float luma : other.m_luma) {
+        addLuma(luma);
+    }
+}
+
 float Meter::whitePoint() const
 {
     if (m_luma.empty()) {

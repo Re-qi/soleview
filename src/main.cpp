@@ -16,8 +16,12 @@
 
 #include <QTimer>
 #include <QTranslator>
+#ifdef HAS_OPENEXR
+#include <ImfThreading.h>
+#endif
 #include "Config.h"
 #include "DecodeLimits.h"
+#include "HdrExrDecode.h"
 #include "LanguageRuntime.h"
 #include "BootPreloader.h"
 #include "MainWindow.h"
@@ -69,6 +73,12 @@ int main(int argc, char *argv[])
     // 高 DPI：Qt6 默认开启，这里显式声明保证跨平台一致
     QApplication app(argc, argv);
     PerfProbe::mark(PerfProbe::StartupSequence, "startup-qt-ready", "");
+#ifdef HAS_OPENEXR
+    // OpenEXR 的全局工作线程数默认 0（单线程），16K EXR 全解码因此慢一个数量级。
+    // 上限钉在 decodeThreadCount()（min(核数,8)）：DecodeService 另有自己的线程池，
+    // 两个池叠加会过度订阅；缩略图路径在 decodeExr 内按文件显式传 1 线程。
+    Imf::setGlobalThreadCount(HdrExrDecode::decodeThreadCount());
+#endif
     // 解码内存门限（BUG-20261127-02）：Qt 6 默认只允许单次解码分配 256 MB，
     // 超过就让 QImageReader 直接失败，6400 万～1 亿像素的大图因此根本打不开，
     // 还被误报成「文件可能已损坏」。抬到与 DecodeLimits 门限相称的额度；
