@@ -1,0 +1,8 @@
+<RCC>
+    <!-- 全景组件只内嵌应用图标：窗口图标 / 任务栏兜底用 :/soleview.ico。
+         刻意不并入主程序的 ui.qrc——那套 Fluent 图标全景窗口一个都不需要，
+         带上只会白白撑大可选组件包。 -->
+    <qresource prefix="/">
+        <file>soleview.ico</file>
+    </qresource>
+</RCC>
