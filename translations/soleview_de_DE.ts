@@ -4579,43 +4579,7 @@ Ursprungswert wiederhergestellt; nichts in die Konfiguration geschrieben.</trans
 「不保存」只放弃这些草稿；浏览页与图像处理/外观页的即时项（缩放记忆 / 文件名浮层 / 动画帧号 / 悬浮提示 / 强锐化 / 缓存下一张 / 缓存大小 / 大图顶部对齐 / 插值 / 快帧策略 / 翻页效果 / GIF 底色 / 画布背景）会回到进入设置时的状态，其余即时设置保留。</source>
             <translation>Ausstehend: %1\n\n„Nicht speichern“ verwirft nur diese Entwürfe; Sofort-Elemente auf den Seiten Anzeigen und Bildverarbeitung/Darstellung (Zoom-Merker / Dateinamen-Overlay / Animations-Bildnummern / Hover-Hinweise / Starkes Schärfen / Nächstes-Bild-Cache / Cache-Größe / Große Bilder oben ausrichten / Interpolation / Schnellbild-Strategie / Blättereffekt / GIF-Hintergrund / Leinwandhintergrund) kehren zum Zustand beim Öffnen der Einstellungen zurück, übrige Soforteinstellungen bleiben.</translation>
         </message>
-    <message><source>旋转保存</source><translation>Drehen/Speichern</translation></message><message><source>图片旋转保存方式</source><translation>Speichermodus für Drehung</translation></message><message><source>仅改预览角度，或把旋转 / 翻转无损写回原文件（不改动压缩数据）</source><translation>Nur Winkelvorschau oder Drehung/Spiegelung verlustfrei in die Originaldatei schreiben (komprimierte Daten unverändert)</translation></message><message><source>仅预览</source><translation>Nur Vorschau</translation></message><message><source>手动保存</source><translation>Manuell speichern</translation></message><message><source>自动保存</source><translation>Automatisch speichern</translation></message>        <message>
-            <source>缓存</source>
-            <translation>Cache</translation>
-        </message>
-        <message>
-            <source>大图预览缓存</source>
-            <translation>Cache für große Bildvorschauen</translation>
-        </message>
-        <message>
-            <source>大图第二次打开时直接读这份缓存，跳过重新解码</source>
-            <translation>Beim zweiten Öffnen wird dieser Cache statt einer erneuten Dekodierung gelesen</translation>
-        </message>
-        <message>
-            <source>清除</source>
-            <translation>Leeren</translation>
-        </message>
-        <message>
-            <source>只删除降采样缓存，不动任何图片文件；清除后下次打开会重新生成</source>
-            <translation>Löscht nur den herunterskalierten Cache; Bilddateien bleiben unberührt. Er wird beim nächsten Öffnen neu erzeugt.</translation>
-        </message>
-        <message>
-            <source>暂无缓存</source>
-            <translation>Noch kein Cache</translation>
-        </message>
-        <message>
-            <source>%1 MB</source>
-            <translation>%1 MB</translation>
-        </message>
-        <message>
-            <source>%1 KB</source>
-            <translation>%1 KB</translation>
-        </message>
-        <message>
-            <source>缓存只存降采样层，删除后重新生成，不影响任何图片文件。</source>
-            <translation>Der Cache enthält nur herunterskalierte Ebenen. Löschen wirkt sich nie auf Ihre Bilddateien aus.</translation>
-        </message>
-</context>
+    <message><source>旋转保存</source><translation>Drehen/Speichern</translation></message><message><source>图片旋转保存方式</source><translation>Speichermodus für Drehung</translation></message><message><source>仅改预览角度，或把旋转 / 翻转无损写回原文件（不改动压缩数据）</source><translation>Nur Winkelvorschau oder Drehung/Spiegelung verlustfrei in die Originaldatei schreiben (komprimierte Daten unverändert)</translation></message><message><source>仅预览</source><translation>Nur Vorschau</translation></message><message><source>手动保存</source><translation>Manuell speichern</translation></message><message><source>自动保存</source><translation>Automatisch speichern</translation></message></context>
         <context>
         <name>ThumbnailBrowser</name>
         <message>

@@ -4579,43 +4579,7 @@ https://github.com/xdsT2/soleview</translation>
 「不保存」只放弃这些草稿；浏览页与图像处理/外观页的即时项（缩放记忆 / 文件名浮层 / 动画帧号 / 悬浮提示 / 强锐化 / 缓存下一张 / 缓存大小 / 大图顶部对齐 / 插值 / 快帧策略 / 翻页效果 / GIF 底色 / 画布背景）会回到进入设置时的状态，其余即时设置保留。</source>
             <translation>待儲存：%1\n\n「不儲存」只放棄這些草稿；瀏覽頁與影像處理／外觀頁的即時項目（縮放記憶 / 檔名浮層 / 動畫影格編號 / 懸浮提示 / 強銳化 / 快取下一張 / 快取大小 / 大圖頂端對齊 / 插值 / 快照策略 / 翻頁效果 / GIF 底色 / 畫布背景）會回到進入設定時的狀態，其餘即時設定保留。</translation>
         </message>
-    <message><source>旋转保存</source><translation>旋轉儲存</translation></message><message><source>图片旋转保存方式</source><translation>圖片旋轉儲存方式</translation></message><message><source>仅改预览角度，或把旋转 / 翻转无损写回原文件（不改动压缩数据）</source><translation>僅預覽角度，或將旋轉 / 翻轉無損寫回原始檔案（不變更壓縮資料）</translation></message><message><source>仅预览</source><translation>僅預覽</translation></message><message><source>手动保存</source><translation>手動儲存</translation></message><message><source>自动保存</source><translation>自動儲存</translation></message>        <message>
-            <source>缓存</source>
-            <translation>快取</translation>
-        </message>
-        <message>
-            <source>大图预览缓存</source>
-            <translation>大圖預覽快取</translation>
-        </message>
-        <message>
-            <source>大图第二次打开时直接读这份缓存，跳过重新解码</source>
-            <translation>大圖第二次開啟時直接讀取這份快取，跳過重新解碼</translation>
-        </message>
-        <message>
-            <source>清除</source>
-            <translation>清除</translation>
-        </message>
-        <message>
-            <source>只删除降采样缓存，不动任何图片文件；清除后下次打开会重新生成</source>
-            <translation>只刪除降取樣快取，不會更動任何圖片檔案；清除後下次開啟會重新產生</translation>
-        </message>
-        <message>
-            <source>暂无缓存</source>
-            <translation>尚無快取</translation>
-        </message>
-        <message>
-            <source>%1 MB</source>
-            <translation>%1 MB</translation>
-        </message>
-        <message>
-            <source>%1 KB</source>
-            <translation>%1 KB</translation>
-        </message>
-        <message>
-            <source>缓存只存降采样层，删除后重新生成，不影响任何图片文件。</source>
-            <translation>快取只存降取樣層，刪除後重新產生，不影響任何圖片檔案。</translation>
-        </message>
-</context>
+    <message><source>旋转保存</source><translation>旋轉儲存</translation></message><message><source>图片旋转保存方式</source><translation>圖片旋轉儲存方式</translation></message><message><source>仅改预览角度，或把旋转 / 翻转无损写回原文件（不改动压缩数据）</source><translation>僅預覽角度，或將旋轉 / 翻轉無損寫回原始檔案（不變更壓縮資料）</translation></message><message><source>仅预览</source><translation>僅預覽</translation></message><message><source>手动保存</source><translation>手動儲存</translation></message><message><source>自动保存</source><translation>自動儲存</translation></message></context>
         <context>
         <name>ThumbnailBrowser</name>
         <message>

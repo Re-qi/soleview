@@ -4579,43 +4579,7 @@ Valor original restaurado; nada se escribió en la configuración.</translation>
 「不保存」只放弃这些草稿；浏览页与图像处理/外观页的即时项（缩放记忆 / 文件名浮层 / 动画帧号 / 悬浮提示 / 强锐化 / 缓存下一张 / 缓存大小 / 大图顶部对齐 / 插值 / 快帧策略 / 翻页效果 / GIF 底色 / 画布背景）会回到进入设置时的状态，其余即时设置保留。</source>
             <translation>Pendiente: %1\n\n«No guardar» solo descarta estos borradores; los elementos inmediatos de las páginas Visualización y Procesamiento de imágenes/Apariencia (memoria de zoom / capa del nombre de archivo / números de fotograma / avisos al pasar / nitidez fuerte / caché de la siguiente / tamaño de caché / alinear arriba las imágenes grandes / interpolación / estrategia de imagen rápida / efecto de paso / fondo GIF / fondo del lienzo) vuelven al estado de al abrir la configuración y el resto de ajustes inmediatos se conserva.</translation>
         </message>
-    <message><source>旋转保存</source><translation>Guardado por rotación</translation></message><message><source>图片旋转保存方式</source><translation>Modo de guardado de rotación</translation></message><message><source>仅改预览角度，或把旋转 / 翻转无损写回原文件（不改动压缩数据）</source><translation>Vista previa del ángulo únicamente, o reescribir la rotación/espejo en el archivo original sin pérdida (datos comprimidos sin cambios)</translation></message><message><source>仅预览</source><translation>Solo vista previa</translation></message><message><source>手动保存</source><translation>Guardar manualmente</translation></message><message><source>自动保存</source><translation>Guardar automáticamente</translation></message>        <message>
-            <source>缓存</source>
-            <translation>Caché</translation>
-        </message>
-        <message>
-            <source>大图预览缓存</source>
-            <translation>Caché de vista previa de imágenes grandes</translation>
-        </message>
-        <message>
-            <source>大图第二次打开时直接读这份缓存，跳过重新解码</source>
-            <translation>La segunda apertura lee esta caché en lugar de volver a decodificar</translation>
-        </message>
-        <message>
-            <source>清除</source>
-            <translation>Borrar</translation>
-        </message>
-        <message>
-            <source>只删除降采样缓存，不动任何图片文件；清除后下次打开会重新生成</source>
-            <translation>Solo borra la caché reducida; los archivos de imagen no se tocan. Se regenera en la próxima apertura.</translation>
-        </message>
-        <message>
-            <source>暂无缓存</source>
-            <translation>Aún no hay caché</translation>
-        </message>
-        <message>
-            <source>%1 MB</source>
-            <translation>%1 MB</translation>
-        </message>
-        <message>
-            <source>%1 KB</source>
-            <translation>%1 KB</translation>
-        </message>
-        <message>
-            <source>缓存只存降采样层，删除后重新生成，不影响任何图片文件。</source>
-            <translation>La caché solo guarda niveles reducidos. Borrarla nunca afecta a tus archivos de imagen.</translation>
-        </message>
-</context>
+    <message><source>旋转保存</source><translation>Guardado por rotación</translation></message><message><source>图片旋转保存方式</source><translation>Modo de guardado de rotación</translation></message><message><source>仅改预览角度，或把旋转 / 翻转无损写回原文件（不改动压缩数据）</source><translation>Vista previa del ángulo únicamente, o reescribir la rotación/espejo en el archivo original sin pérdida (datos comprimidos sin cambios)</translation></message><message><source>仅预览</source><translation>Solo vista previa</translation></message><message><source>手动保存</source><translation>Guardar manualmente</translation></message><message><source>自动保存</source><translation>Guardar automáticamente</translation></message></context>
         <context>
         <name>ThumbnailBrowser</name>
         <message>

@@ -4579,43 +4579,7 @@ https://github.com/xdsT2/soleview</translation>
 「不保存」只放弃这些草稿；浏览页与图像处理/外观页的即时项（缩放记忆 / 文件名浮层 / 动画帧号 / 悬浮提示 / 强锐化 / 缓存下一张 / 缓存大小 / 大图顶部对齐 / 插值 / 快帧策略 / 翻页效果 / GIF 底色 / 画布背景）会回到进入设置时的状态，其余即时设置保留。</source>
             <translation>저장 대기: %1\n\n"저장 안 함"은 이 초안만 버립니다. 보기 페이지와 이미지 처리/화면 구성 페이지의 즉시 항목(확대/축소 기억 / 파일 이름 오버레이 / 애니메이션 프레임 번호 / 마우스 오버 힌트 / 강한 선명화 / 다음 이미지 캐시 / 캐시 크기 / 큰 이미지 위쪽 정렬 / 보간 / 빠른 프레임 전략 / 페이지 넘김 효과 / GIF 바탕색 / 캔버스 배경)은 설정을 열었을 때 상태로 돌아가고 나머지 즉시 설정은 유지됩니다.</translation>
         </message>
-    <message><source>旋转保存</source><translation>회전 저장</translation></message><message><source>图片旋转保存方式</source><translation>회전 저장 방식</translation></message><message><source>仅改预览角度，或把旋转 / 翻转无损写回原文件（不改动压缩数据）</source><translation>각도 미리보기만 하거나, 회전/반전을 원본 파일에 무손실로 다시 씁니다(압축 데이터는 변경되지 않음)</translation></message><message><source>仅预览</source><translation>미리보기만</translation></message><message><source>手动保存</source><translation>수동 저장</translation></message><message><source>自动保存</source><translation>자동 저장</translation></message>        <message>
-            <source>缓存</source>
-            <translation>캐시</translation>
-        </message>
-        <message>
-            <source>大图预览缓存</source>
-            <translation>큰 이미지 미리보기 캐시</translation>
-        </message>
-        <message>
-            <source>大图第二次打开时直接读这份缓存，跳过重新解码</source>
-            <translation>두 번째 열 때 다시 디코딩하지 않고 이 캐시를 읽습니다</translation>
-        </message>
-        <message>
-            <source>清除</source>
-            <translation>지우기</translation>
-        </message>
-        <message>
-            <source>只删除降采样缓存，不动任何图片文件；清除后下次打开会重新生成</source>
-            <translation>축소 캐시만 삭제합니다. 이미지 파일은 건드리지 않으며 다음에 열 때 다시 생성됩니다.</translation>
-        </message>
-        <message>
-            <source>暂无缓存</source>
-            <translation>캐시 없음</translation>
-        </message>
-        <message>
-            <source>%1 MB</source>
-            <translation>%1 MB</translation>
-        </message>
-        <message>
-            <source>%1 KB</source>
-            <translation>%1 KB</translation>
-        </message>
-        <message>
-            <source>缓存只存降采样层，删除后重新生成，不影响任何图片文件。</source>
-            <translation>캐시에는 축소 레벨만 저장됩니다. 지워도 이미지 파일에는 영향이 없습니다.</translation>
-        </message>
-</context>
+    <message><source>旋转保存</source><translation>회전 저장</translation></message><message><source>图片旋转保存方式</source><translation>회전 저장 방식</translation></message><message><source>仅改预览角度，或把旋转 / 翻转无损写回原文件（不改动压缩数据）</source><translation>각도 미리보기만 하거나, 회전/반전을 원본 파일에 무손실로 다시 씁니다(압축 데이터는 변경되지 않음)</translation></message><message><source>仅预览</source><translation>미리보기만</translation></message><message><source>手动保存</source><translation>수동 저장</translation></message><message><source>自动保存</source><translation>자동 저장</translation></message></context>
         <context>
         <name>ThumbnailBrowser</name>
         <message>

@@ -4579,43 +4579,7 @@ Valeur d'origine restaurée ; rien n'a été écrit dans la configuration.</tran
 「不保存」只放弃这些草稿；浏览页与图像处理/外观页的即时项（缩放记忆 / 文件名浮层 / 动画帧号 / 悬浮提示 / 强锐化 / 缓存下一张 / 缓存大小 / 大图顶部对齐 / 插值 / 快帧策略 / 翻页效果 / GIF 底色 / 画布背景）会回到进入设置时的状态，其余即时设置保留。</source>
             <translation>En attente : %1\n\n« Ne pas enregistrer » n'abandonne que ces brouillons ; les éléments immédiats des pages Affichage et Traitement d'images/Apparence (mémoire de zoom / nom de fichier / numéros d'image d'animation / infobulles / accentuation forte / cache de l'image suivante / taille du cache / aligner les grandes images en haut / interpolation / stratégie d'image rapide / effet de page / fond GIF / fond de toile) reviennent à l'état d'ouverture des paramètres, les autres réglages immédiats sont conservés.</translation>
         </message>
-    <message><source>旋转保存</source><translation>Enregistrement par rotation</translation></message><message><source>图片旋转保存方式</source><translation>Mode d'enregistrement de rotation</translation></message><message><source>仅改预览角度，或把旋转 / 翻转无损写回原文件（不改动压缩数据）</source><translation>Aperçu de l'angle uniquement, ou réécrire la rotation/miroir dans le fichier d'origine sans perte (données compressées inchangées)</translation></message><message><source>仅预览</source><translation>Aperçu uniquement</translation></message><message><source>手动保存</source><translation>Enregistrement manuel</translation></message><message><source>自动保存</source><translation>Enregistrement automatique</translation></message>        <message>
-            <source>缓存</source>
-            <translation>Cache</translation>
-        </message>
-        <message>
-            <source>大图预览缓存</source>
-            <translation>Cache d’aperçu des grandes images</translation>
-        </message>
-        <message>
-            <source>大图第二次打开时直接读这份缓存，跳过重新解码</source>
-            <translation>La deuxième ouverture lit ce cache au lieu de décoder à nouveau</translation>
-        </message>
-        <message>
-            <source>清除</source>
-            <translation>Vider</translation>
-        </message>
-        <message>
-            <source>只删除降采样缓存，不动任何图片文件；清除后下次打开会重新生成</source>
-            <translation>Supprime uniquement le cache réduit ; les fichiers image ne sont pas touchés. Il est régénéré à la prochaine ouverture.</translation>
-        </message>
-        <message>
-            <source>暂无缓存</source>
-            <translation>Aucun cache pour l’instant</translation>
-        </message>
-        <message>
-            <source>%1 MB</source>
-            <translation>%1 MB</translation>
-        </message>
-        <message>
-            <source>%1 KB</source>
-            <translation>%1 KB</translation>
-        </message>
-        <message>
-            <source>缓存只存降采样层，删除后重新生成，不影响任何图片文件。</source>
-            <translation>Le cache ne contient que des niveaux réduits. Le vider n’affecte jamais vos fichiers image.</translation>
-        </message>
-</context>
+    <message><source>旋转保存</source><translation>Enregistrement par rotation</translation></message><message><source>图片旋转保存方式</source><translation>Mode d'enregistrement de rotation</translation></message><message><source>仅改预览角度，或把旋转 / 翻转无损写回原文件（不改动压缩数据）</source><translation>Aperçu de l'angle uniquement, ou réécrire la rotation/miroir dans le fichier d'origine sans perte (données compressées inchangées)</translation></message><message><source>仅预览</source><translation>Aperçu uniquement</translation></message><message><source>手动保存</source><translation>Enregistrement manuel</translation></message><message><source>自动保存</source><translation>Enregistrement automatique</translation></message></context>
         <context>
         <name>ThumbnailBrowser</name>
         <message>
