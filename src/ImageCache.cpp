@@ -1333,7 +1333,10 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
             LoadErrorCategory svgCat = LoadErrorCategory::None;
             const QImage decoded = SvgLoader::render(path, previewSize, true, &svgErr, &svgCat);
             PerfProbe::mark(seq, "read-decode-done", "svg");
-            const QImage img = prepareFrame(decoded);
+            QImage img = prepareFrame(decoded);
+            // intrinsic size 必须随图走到画布：100% 按 SVG 原始像素尺寸算，
+            // 而不是按这次按视口栅格化出来的位图尺寸算（Issue #56）。
+            SvgLoader::setIntrinsicSizeHint(&img, SvgLoader::intrinsicSizeHint(decoded));
             QMetaObject::invokeMethod(guard, [this, path, img, svgErr, svgCat, generation, seq]() {
                 PerfProbe::mark(seq, "decode-full", "svg");
                 finishFullDecode(path, img, generation, svgErr, svgCat);

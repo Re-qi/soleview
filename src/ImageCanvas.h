@@ -2,6 +2,7 @@
 
 #include <QColor>
 #include <QElapsedTimer>
+#include <QFutureWatcher>
 #include <QGraphicsView>
 #include <QHash>
 #include <QImage>
@@ -12,6 +13,7 @@
 #include <memory>
 
 #include "MinimapMath.h"
+#include "SvgLoader.h"
 #include "ZoomMotion.h"
 
 class QGraphicsPixmapItem;
@@ -42,6 +44,16 @@ public:
     // 视口，若还套「拉伸小图像」的 100% 上限就会先显示成小一圈、全图到达再弹大。
     // 该标志随本次装图生效并保留到下一次装图（窗口 resize 时沿用同一档）。
     void setPixmap(const QPixmap &pixmap, bool fitAfter = true, bool fitAllowUpscale = false);
+    // 矢量图（SVG）专用：path 非空表示当前画面是矢量，intrinsicSize 是 SVG 自带
+    // 像素尺寸（如 128×96）。设置后 100% 按 intrinsicSize 算，pixmap 只是更高分辨率
+    // 的栅格化结果（通过 devicePixelRatio 折算回逻辑尺寸）；缩放落点 160ms 后若目标
+    // 像素超过当前栅格，会按 natural × zoom × DPR 重新栅格化并原地替换，保持清晰。
+    // 非 SVG 传空 path + 空 size，恢复位图原有的 100% / DPR 语义。
+    void setVectorSource(const QString &path, const QSize &intrinsicSize);
+    QSize logicalSourceSize() const { return m_logicalSourceSize; }
+    QSize sourceRasterSize() const;
+    int vectorRasterCount() const { return m_vectorRasterCount; }
+    bool vectorRasterPending() const { return m_vectorRasterPending; }
     // S3a：把下一次 setPixmap/setPixmapPreservingView 装成瓦片项而不是整图位图。
     // 只由 MainWindow 在原生分块 TIFF 打开路径调用；普通图不触碰。
     void setPendingTiled(const std::shared_ptr<PyramidEngine> &engine, const QSize &sourceSize);
@@ -241,6 +253,13 @@ private:
     // GUI 线程只投任务和应用结果；refreshSampling() 只对「拖窗口」保留 150ms 收尾闸门。
     void refreshSampling();
     void doRefreshSampling();
+    // SVG 重栅格化：缩放落点 → 算目标 → 后台栅格化 → 校验代次后原地换图。
+    void scheduleVectorRaster();
+    void startVectorRaster(qreal zoom, const QSize &target);
+    void applyVectorRaster(quint64 generation, const QString &path, const QImage &image,
+                           const QSize &target, qint64 baseKey);
+    // 给 SVG 的栅格位图补 devicePixelRatio，使其逻辑尺寸回到 intrinsic size。
+    QPixmap adaptVectorPixmap(const QPixmap &src) const;
     // 投后台任务 / 校验并应用回来结果 / 让已上屏与在飞结果一起作废。
     void startPendingSample();
     void applySampleResult(quint64 generation, QImage result, const QSize &target,
@@ -269,6 +288,17 @@ private:
     int edgeTurnDelta(const QPoint &pos) const;
     void updateEdgeHover(const QPoint &pos);
     void placeEdgeArrows();
+
+    // 矢量重栅格化：只有 m_vectorPath 非空时启用。gen/key 双校验保证换图或
+    // 连续缩放后迟到的后台结果不会盖掉当前画面（单飞 + latest-wins）。
+    QString m_vectorPath;
+    QSize m_logicalSourceSize;
+    SvgLoader::SvgRasterGate m_vectorGate;
+    quint64 m_vectorGeneration = 0;
+    qint64 m_vectorBaseKey = 0;
+    int m_vectorRasterCount = 0;
+    bool m_vectorRasterPending = false;
+    QFutureWatcher<QImage> *m_vectorWatcher = nullptr;
 
     QGraphicsPixmapItem *m_item = nullptr;
     TiledImageItem *m_tiledItem = nullptr;   // 非空 = 当前处于 S3a 瓦片模式

@@ -727,6 +727,17 @@ if(BUILD_TESTING)
     soleview_reset_integrity_label(soleview-formats-test)
     soleview_enable_rar(soleview-formats-test)
 
+    # Issue #56：SVG intrinsic size / 栅格硬上限 / 缩放落点防抖纯逻辑（无窗口）。
+    add_executable(soleview-svg-intrinsic-test
+        tests/unit/svg_intrinsic_test.cpp
+        src/SvgLoader.cpp)
+    target_include_directories(soleview-svg-intrinsic-test PRIVATE src third_party/psd_sdk)
+    target_compile_definitions(soleview-svg-intrinsic-test PRIVATE
+        SOLEVIEW_FORMAT_SAMPLES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/format-samples")
+    target_link_libraries(soleview-svg-intrinsic-test PRIVATE Qt6::Gui Qt6::Svg Psd)
+    add_test(NAME svg-intrinsic.pure COMMAND soleview-svg-intrinsic-test)
+    soleview_reset_integrity_label(soleview-svg-intrinsic-test)
+
     add_executable(soleview-display-frame-test
         tests/unit/display_frame_test.cpp
         src/ExifParser.cpp
