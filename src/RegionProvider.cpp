@@ -220,6 +220,90 @@ bool supportsOverview(const QString &path)
 #endif
 }
 
+PngFacts probeFacts(const QString &path)
+{
+    PngFacts facts;
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        return facts;
+    }
+    const QByteArray head = file.read(33);
+    if (head.size() < 33) {
+        return facts;
+    }
+    static const uchar kPngSig[8] = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+    if (std::memcmp(head.constData(), kPngSig, 8) != 0
+        || std::memcmp(head.constData() + 12, "IHDR", 4) != 0) {
+        return facts;
+    }
+    const uchar *p = reinterpret_cast<const uchar *>(head.constData());
+    auto be32 = [p](int off) -> quint32 {
+        return (quint32(p[off]) << 24) | (quint32(p[off + 1]) << 16)
+               | (quint32(p[off + 2]) << 8) | quint32(p[off + 3]);
+    };
+    const quint32 w = be32(16);
+    const quint32 h = be32(20);
+    if (w == 0 || h == 0 || w > 0x7FFFFFFFULL || h > 0x7FFFFFFFULL) {
+        return facts;
+    }
+    facts.w = int(w);
+    facts.h = int(h);
+    facts.bitDepth = int(p[24]);
+    facts.colorType = int(p[25]);
+    facts.interlaced = (p[28] != 0);
+    facts.valid = true;
+
+    // 从 IHDR 之后逐块走，直到 IDAT；只看类型，不读数据体。
+    qint64 pos = 8 + 25;   // 签名 8 + (len4+type4+IHDR13+crc4)
+    while (true) {
+        if (!file.seek(pos)) {
+            break;
+        }
+        const QByteArray ch = file.read(8);
+        if (ch.size() < 8) {
+            break;
+        }
+        const uchar *cp = reinterpret_cast<const uchar *>(ch.constData());
+        const quint32 len = (quint32(cp[0]) << 24) | (quint32(cp[1]) << 16)
+                          | (quint32(cp[2]) << 8) | quint32(cp[3]);
+        const char *type = ch.constData() + 4;
+        if (std::memcmp(type, "IDAT", 4) == 0) {
+            break;
+        }
+        if (std::memcmp(type, "acTL", 4) == 0) {
+            facts.isApng = true;
+        } else if (std::memcmp(type, "iCCP", 4) == 0) {
+            facts.hasIcc = true;
+        } else if (std::memcmp(type, "tRNS", 4) == 0) {
+            facts.hasTrns = true;
+        } else if (std::memcmp(type, "IEND", 4) == 0) {
+            break;
+        }
+        pos += qint64(12) + qint64(len);   // len4+type4 + data + crc4
+    }
+    return facts;
+}
+
+bool tileEligible(const PngFacts &facts, bool sdrOnly)
+{
+    if (!facts.valid || facts.isApng || facts.interlaced) {
+        return false;
+    }
+    if (facts.bitDepth != 8) {
+        return false;   // 16bit 需另做取位，第一刀不接
+    }
+    if (facts.colorType != 0 && facts.colorType != 2 && facts.colorType != 6) {
+        return false;   // 调色板 / gray+alpha 留给后续
+    }
+    if (facts.hasTrns) {
+        return false;   // 单色透明会让 RGB 瓦片与源图不一致
+    }
+    if (sdrOnly && facts.hasIcc) {
+        return false;   // 瓦片层不做 ICC 转换
+    }
+    return true;
+}
+
 QSize probeSize(const QString &path)
 {
     QFile file(path);

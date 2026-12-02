@@ -573,6 +573,20 @@ if(BUILD_TESTING)
     add_test(NAME imageperf.pure COMMAND soleview-imageperf-test)
     soleview_reset_integrity_label(soleview-imageperf-test)
 
+    # #25 K2a：PNG 头部事实与瓦片资格（现造 PNG，验证只读头不误判）。
+    add_executable(soleview-pngfacts-test
+        tests/unit/png_facts_test.cpp
+        src/RegionProvider.cpp)
+    target_include_directories(soleview-pngfacts-test PRIVATE src)
+    target_link_libraries(soleview-pngfacts-test PRIVATE Qt6::Gui Qt6::Network)
+    if(LIBPNG_FOUND)
+        target_include_directories(soleview-pngfacts-test PRIVATE ${LIBPNG_INCLUDE_DIRS})
+        target_compile_definitions(soleview-pngfacts-test PRIVATE ${SOLEVIEW_PNG_DEFS})
+        target_link_libraries(soleview-pngfacts-test PRIVATE ${SOLEVIEW_PNG_LIBS})
+    endif()
+    add_test(NAME pngfacts.pure COMMAND soleview-pngfacts-test)
+    soleview_reset_integrity_label(soleview-pngfacts-test)
+
     # #25 D1：TileStore 纯文件系统语义（键/目录/manifest/瓦片 CRC/LRU/版本清理），
     # 使用 QTemporaryDir 覆盖缓存根，不碰真实 %LOCALAPPDATA%。
     add_executable(soleview-tilestore-test

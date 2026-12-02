@@ -33,4 +33,27 @@ bool wantsOverview(const QSize &src, const QSize &viewport);
 // 峰值内存：一条扫描线 + 目标图。不读整图，不分配整图。
 QImage readOverview(const QString &path, const QSize &maxSize, QString *errOut = nullptr);
 
+// —— #25 阶段二（第一刀 PNG）专用 ——
+
+// PNG 头部事实：解一次 chunk 头到首个 IDAT 即停（1 次 open），不做解码。
+struct PngFacts
+{
+    int w = 0;
+    int h = 0;
+    int bitDepth = 0;
+    int colorType = 0;      // 0=gray 2=RGB 3=palette 4=gray+alpha 6=RGBA
+    bool hasIcc = false;    // 有 iCCP
+    bool hasTrns = false;   // 有 tRNS（调色板/单色透明）
+    bool isApng = false;    // 有 acTL（动图）
+    bool interlaced = false;
+    bool valid = false;
+};
+
+PngFacts probeFacts(const QString &path);
+
+// 是否可走瓦片路径。sdrOnly=true 时排除带 ICC 的图（瓦片层不做 ICC 转换）。
+// 允许 colorType 6，但瓦片存 RGB、alpha 会被丢弃（与全览路径同口径，
+// 半透明区域会显示为原色而非背景混合，属第一刀已知边界）。
+bool tileEligible(const PngFacts &facts, bool sdrOnly = true);
+
 }   // namespace RegionProvider
