@@ -148,6 +148,10 @@ private:
     void startDragDecode();
     void startThumbJobs();
     void insertFull(const QString &path, const QImage &img);
+    // #78：主帧缓存字节的**唯一**回填点。任何对 m_fullCache 的增删（insert /
+    // remove / clear / 淘汰 / 目录回收）之后都必须调用它，否则账本会停在旧高位，
+    // 下一次 reserveInFlight 会按「看着已满」误判预算不足。
+    void syncLedgerCacheBytes();
     // 是否有「当前代次」尚未完成的工作（全图在飞 / 预读在飞）。
     // 只有它才会阻止下一次启动：旧代次的任务已被判定为过期，允许新目标并行解码。
     bool hasCurrentGenWork() const;

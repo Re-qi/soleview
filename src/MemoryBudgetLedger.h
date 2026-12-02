@@ -81,6 +81,15 @@ public:
     bool reserveInFlight(qint64 estimatedBytes);
     void releaseInFlight(qint64 bytes);
 
+    // 下溢计数（#78）：releaseInFlight 收到的字节数超过当前在飞水位时累加。
+    // 正常流程应恒为 0；非 0 说明存在重复释放或额度归属错乱，是「只释放一次」
+    // 这条验收条款唯一可自动取证的信号（探针 detail 会同步标 underflow）。
+    qint64 underflowCount() const
+    {
+        QMutexLocker l(&m_mutex);
+        return m_underflowCount;
+    }
+
     // 剩余在飞水位（字节）。
     qint64 inFlightHeadroom() const
     {
@@ -110,5 +119,6 @@ private:
     qint64 m_thumbCacheBytes = 0;
     qint64 m_inFlightBytes = 0;
     qint64 m_gpuTextureBytes = 0;
+    qint64 m_underflowCount = 0;   // #78：releaseInFlight 下溢次数（正常恒 0）
     EvictFn m_evictor;
 };

@@ -500,6 +500,14 @@ void ImageCache::removeFullEntry(const QString &path)
 {
     m_fullCache.remove(path);
     m_fullMeta.remove(path);
+    syncLedgerCacheBytes();   // #78：单条淘汰也要降水位
+}
+
+// #78：主帧缓存字节的唯一回填点。集中到一处，避免「清空但忘了回填」再次发生
+// （clear()/clearFull() 曾长期漏回填，账本停在旧高位，见 #78）。
+void ImageCache::syncLedgerCacheBytes()
+{
+    DecodeService::instance().ledger().setMainCacheBytes(m_fullCache.totalCost());
 }
 
 bool ImageCache::cacheFresh(const QString &path) const
@@ -700,7 +708,7 @@ void ImageCache::insertFull(const QString &path, const QImage &img)
     }
     m_fullMeta.insert(path, meta);
     // S2.5 内存账本：主帧缓存实际占用回填账本（供 overBudget / 淘汰决策）。
-    DecodeService::instance().ledger().setMainCacheBytes(m_fullCache.totalCost());
+    syncLedgerCacheBytes();
     probeLog(QStringLiteral("cache_insert file=%1 bytes=%2 used=%3 limit_mb=%4")
                  .arg(QFileInfo(path).fileName())
                  .arg(img.sizeInBytes())
@@ -729,6 +737,13 @@ void ImageCache::startNextPreload()
     }
     if (!m_queue.isEmpty() || !m_fullInFlight.isEmpty()) {
         return;   // 用户请求优先，预读等空闲
+    }
+    // #78：lookahead 之前是死字段（只有 limitsFor 写入、无人读）。现在它是真正的
+    // 开关：<=0 表示关闭后台预读，供 A7 取证（测「整图重解次数」时必须排除预读
+    // 干扰）与 #77 的「预算内限量预读」使用。并发上限仍由 m_preloadPath 单飞行位
+    // 决定，这里只做「是否允许预读」的门。
+    if (DecodeService::instance().ledger().limits().lookahead <= 0) {
+        return;
     }
     // S2.5 前台优先 + Background 车道配额：前台活跃（frozen）或名额已满时不派发，
     // 预读留在 m_preloadQueue，等 backgroundResumed / 下一轮空闲重泵。
@@ -1015,7 +1030,7 @@ qint64 ImageCache::evictForBudget(qint64 needBytes)
         freed += bytes;
     }
     if (freed > 0) {
-        DecodeService::instance().ledger().setMainCacheBytes(m_fullCache.totalCost());
+        syncLedgerCacheBytes();
         probeLog(QStringLiteral("budget_evict freed=%1 used=%2")
                      .arg(freed).arg(m_fullCache.totalCost()));
     }
@@ -1238,6 +1253,30 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
             }, Qt::QueuedConnection);
             return;
         }
+        // #78：boot-reuse 必须在「物理内存预检」与「在飞预留」**之前**。
+        // 它命中时 worker 零解码（图已在 BootPreloader 里解好），若排在预留之后：
+        // ① 会白占一份额度、可能白淘汰邻图缓存；② 预留失败直接报 budget-short
+        // return，永远走不到复用，用户看到「内存预算不足」但图其实就在内存里。
+        // 门限（exceeds）仍然在前，策略不放宽。
+        {
+            QImage bootImg;
+            const BootPreloader::Options expected{imageIcc, hdrTonemap, hdrEv, noRaw};
+            if (BootPreloader::takeBlocking(path, &bootImg, 3000, expected) && !bootImg.isNull()) {
+                if (!stillCurrent()) {
+                    abandon();
+                    return;
+                }
+                PerfProbe::mark(seq, "read-decode-done", "boot-reuse");
+                QMetaObject::invokeMethod(guard, [this, path, bootImg, generation, seq]() {
+                    PerfProbe::mark(seq, "decode-full", "boot-reuse");
+                    finishFullDecode(path, bootImg, generation, QString(),
+                                     LoadErrorCategory::None);
+                }, Qt::QueuedConnection);
+                return;
+            }
+            // 等超时/选项不符/解码失败：晚到的预解码结果也不能再占内存。
+            BootPreloader::forget(path);
+        }
         {
             const auto est = DecodeLimits::estimateMemory(probeSize);
             if (est.short_) {
@@ -1315,27 +1354,6 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
                     return;
                 }
             }
-        }
-        // #40：启动预解码仍在飞就先等它（最多 3s，只在 worker 线程里等），
-        // 拿到就直接用，避免同一张图两次全量解码。
-        {
-            QImage bootImg;
-            const BootPreloader::Options expected{imageIcc, hdrTonemap, hdrEv, noRaw};
-            if (BootPreloader::takeBlocking(path, &bootImg, 3000, expected) && !bootImg.isNull()) {
-                if (!stillCurrent()) {
-                    abandon();
-                    return;
-                }
-                PerfProbe::mark(seq, "read-decode-done", "boot-reuse");
-                QMetaObject::invokeMethod(guard, [this, path, bootImg, generation, seq]() {
-                    PerfProbe::mark(seq, "decode-full", "boot-reuse");
-                    finishFullDecode(path, bootImg, generation, QString(),
-                                     LoadErrorCategory::None);
-                }, Qt::QueuedConnection);
-                return;
-            }
-            // 等超时/选项不符/解码失败：晚到的预解码结果也不能再占内存。
-            BootPreloader::forget(path);
         }
         if (ArchiveStore::isEntryPath(path)) {
             if (!stillCurrent()) {
@@ -2002,8 +2020,11 @@ void ImageCache::clear()
     m_thumbDisplay.clear();
     m_thumbQueue.clear();
     m_thumbInFlight.clear();
-    // #61：清空后把缩略图 L1 占用归零回填账本（主帧缓存占用由调用方/insertFull 维护）。
+    // #61：清空后把缩略图 L1 占用归零回填账本。
     DecodeService::instance().ledger().setThumbCacheBytes(0);
+    // #78：主帧缓存同样要归零。此前只清了 QCache 不回填，账本停在旧高位，
+    // 后续大图 reserveInFlight 会按「看着已满」误判预算不足。
+    syncLedgerCacheBytes();
 }
 
 void ImageCache::clearFull()
@@ -2026,6 +2047,9 @@ void ImageCache::clearFull()
     m_previewInFlight.clear();
     m_deferredFull.clear();
     m_lastRequestedPath.clear();
+    // #78：clearFull() 是 HDR 曝光/ICC 切换的高频路径，必须把主帧缓存水位一起归零，
+    // 否则切一次 EV 账本就停在旧高位（症状：大图报「内存预算不足」）。
+    syncLedgerCacheBytes();
 }
 
 // D1-4 切目录回收：按目录前缀淘汰上一目录的全图条目，拖动预览缓存整路清空（旧落点

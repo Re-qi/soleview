@@ -659,6 +659,44 @@ int main(int argc, char **argv)
                   "缩略图 L1 缓存字节应回填账本（插入后增大）");
     }
 
+    // —— 用例 18b：#78 clear()/clearFull() 必须把主帧缓存水位归零 ——
+    // 根因：两条清空路径都只清 QCache、不回填 setMainCacheBytes，账本停在旧高位；
+    // 之后 reserveInFlight 按「看着已满」误判预算不足（改 EV / 切 ICC 走 clearFull，
+    // 属高频路径）。修复后主帧缓存字节只有一个回填点 syncLedgerCacheBytes()。
+    {
+        auto &ledger = DecodeService::instance().ledger();
+        ledger.configure(qint64(1) << 30);   // 4 GiB → 低档，避免影响真实选档
+
+        ImageCache cache;
+        Collector col;
+        col.attach(cache);
+
+        const QString p = writePng(tmp, QStringLiteral("clear-ledger.png"),
+                                   QSize(2500, 2500), Qt::magenta);
+        cache.requestFull(p, QSize(), false);
+        CHECK_MSG(waitUntil(cache, [&]() { return col.fullPaths.contains(p); }),
+                  "等待图入缓存超时（clear 账本用例）");
+        CHECK_MSG(ledger.mainCacheBytes() > 0, "入缓存后主帧水位应大于 0");
+
+        cache.clearFull();
+        CHECK_MSG(ledger.mainCacheBytes() == 0,
+                  "clearFull() 之后主帧缓存水位必须归零（#78）");
+
+        // clear() 同样要归零：换一张图重新入缓存一次再走 clear()。
+        // （同一路径第二次请求会命中 m_fullEmitted 而不重新解码，换文件才能验证插入。）
+        const QString p2 = writePng(tmp, QStringLiteral("clear-ledger-2.png"),
+                                    QSize(2500, 2500), Qt::cyan);
+        cache.requestFull(p2, QSize(), false);
+        CHECK_MSG(waitUntil(cache, [&]() { return col.fullPaths.contains(p2); }),
+                  "等待图二次入缓存超时");
+        CHECK_MSG(ledger.mainCacheBytes() > 0, "二次入缓存后主帧水位应大于 0");
+        cache.clear();
+        CHECK_MSG(ledger.mainCacheBytes() == 0,
+                  "clear() 之后主帧缓存水位必须归零（#78）");
+
+        ledger.configure();   // 恢复真实内存选档
+    }
+
     // —— 用例 19：无压缩 classic TIFF 的 stride 快帧 ——
     // 实测 top100 的 comp=1 TIFF（6200²、18281×10283）Qt 插件对 ScaledSize
     // 返回 false，旧路径根本不出快帧，翻页只能等全量。这里拼一个最小 II 8bit

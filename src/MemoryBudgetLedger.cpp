@@ -123,8 +123,11 @@ bool MemoryBudgetLedger::reserveInFlight(qint64 estimatedBytes)
                                + m_limits.inFlightBytes;
         if (total + estimatedBytes <= watermark) {
             m_inFlightBytes += estimatedBytes;
+            char detail[64];
+            std::snprintf(detail, sizeof(detail), "est_mb=%lld ok",
+                          static_cast<long long>(estimatedBytes / kMiB));
             memProbe("reserve", m_inFlightBytes, m_mainCacheBytes, m_thumbCacheBytes,
-                     watermark, "ok");
+                     watermark, detail);
             return true;
         }
         need = (total + estimatedBytes) - watermark;
@@ -149,12 +152,20 @@ bool MemoryBudgetLedger::reserveInFlight(qint64 estimatedBytes)
                            + m_limits.inFlightBytes;
     if (total + estimatedBytes <= watermark) {
         m_inFlightBytes += estimatedBytes;
+        char detail[64];
+        std::snprintf(detail, sizeof(detail), "est_mb=%lld ok-after-evict",
+                      static_cast<long long>(estimatedBytes / kMiB));
         memProbe("reserve", m_inFlightBytes, m_mainCacheBytes, m_thumbCacheBytes,
-                 watermark, "ok-after-evict");
+                 watermark, detail);
         return true;
     }
-    memProbe("reject", m_inFlightBytes, m_mainCacheBytes, m_thumbCacheBytes,
-             watermark, "still-over");
+    {
+        char detail[64];
+        std::snprintf(detail, sizeof(detail), "est_mb=%lld still-over",
+                      static_cast<long long>(estimatedBytes / kMiB));
+        memProbe("reject", m_inFlightBytes, m_mainCacheBytes, m_thumbCacheBytes,
+                 watermark, detail);
+    }
     return false;   // 仍放不下：调用方降采样或友好拒绝
 }
 
@@ -167,15 +178,32 @@ void MemoryBudgetLedger::releaseInFlight(qint64 bytes)
     qint64 cache = 0;
     qint64 thumb = 0;
     qint64 watermark = 0;
+    qint64 shortfall = 0;
     {
         QMutexLocker l(&m_mutex);
+        // #78：下溢判定必须在钳位之前，否则永远为假。收到比当前在飞还多的字节，
+        // 说明有重复释放或额度归属错乱（#75 的二次释放就属于这一类）。
+        shortfall = bytes > m_inFlightBytes ? bytes - m_inFlightBytes : 0;
+        if (shortfall > 0) {
+            ++m_underflowCount;
+        }
         m_inFlightBytes = qMax<qint64>(0, m_inFlightBytes - bytes);
         after = m_inFlightBytes;
         cache = m_mainCacheBytes;
         thumb = m_thumbCacheBytes;
         watermark = m_limits.mainCacheBytes + m_limits.thumbCacheBytes + m_limits.inFlightBytes;
     }
-    // 与 reserve 对称记一笔：验收要看「额度是否一直持到解码结束」，
-    // 只有 reserve 没有 release 就没法判断提前释放（曾经真的发生过）。
-    memProbe("release", after, cache, thumb, watermark, "ok");
+    // 与 reserve 对称记一笔：验收要看「额度是否一直持到解码结束」，也要看
+    // 「本次扣的是哪一笔、有没有多扣」。arg_mb 是本笔释放量，est_mb 是本笔申请量，
+    // 两者配对即 sum(est) − sum(arg) == inflight 的定点核对依据。
+    char detail[96];
+    if (shortfall > 0) {
+        std::snprintf(detail, sizeof(detail), "arg_mb=%lld underflow(short=%lld)",
+                      static_cast<long long>(bytes / kMiB),
+                      static_cast<long long>(shortfall / kMiB));
+    } else {
+        std::snprintf(detail, sizeof(detail), "arg_mb=%lld ok",
+                      static_cast<long long>(bytes / kMiB));
+    }
+    memProbe("release", after, cache, thumb, watermark, detail);
 }

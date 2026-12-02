@@ -66,8 +66,32 @@ int main()
         ledger.releaseInFlight(40 * kMiB);
         CHECK(ledger.inFlightBytes() == 60 * kMiB);
 
+        ledger.releaseInFlight(60 * kMiB);
+        CHECK(ledger.inFlightBytes() == 0);
+        CHECK(ledger.underflowCount() == 0);   // #78：正常归还不得记下溢
+    }
+
+    // 2b. #78 下溢可见：释放多于持有 → 水位钳到 0，且计数 +1（#75 的「只释放一次」
+    //     从此可自动取证，不再依赖人工走码）。
+    {
+        MemoryBudgetLedger ledger;
+        ledger.configure(16 * kGiB);
+        CHECK(ledger.reserveInFlight(100 * kMiB));
         ledger.releaseInFlight(100 * kMiB);
         CHECK(ledger.inFlightBytes() == 0);
+        CHECK(ledger.underflowCount() == 0);
+
+        ledger.releaseInFlight(100 * kMiB);   // 重复释放
+        CHECK(ledger.inFlightBytes() == 0);   // 不为负
+        CHECK(ledger.underflowCount() == 1);
+
+        ledger.releaseInFlight(1);            // 再释放一次也是下溢
+        CHECK(ledger.underflowCount() == 2);
+
+        // 下溢后重新预留仍正常累加，计数不参与水位计算。
+        CHECK(ledger.reserveInFlight(50 * kMiB));
+        CHECK(ledger.inFlightBytes() == 50 * kMiB);
+        CHECK(ledger.underflowCount() == 2);
     }
 
     // 3. 总水位内直接放行，不触发淘汰器。
