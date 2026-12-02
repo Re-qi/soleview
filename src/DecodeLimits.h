@@ -18,19 +18,23 @@
 //   2) 但只要把这个上限一味抬高而不设门限，32768×32768 的 1-bit TIFF 展开成 32 位
 //      就是 4.3 GB 的 QImage，投哪台机器都是 OOM 闪退（用户报的就是这个）。
 //
-// 所以这里给一套显式口径，和 ExtraImageLoader / HdrExrDecode 一直用的门限同源，
-// 也和发布说明里的「单边 3 万像素、总像素 1 亿」一致：
+// 所以这里给一套显式口径，和 ExtraImageLoader / HdrExrDecode 一直用的门限同源：
 //   * 门限内：把分配上限抬到 kAllocationLimitMb，一律正常解码（不再有 256 MB 暗礁）；
 //   * 门限外：解码前按 TooLarge 拒绝并说明尺寸，绝不去申请那块内存。
 // 每个「会整图解码用户文件」的入口都必须在 read() 之前调用 exceeds()。
 namespace DecodeLimits {
 
-constexpr int kMaxDim = 30000;                 // 单边像素上限
-// 总像素上限 2 亿：16K HDR（16384×8192 = 1.34 亿）这类样本要能开；
-// 32768×32768（10.7 亿）仍在限外，不会去申请那块内存。
- constexpr quint64 kMaxPixels = 450000000ULL;
-// 单次解码分配上限（MB）：1 亿像素按 32 位算 400 MB，按 16 位/通道（RGBA64）
-// 算 800 MB，再留一点 Qt 内部缓冲余量，取 1024。
+// 单边像素上限。65536 覆盖 PNG / JPEG / BMP / TIFF 的常见安全线（BUG-20261202-05）。
+// 原先的 30000 会误伤「很长但不高」的长条图——材质库总览拼图、施工图长图、
+// webtoon 长条等，这类图总像素远低于 kMaxPixels，却因长边超线被整张拒掉。
+// 放开单边不会放宽内存：单边长度本身不增加内存需求（W×H 与 H×W 等价），真正的
+// 约束是 kMaxPixels 与 estimateMemory()——65536² 有 43 亿像素，仍会在解码前被拦。
+constexpr int kMaxDim = 65536;
+// 总像素上限 4.5 亿：16K HDR（16384×8192 = 1.34 亿）、32000×9038 的材质总览拼图
+// （2.89 亿）都要能开；32768×32768（10.7 亿）仍在限外，不会去申请那块内存。
+constexpr quint64 kMaxPixels = 450000000ULL;
+// 单次解码分配上限（MB）：4.5 亿像素按 32 位算 1.8 GB，再留 Qt 内部缓冲余量，
+// 取 3072（decode_limits_test 有一条断言要求它大于 kMaxPixels × 4）。
 constexpr int kAllocationLimitMb = 3072;
 
 

@@ -2,6 +2,7 @@
 
 #include "ArchiveKinds.h"
 #include "CommandCatalog.h"
+#include "DecodeLimits.h"
 #include "DecodeService.h"
 #include "DockLayout.h"
 #include "DialogShell.h"
@@ -5198,10 +5199,13 @@ QString loadErrorAdvice(LoadErrorCategory category)
     case LoadErrorCategory::TooLarge:
         // BUG-20261127-02：亿级单色 TIF/BMP 以前直接闪退、后来被误报成「文件损坏」。
         // 这里明确说是尺寸问题并给出上限，用户知道该去缩图而不是以为文件坏了。
+        // 上限从 DecodeLimits 取，避免文案与常量漂移（BUG-20261202-05 就是 30000 漂移）。
         return QCoreApplication::translate(
-            "MainWindow",
-            "图片过大，超出可解码尺寸（单边上限 30000 像素、总量上限 4.5 亿像素），"
-            "请先用其他工具缩小后再打开");
+                   "MainWindow",
+                   "图片过大，超出可解码尺寸（单边上限 %1 像素、总量上限 %2 像素），"
+                   "请先用其他工具缩小后再打开")
+            .arg(DecodeLimits::kMaxDim)
+            .arg(DecodeLimits::kMaxPixels);
     case LoadErrorCategory::None:
     default:
         return QString();

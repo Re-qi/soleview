@@ -22,11 +22,18 @@ int main()
     CHECK(!DecodeLimits::exceeds(QSize(DecodeLimits::kMaxDim, 1000)));
     CHECK(!DecodeLimits::exceeds(QSize(10000, 10000)));   // 1 亿像素，门限内
 
+    // 1b. 长条大图回归（BUG-20261202-05）：长边远超旧 30000 上限，但总像素在门限内，
+    //     必须放行——材质库总览拼图、施工图长图、webtoon 长条都属于这一类。
+    CHECK(!DecodeLimits::exceeds(QSize(32000, 9038)));    // 2.89 亿，PBRMAX 材质总览拼图
+    CHECK(!DecodeLimits::exceeds(QSize(DecodeLimits::kMaxDim, 6866)));  // 449,970,176，压线内
+    CHECK(DecodeLimits::exceeds(QSize(DecodeLimits::kMaxDim, 6867)));   // 450,035,712，越界
+    CHECK(DecodeLimits::exceeds(QSize(1, 1000000)));      // 极窄病态长条：单边超限，解码前拦下
+
     // 2. 超出 4.5 亿像素门限的样本必须被拦下（单边不超限，只靠总像素门限命中）
     CHECK(DecodeLimits::exceeds(QSize(32768, 32768)));    // 10.7 亿像素
     CHECK(DecodeLimits::exceeds(QSize(30000, 20000)));    // 6 亿像素，两边都在 kMaxDim 内
-    CHECK(DecodeLimits::exceeds(QSize(40000, 100)));      // 单边超限
-    CHECK(DecodeLimits::exceeds(QSize(100, 30001)));      // 单边超限（另一轴）
+    CHECK(DecodeLimits::exceeds(QSize(DecodeLimits::kMaxDim + 1, 100)));   // 单边超限
+    CHECK(DecodeLimits::exceeds(QSize(100, DecodeLimits::kMaxDim + 1)));   // 单边超限（另一轴）
 
     // 3. 单边压线但总像素超限 → 仍然拦下（两个门限任一命中即拦）
     CHECK(DecodeLimits::exceeds(QSize(DecodeLimits::kMaxDim, 20000)));
