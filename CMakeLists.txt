@@ -102,6 +102,9 @@ add_executable(soleview WIN32
     # 大图全览降采样（#73 / #25 阶段一）
     src/RegionProvider.cpp
     src/RegionProvider.h
+    # #25 阶段二 D1：磁盘瓦片金字塔存储（第一刀仅 PNG 生产者使用）
+    src/TileStore.cpp
+    src/TileStore.h
     # S3a 原生分块 TIFF 瓦片引擎（Refs #60）：libtiff 客户端读取 + 独立瓦片项
     src/PyramidEngine.cpp
     src/PyramidEngine.h
@@ -530,6 +533,16 @@ if(BUILD_TESTING)
     target_link_libraries(soleview-memorybudget-test PRIVATE Qt6::Core)
     add_test(NAME memorybudget.pure COMMAND soleview-memorybudget-test)
     soleview_reset_integrity_label(soleview-memorybudget-test)
+
+    # #25 D1：TileStore 纯文件系统语义（键/目录/manifest/瓦片 CRC/LRU/版本清理），
+    # 使用 QTemporaryDir 覆盖缓存根，不碰真实 %LOCALAPPDATA%。
+    add_executable(soleview-tilestore-test
+        tests/unit/tile_store_test.cpp
+        src/TileStore.cpp)
+    target_include_directories(soleview-tilestore-test PRIVATE src)
+    target_link_libraries(soleview-tilestore-test PRIVATE Qt6::Gui)
+    add_test(NAME tilestore.pure COMMAND soleview-tilestore-test)
+    soleview_reset_integrity_label(soleview-tilestore-test)
 
     add_executable(soleview-decodeservice-test
         tests/unit/decode_service_test.cpp
