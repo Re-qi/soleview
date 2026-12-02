@@ -54,6 +54,10 @@ public:
     void requestFull(const QString &path, const QSize &previewSize = QSize(),
                      bool preempt = false, bool deferFull = false,
                      bool spreadFill = false);
+    // #73：显式「补全分辨率」。缩放 ≥95% 时用这条，不要用 requestFull——
+    // 全览帧会被放进主帧缓存，requestFull 会判定缓存命中、把那张降采样图
+    // 重新发一遍（等于什么都没做）。本接口置升级标记并跳过缓存与全览分支。
+    void requestFullResolution(const QString &path, const QSize &previewSize = QSize());
     // 缩略图优先级（D2-3）：当前可见区域用 Visible，预取/未可见用 Prefetch。
     // 同一 key 已在队列里时，Visible 会把 Prefetch 提前；在飞任务不受影响。
     enum class ThumbPriority { Visible = 0, Prefetch = 1 };

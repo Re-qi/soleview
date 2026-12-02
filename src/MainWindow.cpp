@@ -671,9 +671,21 @@ MainWindow::MainWindow(QWidget *parent, bool gpuCanvas)
             refreshZoomBadge(z);
         }
         // S1.5：放大到 ≥95% 时若屏上还是视口档，立刻补全分辨率（100% 标尺必须逐像素）。
-        if (z >= 0.95 && !m_zoomSaveGuard && m_cache && !m_previewOnlyPath.isEmpty()
-            && m_previewOnlyPath == m_currentPath) {
-            m_cache->requestFull(m_previewOnlyPath, m_lastPreviewSize, false, false);
+        // #73：全览帧不算「预览帧」——它走 fullReady(preview=false)，下面那句
+        // `if (path == m_previewOnlyPath) clear()` 早就把标记清了，所以只判
+        // m_previewOnlyPath 的话，全览在屏时放大到 100% 不会触发任何补全，
+        // 只能干等停留计时器。这里把「屏上是降采样全览」也纳进来。
+        const bool previewOnScreen = !m_previewOnlyPath.isEmpty()
+                                     && m_previewOnlyPath == m_currentPath;
+        const int overviewSrcW =
+            m_currentImage.text(QStringLiteral("soleview/sourceWidth")).toInt();
+        const bool overviewOnScreen = overviewSrcW > 0 && m_currentImage.width() < overviewSrcW;
+        if (z >= 0.95 && !m_zoomSaveGuard && m_cache
+            && (previewOnScreen || overviewOnScreen)) {
+            // 必须走 requestFullResolution：全览帧在主帧缓存里，普通 requestFull
+            // 会判定命中、把降采样图重发一遍（实测就是这样：decode-start 没发生，
+            // show-full 却多了一次）。
+            m_cache->requestFullResolution(m_currentPath, m_lastPreviewSize);
         }
         // 底岛缩放胶囊独立显示（与目录进度无关）：文案与下一步语义跟画布真实状态走。
         if (m_control) {

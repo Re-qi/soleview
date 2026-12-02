@@ -1293,6 +1293,13 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
                                 return;
                             }
                             guard->evictForBudget(estBytes);
+                            // #73 修正：forceFull 在 startFullDecode 开头就被 remove 消费了，
+                            // 重派这一轮拿不到它，会把「补全分辨率」降级成再解一张全览
+                            // （用户看到的是补全静默失败 + 多跑一次降采样）。升级请求
+                            // 靠 m_upgradePending 认得出来，重派前补回标志。
+                            if (guard->m_upgradePending.contains(path)) {
+                                guard->m_forceFull.insert(path);
+                            }
                             guard->startFullDecode(path, previewSize, generation, true);
                         }, Qt::QueuedConnection);
                     return;
@@ -1562,6 +1569,20 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
 // #73：全览降采样只是过渡帧。屏上一旦是降采样版，就必须排一次全分辨率补全，
 // 否则用户放大到 100% 看到的永远是放大后的缩略图（源图 32000 宽、位图 2046 宽）。
 // 补全失败（内存预检拦下 / 解码失败）时保持现有画面，不发 loadFailed。
+void ImageCache::requestFullResolution(const QString &path, const QSize &previewSize)
+{
+    if (path.isEmpty()) {
+        return;
+    }
+    if (m_upgradePending.contains(path) || m_forceFull.contains(path)
+        || m_fullInFlight.contains(path)) {
+        return;   // 已经在补，别重复排队
+    }
+    m_upgradePending.insert(path);
+    m_forceFull.insert(path);
+    requestFull(path, previewSize, false, false, false);
+}
+
 void ImageCache::scheduleUpgradeIfOverview(const QString &path, const QImage &shown)
 {
     if (shown.isNull()) {
