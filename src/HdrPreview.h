@@ -25,6 +25,11 @@ public:
     void add(float r, float g, float b);
     void addLuma(float luma);
 
+    // 并行解码时每个分块用自己的 Meter 统计，按行序合并回主 Meter。
+    // 按 other 的样本顺序逐个 addLuma，等价于单线程按扫描序 add 的结果：
+    // 分位数、隔一丢一的稀疏化行为与单线程路径完全一致（逐像素可比）。
+    void merge(const Meter &other);
+
     int count() const { return int(m_luma.size()); }
 
     // 99.5% 分位亮度；样本不足或全黑时回退 1.0（曲线退化为「不改曝光」）。

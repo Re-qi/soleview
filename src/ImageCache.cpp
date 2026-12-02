@@ -1746,7 +1746,9 @@ void ImageCache::startThumbJobs()
             }
             if (ExtraImageLoader::isExtraPath(path)) {
                 QString ignored;
-                QImage thumb = ExtraImageLoader::load(path, size, &ignored, nullptr, false, hdrEv);
+                // 缩略图并发任务多：HDR/EXR 按文件设 1 线程，避免抢 OpenEXR 进程级全局池
+                // 与 DecodeService 自己的线程池（前台大图仍走 decodeThreadCount()）。
+                QImage thumb = ExtraImageLoader::load(path, size, &ignored, nullptr, false, hdrEv, 1);
                 if (!thumb.isNull() && (thumb.width() > size.width() || thumb.height() > size.height())) {
                     thumb = thumb.scaled(size, Qt::KeepAspectRatio, Qt::SmoothTransformation);
                 }
