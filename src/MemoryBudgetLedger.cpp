@@ -157,3 +157,25 @@ bool MemoryBudgetLedger::reserveInFlight(qint64 estimatedBytes)
              watermark, "still-over");
     return false;   // 仍放不下：调用方降采样或友好拒绝
 }
+
+void MemoryBudgetLedger::releaseInFlight(qint64 bytes)
+{
+    if (bytes <= 0) {
+        return;
+    }
+    qint64 after = 0;
+    qint64 cache = 0;
+    qint64 thumb = 0;
+    qint64 watermark = 0;
+    {
+        QMutexLocker l(&m_mutex);
+        m_inFlightBytes = qMax<qint64>(0, m_inFlightBytes - bytes);
+        after = m_inFlightBytes;
+        cache = m_mainCacheBytes;
+        thumb = m_thumbCacheBytes;
+        watermark = m_limits.mainCacheBytes + m_limits.thumbCacheBytes + m_limits.inFlightBytes;
+    }
+    // 与 reserve 对称记一笔：验收要看「额度是否一直持到解码结束」，
+    // 只有 reserve 没有 release 就没法判断提前释放（曾经真的发生过）。
+    memProbe("release", after, cache, thumb, watermark, "ok");
+}

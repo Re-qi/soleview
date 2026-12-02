@@ -79,11 +79,7 @@ public:
     // 在飞预留：estimatedBytes 超过剩余水位时先按需回调 evictor 淘汰，仍不足返回
     // false（调用方降采样/友好拒绝）。成功返回 true 并累计 inFlightBytes。
     bool reserveInFlight(qint64 estimatedBytes);
-    void releaseInFlight(qint64 bytes)
-    {
-        QMutexLocker l(&m_mutex);
-        m_inFlightBytes = qMax<qint64>(0, m_inFlightBytes - bytes);
-    }
+    void releaseInFlight(qint64 bytes);
 
     // 剩余在飞水位（字节）。
     qint64 inFlightHeadroom() const

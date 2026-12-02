@@ -367,10 +367,21 @@ struct LaneSlot
 
 // S2.5 在飞内存预留 RAII 守卫：随 worker lambda 析构时 releaseInFlight，保证
 // 任何 return 路径（成功/取消/失败）都不漏释放。release 内部有锁，可在 worker 线程调用。
+//
+// 拷贝/移动一律删除：这个类型只允许「恰好释放一次」。曾经用
+// `make_shared<MemoryReserve>(MemoryReserve{n})` 构造——临时对象复制完立刻析构，
+// 预留的额度在解码开始前就退回去了，解码结束再退一次（clamp 到 0 会吃掉别的
+// 任务的预留）。删掉拷贝构造后这种写法直接编译不过。
 struct MemoryReserve
 {
-    qint64 bytes = 0;
+    explicit MemoryReserve(qint64 reserved) : bytes(reserved) {}
+    MemoryReserve(const MemoryReserve &) = delete;
+    MemoryReserve &operator=(const MemoryReserve &) = delete;
+    MemoryReserve(MemoryReserve &&) = delete;
+    MemoryReserve &operator=(MemoryReserve &&) = delete;
     ~MemoryReserve() { if (bytes > 0) DecodeService::instance().ledger().releaseInFlight(bytes); }
+
+    qint64 bytes = 0;
 };
 
 // TIFF 容器套 RAW（Kodak DCS 等）：Qt 的 tiff 插件会按内容嗅探读出内嵌小缩略图
@@ -1252,7 +1263,7 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
                 ? qint64(probeSize.width()) * probeSize.height() * 4 : 0;
             if (estBytes > kMinReserveBytes) {
                 if (DecodeService::instance().ledger().reserveInFlight(estBytes)) {
-                    memGuard = std::make_shared<MemoryReserve>(MemoryReserve{estBytes});
+                    memGuard = std::make_shared<MemoryReserve>(estBytes);
                 } else if (!evictRetried
                            && DecodeService::instance().ledger().mainCacheBytes() > 0) {
                     // #61：reserveInFlight 来自解码 worker，其内部 evictor 跨线程时
