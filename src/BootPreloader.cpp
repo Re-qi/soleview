@@ -3,7 +3,6 @@
 #include "ArchiveStore.h"
 #include "Config.h"
 #include "DecodeLimits.h"
-#include "OverviewCache.h"
 #include "RegionProvider.h"
 #include "DecodeService.h"
 #include "DisplayFrame.h"
@@ -111,19 +110,9 @@ QImage decodeAndPrepare(const QString &path, const Options &opt)
     }
     // #73：预解码阶段对大图也走全览降采样。否则这里全量解 6 s，前台 worker
     // 等 3 s 超时后再自己解一遍——同一张图解两次，首屏直接翻倍。
-    // #74：缓存命中就完全跳过 inflate。启动预解码是「二次打开」的最前哨，
-    // 这里省下的就是用户开窗后第一眼的时间。
     if (RegionProvider::supportsOverview(path)
         && RegionProvider::wantsOverview(srcSize, QSize())) {
-        img = OverviewCache::load(path, QSize(), nullptr);
-        if (img.isNull()) {
-            img = RegionProvider::readOverview(path, QSize(), &err);
-            if (!img.isNull()) {
-                // 冷启动时前台会复用这张图（boot-reuse），不会再走自己的全览分支，
-                // 所以缓存得在这里落下，否则这一轮永远不会产生缓存。
-                OverviewCache::store(path, img, srcSize);
-            }
-        }
+        img = RegionProvider::readOverview(path, QSize(), &err);
     }
     if (img.isNull()) {
         if (ExtraImageLoader::isExtraPath(path)) {
