@@ -54,6 +54,16 @@ int meterStep(int w, int h)
     return std::max(1, int(s));
 }
 
+// numThreads 语义：0 = 自动（decodeThreadCount()），1 = 单线程，>=2 = 显式并行度
+// （上限 8，与 decodeThreadCount 同口径）。显式值让分块数可控、可单测；生产只传 0/1。
+int resolveThreads(int numThreads)
+{
+    if (numThreads <= 0) {
+        return HdrExrDecode::decodeThreadCount();
+    }
+    return std::min(numThreads, 8);
+}
+
 // 解一行 Radiance 扫描线（新式 RLE / 旧式 RLE / 平铺）。
 // out 非空时写 4*w 字节的 RGBE 平面缓冲；out 为空时只走一遍码流、只算下一行起点，
 // 用于顺序生成行偏移表。skip 与 decode 共用这一份逻辑，避免两处解析产生偏差。
@@ -524,15 +534,23 @@ QImage decodeRadiance(const QByteArray &data, QString *errOut, LoadErrorCategory
         rgbe.resize(size_t(rgbeBytes));
     }
 
-    const int threads = (numThreads == 1) ? 1 : decodeThreadCount();
+    const int threads = resolveThreads(numThreads);
     const int step = meterStep(w, h);
-    int chunks = std::max(1, std::min(threads, h));
-    // 每块样本数必须低于 Meter 容量，否则块内提前稀疏化会让合并后的样本序列
-    // 偏离单线程路径（白点/像素不再逐点一致）。绝大多数图片不会触发收缩。
-    const qint64 sampleRows = (qint64(h) + step - 1) / step;
     const qint64 samplesPerRow = (qint64(w) + step - 1) / step;
-    while (chunks > 1
-           && sampleRows * samplesPerRow / chunks >= HdrPreview::Meter::kCapacity) {
+    int chunks = std::max(1, std::min(threads, h));
+    // 判据用「任意单块实际采样样本数的上界」，不能用平均值：
+    //   块按 y0 = h*c/chunks 切，最大块原始行数 = ceil(h/chunks)（首/尾块可能比均值多一行）；
+    //   连续 maxChunkRows 行里，采样行（y%step==0）最多 ceil(maxChunkRows/step) 行，
+    //   故最大块样本数 <= ceil(ceil(h/chunks)/step) * ceil(w/step)。
+    // Meter::addLuma 在 size >= kCapacity 时会「隔一丢一」稀疏化，只有单块样本数 R>kCapacity
+    // 才真正触发；所以只要上界 <= kCapacity，任一单块都不会稀疏，分块合并后的样本序列与
+    // 单线程逐样本一致（白点/像素逐点相同）。上界一旦超过容量就减块，重算直到满足或单块。
+    while (chunks > 1) {
+        const qint64 maxChunkRows = (qint64(h) + chunks - 1) / chunks;
+        const qint64 maxChunkSampleRows = (maxChunkRows + step - 1) / step;
+        if (maxChunkSampleRows * samplesPerRow <= qint64(HdrPreview::Meter::kCapacity)) {
+            break;
+        }
         --chunks;
     }
     std::vector<HdrPreview::Meter> meters(chunks);
@@ -741,7 +759,7 @@ QImage decodeExr(const QByteArray &data, QString *errOut, LoadErrorCategory *cat
         MemoryExrIStream stream(data);
         // 缩略图等并发路径传 numThreads=1，避免多个文件抢进程级全局池；
         // 前台正常解码用受控的 decodeThreadCount()，读流仍是串行化的安全路径。
-        Imf::RgbaInputFile file(stream, numThreads == 1 ? 1 : decodeThreadCount());
+        Imf::RgbaInputFile file(stream, resolveThreads(numThreads));
         if (!file.isComplete()) {
             setFail(QStringLiteral("exr incomplete file"), LoadErrorCategory::Corrupt, errOut, catOut);
             return QImage();
@@ -792,7 +810,7 @@ QImage decodeExr(const QByteArray &data, QString *errOut, LoadErrorCategory *cat
 
         QImage img(w, h, QImage::Format_RGBA8888);
         if (img.isNull()) return QImage();
-        const int exrThreads = (numThreads == 1) ? 1 : decodeThreadCount();
+        const int exrThreads = resolveThreads(numThreads);
         const int exrChunks = std::max(1, std::min(exrThreads, h));
         uchar *const imgBase = img.bits();
         const int bpl = img.bytesPerLine();

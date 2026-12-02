@@ -524,6 +524,20 @@ if(BUILD_TESTING)
     add_test(NAME hdrpreview.pure COMMAND soleview-hdrpreview-test)
     soleview_reset_integrity_label(soleview-hdrpreview-test)
 
+    # HDR 分块 Meter 边界回归（Refs #71）：分块解码的白点/像素必须与单线程逐字节一致。
+    add_executable(soleview-hdr-chunk-test
+        tests/unit/hdr_exr_chunk_test.cpp
+        src/HdrExrDecode.cpp
+        src/HdrPreview.cpp)
+    target_include_directories(soleview-hdr-chunk-test PRIVATE src)
+    target_link_libraries(soleview-hdr-chunk-test PRIVATE Qt6::Gui)
+    if(OPENEXR_FOUND)
+        target_link_libraries(soleview-hdr-chunk-test PRIVATE PkgConfig::OPENEXR)
+        target_compile_definitions(soleview-hdr-chunk-test PRIVATE HAS_OPENEXR=1)
+    endif()
+    add_test(NAME hdr-chunk.pure COMMAND soleview-hdr-chunk-test)
+    soleview_reset_integrity_label(soleview-hdr-chunk-test)
+
     add_executable(soleview-batchrename-test tests/unit/batch_rename_test.cpp src/BatchRename.cpp)
     target_include_directories(soleview-batchrename-test PRIVATE src)
     target_link_libraries(soleview-batchrename-test PRIVATE Qt6::Core)
