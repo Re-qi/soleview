@@ -721,6 +721,11 @@ private:
     // 连续翻页加载反馈：m_displayedPath = 当前画布实际显示的图（预览或全图），
     // 页码 / 缩略图选中 / 信息浮层全部对应它；m_currentPath 是请求中的目标。
     QString m_displayedPath;
+    // #73：上一次上屏的位图像素尺寸。全览被全分辨率替换时，用它换算出新的缩放
+    // 比例（保持屏上显示大小不变），否则同一张图位图放大 15 倍、缩放比例照抄，
+    // 画面会突然炸开。
+    QSize m_lastShownPixelSize;
+    bool m_pendingPixelUpgrade = false;
     int m_displayedIndex = -1;
     // P0-c：双页第二页后台解码期间，登记等待补拼的第一/第二页路径；代次不符即丢弃。
     QString m_pendingSpreadFirst;

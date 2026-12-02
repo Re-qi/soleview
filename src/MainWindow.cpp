@@ -5174,7 +5174,12 @@ void MainWindow::onFullReady(const QString &path, const QImage &image, bool prev
     }
     // FIFO 单飞保证 emit 顺序 == 请求顺序，这里不再做过期丢弃：
     // 连按/长按时每张都按序上屏（快帧先到先显示，全图到了替换）。
+    // #73：同一张图的降采样版被全分辨率替换 → 标记给 showImage，按「屏上显示
+    // 尺寸不变」换算缩放（像素尺寸变了 15 倍，比例照抄会让画面炸开）。
+    m_pendingPixelUpgrade = (path == m_displayedPath) && m_lastShownPixelSize.isValid()
+                            && m_lastShownPixelSize != image.size();
     showImage(image, path, preview);
+    m_pendingPixelUpgrade = false;
 }
 
 // 拖动滑杆的跟手预览：只换画布、标题、缩放基准，让「经过的每一张」都有一帧；
@@ -5510,6 +5515,7 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
             m_cache->requestFull(upgradePath, m_lastPreviewSize, false, false);
         });
         m_zoomSaveGuard = false;
+        m_lastShownPixelSize = image.size();   // #73：快帧也记尺寸
         return;
     }
     // HDR 色调映射通用口：loader 内部的高位深在解码层就映射完（到这里已是
@@ -5650,6 +5656,14 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
     }
     if (hdrRefresh) {
         // 原地换帧已保留倍率和视口中心。
+    } else if (m_pendingPixelUpgrade && prevZoom > 0.0 && !m_lastShownPixelSize.isEmpty()) {
+        // #73：全览 → 全分辨率替换。位图从 2046 宽变成 32000 宽，若照抄 savedState
+        // 里的比例（那是相对旧位图记的），画面会突然放大十几倍。按宽度比换算，
+        // 保持屏上显示尺寸与中心不变——用户看到的是「同一画面变清晰了」。
+        const qreal ratio = double(m_lastShownPixelSize.width())
+                            / double(qMax(1, display.width()));
+        m_canvas->setPixmapPreservingView(QPixmap::fromImage(display), QPointF(0.5, 0.5),
+                                          prevZoom * ratio, false, false);
     } else if (m_pictureBorderless) {
         m_canvas->setZoom(prevZoom);
         QRect target(QPoint(), m_canvas->imageViewportRect().size());
@@ -5676,6 +5690,8 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
     }
     // 每次装图后把勾选态/图标对齐（首图、默认 actual、双页拼图都覆盖到）
     syncViewModeActions();
+    // #73：记下这次上屏的位图像素尺寸，供「全览→全分辨率」替换时换算缩放。
+    m_lastShownPixelSize = display.size();
     updateShowModeIcon();
     m_firstImage = false;
     updateCanvasLogo();

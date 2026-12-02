@@ -123,6 +123,10 @@ private:
     // 水位就不再重派，直接按「内存预算不足」友好拒绝（防 evict→重派→evict 死循环）。
     void startFullDecode(const QString &path, const QSize &previewSize, quint64 generation,
                          bool evictRetried = false);
+    // #73：屏上这张若是降采样全览，排队补一次全分辨率（失败保持现有画面）。
+    // 缓存命中路径与解码完成路径都要走它，否则 BootPreloader 送进来的全览
+    // 会一直停在降采样，用户放大永远是糊的。
+    void scheduleUpgradeIfOverview(const QString &path, const QImage &shown);
     void finishFullDecode(const QString &path, const QImage &img,
                              quint64 generation, const QString &error = QString(),
                              LoadErrorCategory category = LoadErrorCategory::None);
@@ -213,7 +217,12 @@ private:
     QSet<QString> m_fullEmitted;
     // S1.5：已用视口档预览、尚未请求全量的路径（停手/放大后由 MainWindow 升级）。
     QSet<QString> m_deferredFull;
-    // 预览在飞：路径 → 提交代次。同一路径允许新代次重新提交（快速 A→B→A），
+    // #73：屏上已经上了全览降采样版、需要补全分辨率的路径。
+    // 全览只是过渡帧——不补，用户放大到 100% 永远是糊的。这两个集合在 GUI 线程
+    // 读写：m_upgradePending 标记「这次请求是升级，失败要保持现有画面」，
+    // m_forceFull 标记「这次请求不许再走全览分支」。
+    QSet<QString> m_upgradePending;
+    QSet<QString> m_forceFull;    // 预览在飞：路径 → 提交代次。同一路径允许新代次重新提交（快速 A→B→A），
     // 旧预览回来时按代次丢弃，不会把新代次的在飞标记提前清掉。
     QHash<QString, quint64> m_previewInFlight;
     // 最新预览目标序号（主线程递增、预览池 worker 读取）：连翻时池内积压的

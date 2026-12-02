@@ -541,7 +541,7 @@ void ImageCache::requestFull(const QString &path, const QSize &previewSize, bool
             insertFull(path, preloaded);
         }
     }
-    const bool fresh = cacheFresh(path);
+    const bool fresh = !m_forceFull.contains(path) && cacheFresh(path);
     if (fresh)
         ++m_hits;
     else {
@@ -631,7 +631,9 @@ void ImageCache::requestFull(const QString &path, const QSize &previewSize, bool
         // 空闲时缓存命中直接上屏；忙时也必须排队，否则会插队破坏
         // 「emit 顺序 == requestFull 调用顺序」
         m_fullEmitted.insert(path);
-        emit fullReady(path, *m_fullCache.object(path), false);
+        const QImage cached = *m_fullCache.object(path);
+        emit fullReady(path, cached, false);
+        scheduleUpgradeIfOverview(path, cached);
         unmarkIfIdle();   // 同步命中：无后台解码，立即解除前台冻结
         return;
     }
@@ -917,7 +919,7 @@ void ImageCache::startNext()
 {
     while (!m_queue.isEmpty() && !hasCurrentGenWork()) {
         const QString path = m_queue.takeNext();
-        if (cacheFresh(path)) {
+        if (!m_forceFull.contains(path) && cacheFresh(path)) {
             // 排队期间被缓存命中（如先前的解码完成入缓存）：按序直接上屏
             m_fullEmitted.insert(path);
             emit fullReady(path, *m_fullCache.object(path), false);
@@ -1128,11 +1130,15 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
     // 选项在提交任务的 GUI 线程取一次快照带入 worker，worker 不读 QSettings。
     const bool imageIcc = Config::instance().imageIcc();
     const float hdrEv = m_hdrEv;
+    // #73：补全分辨率请求必须绕开全览分支，否则又解出一张降采样图，永远补不上。
+    // 标志在这里消费（GUI 线程），取值捕获进 worker，worker 不再读集合。
+    const bool forceFull = m_forceFull.remove(path);
     m_fullInFlight.insert(path, generation);
     // 全量解码走 Heavy 车道（RAW/EXR/大图/普通全量统一入重车道，受
     // qBound(1, cores/2, 4) 名额约束，防止多张超大图同时撑爆内存）。
     DecodeService::instance().submit(DecodeService::Lane::Heavy, [this, guard = QPointer<ImageCache>(this), path, previewSize, generation, noRaw,
-                                      hdrTonemap, imageIcc, hdrEv, cancel, seq, evictRetried]() {
+                                      hdrTonemap, imageIcc, hdrEv, cancel, seq, evictRetried,
+                                      forceFull]() {
         // 后台帧准备：与基线主线程旧路径同一操作、同一顺序（先 toneMap 再 ICC→sRGB）。
         const DisplayFrame::PrepareOptions frameOpt{imageIcc, hdrTonemap};
         auto prepareFrame = [&frameOpt, &path, seq](const QImage &im) {
@@ -1434,7 +1440,7 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
             // QImageReader —— 实测 `QImageReader(path)` + setAutoTransform 在
             // 152 MB 的 PNG 上要 3002 ms，而 size() 本身只要 0.2 ms。绕开它，
             // 32000×9038 从 6.2 s 降到 3.1 s；不绕开，省下的时间会被探测吃回去。
-            if (RegionProvider::supportsOverview(path)) {
+            if (!forceFull && RegionProvider::supportsOverview(path)) {
                 const QSize ovSize = RegionProvider::probeSize(path);
                 if (ovSize.isValid() && DecodeLimits::exceeds(ovSize)) {
                     readerError = QStringLiteral("too-large: %1x%2")
@@ -1522,6 +1528,35 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
     });
 }
 
+// #73：全览降采样只是过渡帧。屏上一旦是降采样版，就必须排一次全分辨率补全，
+// 否则用户放大到 100% 看到的永远是放大后的缩略图（源图 32000 宽、位图 2046 宽）。
+// 补全失败（内存预检拦下 / 解码失败）时保持现有画面，不发 loadFailed。
+void ImageCache::scheduleUpgradeIfOverview(const QString &path, const QImage &shown)
+{
+    if (shown.isNull()) {
+        return;
+    }
+    const int srcW = shown.text(QStringLiteral("soleview/sourceWidth")).toInt();
+    if (srcW <= 0 || shown.width() >= srcW) {
+        return;   // 本身就是全分辨率（或不是全览图）
+    }
+    if (m_upgradePending.contains(path) || m_forceFull.contains(path)) {
+        return;   // 已经在补，别重复排队
+    }
+    m_upgradePending.insert(path);
+    m_forceFull.insert(path);
+    // 队列投递而不是就地递归 requestFull：后者会推进代次、改队列，直接在
+    // emit 回调里调用会重入，把刚上屏的状态又搅乱。
+    QMetaObject::invokeMethod(this, [this, path]() {
+        if (path != m_lastRequestedPath) {
+            m_upgradePending.remove(path);
+            m_forceFull.remove(path);
+            return;   // 已经翻到别的图，这次升级作废
+        }
+        requestFull(path, m_previewSize, false, false, false);
+    }, Qt::QueuedConnection);
+}
+
 void ImageCache::finishFullDecode(const QString &path, const QImage &img,
                                        quint64 generation, const QString &error,
                                        LoadErrorCategory category)
@@ -1546,9 +1581,13 @@ void ImageCache::finishFullDecode(const QString &path, const QImage &img,
     // 用 currentSeq() 在连翻时会把「上一张解完」记到刚打开的下一张头上。
     // 唯一的上屏判据：结果仍属于当前代次。显式跳转在 cancelPending 里自增代次，
     // 「跳走后旧图才解完」自然被拦下；不再依赖会被多次跳转互相覆盖的布尔标志。
+    // #73：这条结果是不是「补全分辨率」的升级请求。升级失败必须保持屏上的全览，
+    // 绝不能发 loadFailed 把已经能看的画面变成错误页。
+    const bool upgrade = m_upgradePending.remove(path);
     const bool stale = (generation != m_generation.load());
     if (img.isNull()) {
-        if (!stale) {
+        // 升级请求失败（内存预检拦下 / 解码失败）：屏上的全览照常留着，静默收场。
+        if (!stale && !upgrade) {
             // loader 没给类别（QImageReader / RAW 路径）时，在这里按魔数白名单补判：
             // 认得出格式头 = 损坏，认不出 = 不支持。UI 层不再做任何字符串匹配。
             if (category == LoadErrorCategory::None) {
@@ -1567,6 +1606,10 @@ void ImageCache::finishFullDecode(const QString &path, const QImage &img,
             // 记下「本代次已发全量」，迟到的预览帧据此丢弃（D2-1）。
             m_fullEmitted.insert(path);
             emit fullReady(path, img, false);
+            // #73：屏上这张若是降采样全览，立刻排队补全分辨率。
+            // 全览只是过渡帧——不补的话，用户放大到 100% 永远是糊的（这是 #73
+            // 引入的真问题，不能当「已知限制」扔给用户）。
+            scheduleUpgradeIfOverview(path, img);
         }
     }
     if (!m_queue.isEmpty()) {
