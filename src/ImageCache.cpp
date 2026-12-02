@@ -1259,8 +1259,22 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
         std::shared_ptr<MemoryReserve> memGuard;
         {
             constexpr qint64 kMinReserveBytes = 16LL * 1024 * 1024;
-            const qint64 estBytes = probeSize.isValid()
-                ? qint64(probeSize.width()) * probeSize.height() * 4 : 0;
+            // 预留要按「这次真正会分配多少」算，不能一律按整图算。
+            // 全览路径只分配一张视口大小的目标图加一条扫描线（几十 MB 以内），
+            // 按整图预留（32000×9038 → 1.1 GB）会让同时打开第二张大图时被误判
+            // 预算不足；真正吃内存的是下面这一次全分辨率解码。
+            const bool willOverview =
+                !forceFull && probeSize.isValid()
+                && RegionProvider::supportsOverview(path)
+                && RegionProvider::wantsOverview(probeSize, previewSize);
+            const qint64 estBytes =
+                willOverview
+                    ? (previewSize.isValid()
+                           ? qint64(previewSize.width()) * previewSize.height() * 4
+                           : 0)
+                    : (probeSize.isValid()
+                           ? qint64(probeSize.width()) * probeSize.height() * 4
+                           : 0);
             if (estBytes > kMinReserveBytes) {
                 if (DecodeService::instance().ledger().reserveInFlight(estBytes)) {
                     memGuard = std::make_shared<MemoryReserve>(estBytes);
