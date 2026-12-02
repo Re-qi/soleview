@@ -479,6 +479,9 @@ void ImageCache::setFullCacheLimit(int mb)
     // 与验收探针都走这里，越界值按边界生效，运行态不会出现第三套范围（批次04 #22）。
     m_limitMb = qBound(64, mb, 4096);
     m_fullCache.setMaxCost(qint64(m_limitMb) * 1024 * 1024);
+    // #78：setMaxCost 会在内部静默淘汰条目（缩小上限时尤其明显），必须回填，
+    // 否则账本停在旧高位、下一次 reserve 误判预算不足。
+    syncLedgerCacheBytes();
     probeLog(QStringLiteral("cache_limit mb=%1 used=%2 limit_bytes=%3")
                  .arg(m_limitMb)
                  .arg(m_fullCache.totalCost())
@@ -729,6 +732,11 @@ void ImageCache::insertFull(const QString &path, const QImage &img)
 
 void ImageCache::preload(const QString &path)
 {
+    // #78：预读关闭时不要在入口饿入队。否则队列永久非空 → isIdle() 恒 false、
+    // 主窗口的 300ms 空转轮询一直跑（预读被门挡住却没人取队）。
+    if (DecodeService::instance().ledger().limits().lookahead <= 0) {
+        return;
+    }
     if (path.isEmpty() || cacheFresh(path) || m_queue.contains(path)
         || m_fullInFlight.contains(path) || path == m_preloadPath
         || m_preloadQueue.contains(path)) {
@@ -784,8 +792,9 @@ void ImageCache::startNextPreload()
         if (ArchiveStore::isEntryPath(path) || PsdLoader::isPsdPath(path)
             || SvgLoader::isSvgPath(path) || isHeifPath(path)
             || ExtraImageLoader::isExtraPath(path)) {
-            probeLog(QStringLiteral("preload_skip file=%1 reason=unestimable")
-                         .arg(QFileInfo(path).fileName()));
+            probeLog(QStringLiteral("preload_skip file=%1 reason=unestimable ext=%2")
+                         .arg(QFileInfo(path).fileName())
+                         .arg(QFileInfo(path).suffix().toLower()));
         } else {
             QImageReader reader(path);
             reader.setAutoTransform(true);
@@ -1320,8 +1329,8 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
         // 在飞水位。越水位时账本会先 LRU 淘汰非显示缓存；仍放不下就友好拒绝，
         // 避免触发 Windows 虚拟内存狂换页。RAII 守卫保证任何 return 路径都释放。
         std::shared_ptr<MemoryReserve> memGuard;
+        constexpr qint64 kMinReserveBytes = 16LL * 1024 * 1024;
         {
-            constexpr qint64 kMinReserveBytes = 16LL * 1024 * 1024;
             // 预留要按「这次真正会分配多少」算，不能一律按整图算。
             // 全览路径只分配一张视口大小的目标图加一条扫描线（几十 MB 以内），
             // 按整图预留（32000×9038 → 1.1 GB）会让同时打开第二张大图时被误判
@@ -1546,6 +1555,38 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
                     readerError = QStringLiteral("too-large: %1x%2").arg(srcSize.width()).arg(srcSize.height());
                     loadCategory = LoadErrorCategory::TooLarge;
                 } else {
+                    // #77：全览读失败会落到这里做整图解码，但上面的预留是按「打算走
+                    // 全览」估的（视口 × 4，常常连 16 MB 门槛都不到 → 根本没预留）。
+                    // 实测 32000×9038 在这条回路上整整解了 1103 MB 而账本一行不见。
+                    // 所以回落前按整图重新估一次：已有小额预留先退掉，再按整图申请。
+                    if (srcSize.isValid() && srcSize.width() > 0 && srcSize.height() > 0) {
+                        const qint64 fullEst =
+                            qint64(srcSize.width()) * srcSize.height() * 4;
+                        if (fullEst > kMinReserveBytes
+                            && (!memGuard || memGuard->bytes < fullEst)) {
+                            if (memGuard) {
+                                memGuard->release();   // 已释放过则无操作
+                                memGuard.reset();
+                            }
+                            if (!DecodeService::instance().ledger().reserveInFlight(fullEst)) {
+                                // 放不下：保持当前画面（全览/上一帧），不发错误页。
+                                QMetaObject::invokeMethod(
+                                    guard,
+                                    [this, path, generation, seq, fullEst]() {
+                                        PerfProbe::mark(seq, "decode-full", "budget-short");
+                                        const QString msg = QCoreApplication::translate(
+                                            "ImageCache",
+                                            "内存预算不足，已跳过解码（约需 %1 MB）")
+                                            .arg(fullEst / double(1024 * 1024), 0, 'f', 0);
+                                        finishFullDecode(path, QImage(), generation, msg,
+                                                         LoadErrorCategory::None);
+                                    },
+                                    Qt::QueuedConnection);
+                                return;
+                            }
+                            memGuard = std::make_shared<MemoryReserve>(fullEst);
+                        }
+                    }
                     rawImg = reader.read();
                     if (rawImg.isNull() && sniffHeifHeader(path)) {
                         // 后缀被改坏（.bin / 无后缀）的 HEIC/AVIF：标准解码失败后按

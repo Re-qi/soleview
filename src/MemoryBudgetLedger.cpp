@@ -82,6 +82,16 @@ MemoryBudgetLedger::MemoryBudgetLedger() = default;
 void MemoryBudgetLedger::configure(qint64 totalPhysBytes)
 {
     if (totalPhysBytes <= 0) {
+        // 验收探针：SOLEVIEW_PHYS_MB=<MiB> 强制按指定物理内存选档，用来在单台机器上
+        // 复现低/中/高三档行为（不设置时零开销、不读环境变量以外的任何东西）。
+        if (const char *p = std::getenv("SOLEVIEW_PHYS_MB")) {
+            const long long mb = std::strtoll(p, nullptr, 10);
+            if (mb > 0) {
+                totalPhysBytes = qint64(mb) * kMiB;
+            }
+        }
+    }
+    if (totalPhysBytes <= 0) {
 #ifdef _WIN32
         MEMORYSTATUSEX st;
         st.dwLength = sizeof(st);
@@ -96,6 +106,14 @@ void MemoryBudgetLedger::configure(qint64 totalPhysBytes)
     QMutexLocker lock(&m_mutex);
     m_totalPhysBytes = totalPhysBytes;
     m_limits = limitsFor(totalPhysBytes);
+    // 验收探针：SOLEVIEW_LOOKAHEAD=0 关闭后台预读（A7 测「整图重解次数」时必须
+    // 排除预读干扰），>0 时按给定值覆盖档位前瞻。不设置则不改变三档默认。
+    if (const char *p = std::getenv("SOLEVIEW_LOOKAHEAD")) {
+        const long long v = std::strtoll(p, nullptr, 10);
+        if (v >= 0) {
+            m_limits.lookahead = int(qMin<long long>(v, 16));
+        }
+    }
 }
 
 bool MemoryBudgetLedger::overBudget() const
