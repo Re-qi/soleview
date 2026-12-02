@@ -6,9 +6,12 @@
 #include "TileStore.h"
 
 #include <QDateTime>
+#include <QDir>
 #include <QFileInfo>
 #include <QImage>
 #include <QVector>
+#include <QtConcurrent>
+#include <QMutex>
 
 #include <vector>
 
@@ -114,17 +117,39 @@ private:
             fail(QStringLiteral("band-misaligned"));
             return;
         }
-        for (int tx = 0; tx < m_cols[level]; ++tx) {
+        // 并行编码+落盘：4500 块串行时文件创建是主耗时，按块并行后接近 IO 上限。
+        // 目录必须在这里先建好：多线程同时 mkpath 同一路径会互相返回失败。
+        QDir().mkpath(QStringLiteral("%1/L%2/%3")
+                          .arg(TileStore::storeDir(m_key))
+                          .arg(level)
+                          .arg(ty, 2, 10, QLatin1Char('0')));
+        QVector<int> cols(m_cols[level]);
+        for (int i = 0; i < cols.size(); ++i) {
+            cols[i] = i;
+        }
+        std::atomic<int> failedCount{0};
+        QMutex errMutex;
+        QString firstErr;
+        QtConcurrent::blockingMap(cols, [&](int &tx) {
+            if (failedCount.load(std::memory_order_relaxed) > 0) {
+                return;
+            }
             const QImage tile = bandToTile(band, bandWidth, rowsInBand, tx, ty,
                                            rowOffset, m_sizes[level].width(), levelH);
             if (tile.isNull()) {
-                continue;
+                return;
             }
             QString err;
             if (!TileStore::writeTile(m_key, level, tx, ty, tile, &err)) {
-                fail(err);
-                return;
+                QMutexLocker lock(&errMutex);
+                if (firstErr.isEmpty()) {
+                    firstErr = err;
+                }
+                failedCount.fetch_add(1, std::memory_order_relaxed);
             }
+        });
+        if (failedCount.load() > 0) {
+            fail(firstErr);
         }
     }
 
