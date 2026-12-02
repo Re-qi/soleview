@@ -4,6 +4,7 @@
 
 #include "BootPreloader.h"
 #include "PerfProbe.h"
+#include "OverviewCache.h"
 #include "RegionProvider.h"
 #include <QCoreApplication>
 
@@ -1434,6 +1435,7 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
         LoadErrorCategory loadCategory = LoadErrorCategory::None;
         bool viaHeif = false;   // 扩展名被改坏的 HEIF：已由 libheif 解出，勿二次 tone map
         bool viaOverview = false;   // #73：大图走全览降采样，不是全量解码
+        bool viaCache = false;      // #74：全览来自磁盘缓存，跳过了整条 inflate
         if (!rawFile) {
             // #73 / #25 阶段一：大图先出全览，不分配整图。
             // 关键：必须用 RegionProvider::probeSize 读 IHDR 拿尺寸，不能先构造
@@ -1449,9 +1451,24 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
                     loadCategory = LoadErrorCategory::TooLarge;
                 } else if (ovSize.isValid()
                            && RegionProvider::wantsOverview(ovSize, previewSize)) {
-                    QString overviewErr;
-                    rawImg = RegionProvider::readOverview(path, previewSize, &overviewErr);
+                    // #74：先看磁盘上有没有上次留下的降采样层。命中就完全跳过
+                    // inflate —— 这是「二次打开 100 ms 级」的唯一来源。
+                    // 不能省掉后面的补全：缓存层长边只到 8192，100% 仍要全分辨率。
+                    QSize cachedSrc;
+                    rawImg = OverviewCache::load(path, previewSize, &cachedSrc);
+                    viaCache = !rawImg.isNull();
+                    if (!viaCache) {
+                        QString overviewErr;
+                        rawImg = RegionProvider::readOverview(path, previewSize, &overviewErr);
+                    }
                     viaOverview = !rawImg.isNull();
+                    // #74：把这张全览顺手落盘，下次打开直接命中。一次 PNG 编码
+                    // （2046×578 约 30 ms）远小于重解一遍的 3.1 s，所以就地做——
+                    // 改走后台任务的话，这张全分辨率图会被 lambda 一直持有，
+                    // 用户连翻时内存会叠起来。
+                    if (viaOverview && !viaCache) {
+                        OverviewCache::store(path, rawImg, ovSize);
+                    }
                 }
             }
             // 全览未接管（格式不支持 / 尺寸不够 / 读失败）才走原路径，行为不变。
@@ -1517,8 +1534,10 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
         // 全图解码完成：后台一次性做完 ICC→sRGB / tone map，就绪帧再回主线程。
         // libheif 已在解码层做过 tone map / 抖动，只补 ICC。
         PerfProbe::mark(seq, "read-decode-done",
-                        viaOverview ? "overview"
-                                    : (rawFile ? "raw" : (viaHeif ? "heif-sniff" : "qimagereader")));
+                        viaCache ? "cache"
+                                 : (viaOverview ? "overview"
+                                                : (rawFile ? "raw"
+                                                           : (viaHeif ? "heif-sniff" : "qimagereader"))));
         const QImage img = viaHeif ? DisplayFrame::prepare(path, rawImg, {imageIcc, false}, seq)
                                    : prepareFrame(rawImg);
         QMetaObject::invokeMethod(guard, [this, path, img, readerError, loadCategory, generation, seq]() {

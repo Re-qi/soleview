@@ -102,6 +102,9 @@ add_executable(soleview WIN32
     # 大图全览降采样（#73 / #25 阶段一）
     src/RegionProvider.cpp
     src/RegionProvider.h
+    # 全览层磁盘缓存（#74）：二次打开跳过整条 inflate
+    src/OverviewCache.cpp
+    src/OverviewCache.h
     # S3a 原生分块 TIFF 瓦片引擎（Refs #60）：libtiff 客户端读取 + 独立瓦片项
     src/PyramidEngine.cpp
     src/PyramidEngine.h
@@ -783,6 +786,15 @@ if(BUILD_TESTING)
     add_test(NAME svg-intrinsic.pure COMMAND soleview-svg-intrinsic-test)
     soleview_reset_integrity_label(soleview-svg-intrinsic-test)
 
+    # Issue #74：全览层缓存的写入/命中/失效/预算淘汰（纯逻辑，无窗口）。
+    add_executable(soleview-overview-cache-test
+        tests/unit/overview_cache_test.cpp
+        src/OverviewCache.cpp)
+    target_include_directories(soleview-overview-cache-test PRIVATE src)
+    target_link_libraries(soleview-overview-cache-test PRIVATE Qt6::Gui)
+    add_test(NAME overview-cache.pure COMMAND soleview-overview-cache-test)
+    soleview_reset_integrity_label(soleview-overview-cache-test)
+
     add_executable(soleview-display-frame-test
         tests/unit/display_frame_test.cpp
         src/ExifParser.cpp
@@ -987,6 +999,9 @@ if(BUILD_TESTING)
         # ImageCache 引用 RegionProvider（#73），测试目标同样要编进来
         src/RegionProvider.cpp
         src/RegionProvider.h
+        # ImageCache 引用 OverviewCache（#74）
+        src/OverviewCache.cpp
+        src/OverviewCache.h
     )
     target_include_directories(soleview-imagecache-test PRIVATE src third_party/psd_sdk ${CMAKE_CURRENT_SOURCE_DIR}/shared)
     target_link_libraries(soleview-imagecache-test PRIVATE Qt6::Widgets Qt6::Concurrent Qt6::Svg Psd)
