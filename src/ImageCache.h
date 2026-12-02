@@ -16,6 +16,7 @@
 #include "LoadError.h"
 
 class QImage;
+class QTimer;
 
 // 异步解码 + 二级缓存（缩略图 / 原图）。
 // 原图解码走 FIFO 单飞队列：同一时刻最多 1 个全图解码在飞，连按/长按把路径
@@ -222,7 +223,11 @@ private:
     // 读写：m_upgradePending 标记「这次请求是升级，失败要保持现有画面」，
     // m_forceFull 标记「这次请求不许再走全览分支」。
     QSet<QString> m_upgradePending;
-    QSet<QString> m_forceFull;    // 预览在飞：路径 → 提交代次。同一路径允许新代次重新提交（快速 A→B→A），
+    QSet<QString> m_forceFull;
+    // #73 修订：全分辨率补全改成「停留到点才解」。全量解码 6.8 s、峰值 2.3 GB，
+    // 且 QImageReader::read() 不可中断——快速连翻时立刻解等于成批白跑。
+    QTimer *m_upgradeDwell = nullptr;
+    QString m_upgradeDwellPath;    // 预览在飞：路径 → 提交代次。同一路径允许新代次重新提交（快速 A→B→A），
     // 旧预览回来时按代次丢弃，不会把新代次的在飞标记提前清掉。
     QHash<QString, quint64> m_previewInFlight;
     // 最新预览目标序号（主线程递增、预览池 worker 读取）：连翻时池内积压的

@@ -16,6 +16,7 @@
 #include <QImageIOHandler>
 #include <QImageReader>
 #include <QThread>
+#include <QTimer>
 #include "PsdLoader.h"
 #include "SvgLoader.h"      // 矢量 SVG：QSvgRenderer 栅格化（派单 2026-11-18）
 #include "ExtraImageLoader.h"
@@ -29,6 +30,11 @@
 #include "ArchiveStore.h"   // 压缩包内条目：从内存流解码，不落盘（派单 2026-11-18）
 
 namespace {
+
+// #73 修订：全览上屏后「停留多久」才排全分辨率补全。
+// 取 1.5 s——低于这个时长基本可判为连翻（一张图停不住 1.5 秒），
+// 而正常看图的停留远大于它，放大前通常已经解完。
+constexpr int kUpgradeDwellMs = 1500;
 
 // 解码失败分流（派单《格式兼容诊断提示》2026-11-18）：判定只发生在 loader 层。
 // 读文件头做魔数白名单比对——命中白名单说明「这是个我们能认的格式，只是数据读不
@@ -1562,18 +1568,31 @@ void ImageCache::scheduleUpgradeIfOverview(const QString &path, const QImage &sh
     if (m_upgradePending.contains(path) || m_forceFull.contains(path)) {
         return;   // 已经在补，别重复排队
     }
-    m_upgradePending.insert(path);
-    m_forceFull.insert(path);
-    // 队列投递而不是就地递归 requestFull：后者会推进代次、改队列，直接在
-    // emit 回调里调用会重入，把刚上屏的状态又搅乱。
-    QMetaObject::invokeMethod(this, [this, path]() {
-        if (path != m_lastRequestedPath) {
-            m_upgradePending.remove(path);
-            m_forceFull.remove(path);
-            return;   // 已经翻到别的图，这次升级作废
-        }
-        requestFull(path, m_previewSize, false, false, false);
-    }, Qt::QueuedConnection);
+    // #73 修订（2026-12-02）：不再「一上屏就解全图」。
+    // 全分辨率解码实测 6.8 s / 峰值 2.3 GB，而 QImageReader::read() 是一次阻塞调用，
+    // 中途无法取消——快速连翻 10 张大图就是 10 次白跑，还会把 Heavy 车道占满。
+    // 改成「停留到点才解」：翻走即作废；放大到 100% 另有 MainWindow 的
+    // zoomChanged（≥95% → requestFull）兜底，所以不会退回「放大发虚」。
+    m_upgradeDwellPath = path;
+    if (!m_upgradeDwell) {
+        m_upgradeDwell = new QTimer(this);
+        m_upgradeDwell->setSingleShot(true);
+        connect(m_upgradeDwell, &QTimer::timeout, this, [this]() {
+            const QString p = m_upgradeDwellPath;
+            m_upgradeDwellPath.clear();
+            if (p.isEmpty() || p != m_lastRequestedPath) {
+                return;   // 已经翻到别的图，这次升级作废
+            }
+            if (m_upgradePending.contains(p) || m_forceFull.contains(p)
+                || m_fullInFlight.contains(p)) {
+                return;   // 缩放触发的全量已经在跑，别重复排队
+            }
+            m_upgradePending.insert(p);
+            m_forceFull.insert(p);
+            requestFull(p, m_previewSize, false, false, false);
+        });
+    }
+    m_upgradeDwell->start(kUpgradeDwellMs);
 }
 
 void ImageCache::finishFullDecode(const QString &path, const QImage &img,
@@ -1603,6 +1622,11 @@ void ImageCache::finishFullDecode(const QString &path, const QImage &img,
     // #73：这条结果是不是「补全分辨率」的升级请求。升级失败必须保持屏上的全览，
     // 绝不能发 loadFailed 把已经能看的画面变成错误页。
     const bool upgrade = m_upgradePending.remove(path);
+    if (!img.isNull() && m_upgradeDwellPath == path) {
+        // 全分辨率已经上屏（不论这条是补全请求，还是缩放触发的 requestFull），
+        // 停留计时器就不该再排一次——否则会白跑一次「命中内存缓存」的重发。
+        m_upgradeDwellPath.clear();
+    }
     const bool stale = (generation != m_generation.load());
     if (img.isNull()) {
         // 升级请求失败（内存预检拦下 / 解码失败）：屏上的全览照常留着，静默收场。
