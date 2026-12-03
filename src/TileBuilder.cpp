@@ -7,8 +7,10 @@
 
 #include <QDateTime>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QImage>
+#include <QImageReader>
 #include <QLockFile>
 #include <QSet>
 #include <QVector>
@@ -465,16 +467,54 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err)
     m.complete = true;
     m.l0Complete = true;
     m.rowsDoneL0 = sink.writtenRowsL0();
-    m.bytes = TileStore::dirBytes(key);
     m.builtAt = QDateTime::currentSecsSinceEpoch();
     m.lastUsed = m.builtAt;
+
+    // 全览垫底帧：先落盘并验证，最后才写 complete manifest。
+    // complete=1 是唯一的提交点，绝不出现「宣告完整却没有 overview.png」的目录。
+    if (!overview.isNull()) {
+        const QString dir = TileStore::storeDir(key);
+        const QString tmp = dir + QStringLiteral("/overview.png.tmp");
+        const QString finalPath = dir + QStringLiteral("/overview.png");
+        if (!overview.save(tmp, "PNG")) {
+            guard.removeOnExit();
+            if (err) {
+                *err = QStringLiteral("overview-save-failed");
+            }
+            return false;
+        }
+        if (!QFile::rename(tmp, finalPath)) {
+            guard.removeOnExit();
+            if (err) {
+                *err = QStringLiteral("overview-rename-failed");
+            }
+            return false;
+        }
+        const QFileInfo oi(finalPath);
+        if (!oi.isFile() || oi.size() <= 0) {
+            guard.removeOnExit();
+            if (err) {
+                *err = QStringLiteral("overview-empty");
+            }
+            return false;
+        }
+        QImageReader reader(finalPath);
+        if (!reader.canRead() || reader.read().isNull()) {
+            guard.removeOnExit();
+            if (err) {
+                *err = QStringLiteral("overview-unreadable");
+            }
+            return false;
+        }
+    }
+    // overview 为空时保持原有降级：跳过保存、仍写 complete manifest；
+    // 首屏可由瓦片补齐，这不算失败（QA 勿按失败用例判定）。
+
+    // rename 之后再统计，避免漏算 overview.png 体积。
+    m.bytes = TileStore::dirBytes(key);
     if (!TileStore::writeManifest(key, m, err)) {
         guard.removeOnExit();
         return false;
-    }
-    // 全览垫底帧：二次打开首屏直接读它（失败不影响瓦片可用性）。
-    if (!overview.isNull()) {
-        overview.save(TileStore::storeDir(key) + QStringLiteral("/overview.png"), "PNG");
     }
     return true;
 }
