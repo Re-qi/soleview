@@ -1,5 +1,6 @@
 // S3a 收尾：PyramidEngine 纯逻辑单测（不打开 TIFF、不依赖 libtiff）。
 // 覆盖：层级选择、可见瓦片边界、单条带/多页/ICC/阈值资格、无缩略层总览尺寸、LRU 淘汰。
+#include "ITileSource.h"
 #include "PyramidEngine.h"
 
 #include <QCoreApplication>
@@ -8,6 +9,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <type_traits>
 
 namespace {
 
@@ -47,7 +49,28 @@ PyramidInfo info(int w, int h, bool tiled, bool hasIcc = false)
     return in;
 }
 
+// K3 T1：经 ITileSource* 调五个接口方法，断言与直调结果一致。
+// 用最小桩实现，不打开 TIFF，保持 pyramid-engine.pure 的纯逻辑属性。
+class StubTileSource : public ITileSource
+{
+public:
+    const PyramidInfo &info() const override { return m_info; }
+    QImage cachedTile(int, int, int) override { return m_tile; }
+    void setActiveLevel(int level) override { m_level = level; }
+    void setTileRequestsEnabled(bool enabled) override { m_enabled = enabled; }
+    qint64 cacheBytes() const override { return 64; }
+
+    PyramidInfo m_info;
+    QImage m_tile;
+    int m_level = -1;
+    bool m_enabled = false;
+};
+
 } // namespace
+
+// K3 T1：PyramidEngine 必须是 ITileSource 的实现（接口契约静态断言）。
+static_assert(std::is_base_of<ITileSource, PyramidEngine>::value,
+              "PyramidEngine must implement ITileSource");
 
 int main(int argc, char **argv)
 {
@@ -129,6 +152,22 @@ int main(int argc, char **argv)
 
         cache.clear();
         check("cache/clear", cache.count() == 0 && cache.bytes() == 0);
+    }
+
+    // 6) K3 T1：经 ITileSource 基类指针调用五个接口方法，与直调一致。
+    {
+        StubTileSource src;
+        src.m_info = info(2048, 1536, true);
+        src.m_tile = QImage(2, 2, QImage::Format_RGB888);
+        ITileSource *iface = &src;
+        check("iface/info", iface->info().size() == QSize(2048, 1536));
+        check("iface/sourceSize", iface->sourceSize() == QSize(2048, 1536));
+        check("iface/cachedTile", !iface->cachedTile(0, 0, 0).isNull());
+        iface->setActiveLevel(3);
+        check("iface/setActiveLevel", src.m_level == 3);
+        iface->setTileRequestsEnabled(true);
+        check("iface/setRequestsEnabled", src.m_enabled);
+        check("iface/cacheBytes", iface->cacheBytes() == 64);
     }
 
     std::printf(g_failed == 0 ? "ALL PASS\n" : "%d FAILED\n", g_failed);

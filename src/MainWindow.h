@@ -30,6 +30,7 @@ class ImageCanvas;
 class PanoChip;
 class ImageCache;
 class PyramidEngine;
+class ITileSource;
 class DirectoryLoader;
 class SettingsDialog;
 class MetadataPanel;
@@ -605,7 +606,7 @@ private:
     ImageCanvas *m_canvas = nullptr;
     ImageCache *m_cache = nullptr;
     // S3a：原生分块 TIFF 瓦片模式（只对达到阈值的 tiled TIFF 生效）
-    std::shared_ptr<PyramidEngine> m_pyramid;
+    std::shared_ptr<ITileSource> m_pyramid;   // K3：TIFF 或 PNG 瓦片源（基类句柄）
     QString m_pyramidPath;
     quint64 m_pyramidToken = 0;
     QString m_iccFallbackPath;   // 带 ICC 的 TIFF：已提示并回退普通解码

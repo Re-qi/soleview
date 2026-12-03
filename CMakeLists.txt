@@ -108,6 +108,8 @@ add_executable(soleview WIN32
     # #25 K2b：PNG 流式建层（一遍 inflate 同时出全览与多级瓦片）
     src/TileBuilder.cpp
     src/TileBuilder.h
+    # K3 T1：瓦片数据源抽象接口 + 共享金字塔类型（TIFF/PNG 两实现共用）
+    src/ITileSource.h
     # S3a 原生分块 TIFF 瓦片引擎（Refs #60）：libtiff 客户端读取 + 独立瓦片项
     src/PyramidEngine.cpp
     src/PyramidEngine.h
@@ -628,7 +630,7 @@ if(BUILD_TESTING)
 
     # S3a 收尾：PyramidEngine 纯逻辑（层级选择/瓦片边界/资格/总览尺寸/LRU），
     # 不打开 TIFF，只依赖 Qt6::Gui 的 QImage。
-    add_executable(soleview-pyramid-engine-test tests/unit/pyramid_engine_test.cpp)
+    add_executable(soleview-pyramid-engine-test tests/unit/pyramid_engine_test.cpp src/ITileSource.h)
     target_include_directories(soleview-pyramid-engine-test PRIVATE src)
     target_link_libraries(soleview-pyramid-engine-test PRIVATE Qt6::Gui)
     add_test(NAME pyramid-engine.pure COMMAND soleview-pyramid-engine-test)

@@ -1,5 +1,6 @@
 #include "ImageCanvas.h"
 #include "DecodeService.h"
+#include "ITileSource.h"
 #include "PerfProbe.h"
 #include "PyramidEngine.h"
 #include "TiledImageItem.h"
@@ -1469,7 +1470,7 @@ void ImageCanvas::setPixmap(const QPixmap &pixmap, bool fitAfter, bool fitAllowU
 #endif
     stopZoomAnimation();
     if (m_pendingTiled) {
-        const std::shared_ptr<PyramidEngine> engine = m_pendingTiled;
+        const std::shared_ptr<ITileSource> engine = m_pendingTiled;
         const QSize sourceSize = m_pendingTiledSize;
         m_pendingTiled.reset();
         m_pendingTiledSize = QSize();
@@ -1511,7 +1512,7 @@ void ImageCanvas::setPixmap(const QPixmap &pixmap, bool fitAfter, bool fitAllowU
     updateMinimap();
 }
 
-void ImageCanvas::setPendingTiled(const std::shared_ptr<PyramidEngine> &engine,
+void ImageCanvas::setPendingTiled(const std::shared_ptr<ITileSource> &engine,
                                   const QSize &sourceSize)
 {
     m_pendingTiled = engine;
@@ -1529,7 +1530,7 @@ void ImageCanvas::setTileRequestsEnabled(bool enabled)
 }
 
 void ImageCanvas::setTiledImage(const QPixmap &overview,
-                                const std::shared_ptr<PyramidEngine> &engine,
+                                const std::shared_ptr<ITileSource> &engine,
                                 const QSize &sourceSize, bool fitAfter)
 {
     installTiled(overview, engine, sourceSize, fitAfter);
@@ -1538,7 +1539,7 @@ void ImageCanvas::setTiledImage(const QPixmap &overview,
 // S3a 瓦片安装：场景坐标 = 原图像素，与普通 pixmap 路径共用 fit/100%/平移。
 // m_sourcePixmap 只保存总览（最小图，约 1–2 MP），不参与 SampleTask 重采样。
 void ImageCanvas::installTiled(const QPixmap &overview,
-                               const std::shared_ptr<PyramidEngine> &engine,
+                               const std::shared_ptr<ITileSource> &engine,
                                const QSize &sourceSize, bool fitAfter)
 {
     stopZoomAnimation();
@@ -1568,7 +1569,7 @@ void ImageCanvas::installTiled(const QPixmap &overview,
     resetTransform();
     m_pendingLongStripFitWidth = false;
     updateSceneRect();
-    m_tileConn = connect(engine.get(), &PyramidEngine::tileReady, this,
+    m_tileConn = connect(engine.get(), &ITileSource::tileReady, this,
                          [this](int level, int, int) {
         if (m_tiledItem) {
             m_tiledItem->onTileReady(level);
@@ -1609,7 +1610,7 @@ void ImageCanvas::setPixmapPreservingView(const QPixmap &pixmap, const QPointF &
     m_fitAllowUpscale = false;   // 原地替换的是真图，恢复「拉伸小图像」规则
     const bool hadItem = (m_item != nullptr);
     if (m_pendingTiled) {
-        const std::shared_ptr<PyramidEngine> engine = m_pendingTiled;
+        const std::shared_ptr<ITileSource> engine = m_pendingTiled;
         const QSize sourceSize = m_pendingTiledSize;
         m_pendingTiled.reset();
         m_pendingTiledSize = QSize();

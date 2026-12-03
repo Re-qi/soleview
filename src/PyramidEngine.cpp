@@ -88,7 +88,7 @@ void fileUnmap(thandle_t, void *, toff_t)
 } // namespace
 
 PyramidEngine::PyramidEngine(QObject *parent)
-    : QObject(parent)
+    : ITileSource(parent)
 {
 }
 

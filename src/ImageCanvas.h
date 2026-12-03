@@ -18,7 +18,7 @@
 
 class QGraphicsPixmapItem;
 class QGraphicsRectItem;
-class PyramidEngine;
+class ITileSource;
 class TiledImageItem;
 class RhiCanvas;
 class QLabel;
@@ -56,9 +56,9 @@ public:
     bool vectorRasterPending() const { return m_vectorRasterPending; }
     // S3a：把下一次 setPixmap/setPixmapPreservingView 装成瓦片项而不是整图位图。
     // 只由 MainWindow 在原生分块 TIFF 打开路径调用；普通图不触碰。
-    void setPendingTiled(const std::shared_ptr<PyramidEngine> &engine, const QSize &sourceSize);
+    void setPendingTiled(const std::shared_ptr<ITileSource> &engine, const QSize &sourceSize);
     // 直接安装（内部使用；pending 路径也会走这里）。overview 只做垫底总览。
-    void setTiledImage(const QPixmap &overview, const std::shared_ptr<PyramidEngine> &engine,
+    void setTiledImage(const QPixmap &overview, const std::shared_ptr<ITileSource> &engine,
                        const QSize &sourceSize, bool fitAfter = true);
     void setTileRequestsEnabled(bool enabled);
     // 「翻页效果」：从当前 pixmap 过渡到新 pixmap。mode 0 无 / 1 淡入淡出 /
@@ -302,10 +302,10 @@ private:
 
     QGraphicsPixmapItem *m_item = nullptr;
     TiledImageItem *m_tiledItem = nullptr;   // 非空 = 当前处于 S3a 瓦片模式
-    std::shared_ptr<PyramidEngine> m_pendingTiled;
+    std::shared_ptr<ITileSource> m_pendingTiled;
     QSize m_pendingTiledSize;
     QMetaObject::Connection m_tileConn;
-    void installTiled(const QPixmap &overview, const std::shared_ptr<PyramidEngine> &engine,
+    void installTiled(const QPixmap &overview, const std::shared_ptr<ITileSource> &engine,
                       const QSize &sourceSize, bool fitAfter);
     // 当前显示的逻辑尺寸：普通图 = pixmap.dpr 尺寸；瓦片图 = 原图像素尺寸。
     QSizeF imageDisplaySize() const;

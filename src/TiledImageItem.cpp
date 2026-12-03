@@ -1,7 +1,7 @@
 #include "TiledImageItem.h"
 
+#include "ITileSource.h"
 #include "PerfProbe.h"
-#include "PyramidEngine.h"
 
 #include <QPainter>
 #include <QStyleOptionGraphicsItem>
@@ -9,7 +9,7 @@
 #include <cmath>
 #include <limits>
 
-TiledImageItem::TiledImageItem(std::shared_ptr<PyramidEngine> engine, const QSize &sourceSize,
+TiledImageItem::TiledImageItem(std::shared_ptr<ITileSource> engine, const QSize &sourceSize,
                                int perfSeq, QGraphicsItem *parent)
     : QGraphicsPixmapItem(parent)
     , m_engine(std::move(engine))
