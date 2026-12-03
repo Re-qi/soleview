@@ -110,6 +110,9 @@ add_executable(soleview WIN32
     src/TileBuilder.h
     # K3 T1：瓦片数据源抽象接口 + 共享金字塔类型（TIFF/PNG 两实现共用）
     src/ITileSource.h
+    # K3 T2：磁盘瓦片金字塔数据源（PNG 打开路径的 ITileSource 适配器）
+    src/TileStoreSource.cpp
+    src/TileStoreSource.h
     # S3a 原生分块 TIFF 瓦片引擎（Refs #60）：libtiff 客户端读取 + 独立瓦片项
     src/PyramidEngine.cpp
     src/PyramidEngine.h
@@ -595,6 +598,9 @@ if(BUILD_TESTING)
     # #25 K2b：流式建层端到端（小图），依赖 RegionProvider + TileStore + 账本。
     add_executable(soleview-tilebuild-test
         tests/unit/tile_builder_test.cpp
+        src/ITileSource.h
+        src/TileStoreSource.cpp
+        src/TileStoreSource.h
         src/TileBuilder.cpp
         src/TileStore.cpp
         src/RegionProvider.cpp

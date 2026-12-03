@@ -3,9 +3,11 @@
 // 断言：manifest 完整、层数正确、L0 首块像素与源色一致、二次调用直接命中。
 
 #include "DecodeService.h"
+#include "ITileSource.h"
 #include "RegionProvider.h"
 #include "TileBuilder.h"
 #include "TileStore.h"
+#include "TileStoreSource.h"
 
 #include <QDir>
 #include <QFile>
@@ -19,6 +21,7 @@
 #include <chrono>
 #include <cstdio>
 #include <future>
+#include <memory>
 #include <thread>
 
 static int g_failures = 0;
@@ -137,6 +140,78 @@ int main(int argc, char **argv)
     const qint64 bytesBefore = TileStore::dirBytes(key);
     CHECK(TileBuilder::build(path, nullptr, &err));
     CHECK(TileStore::dirBytes(key) == bytesBefore);
+
+    // K3 T2-a：TileStoreSource::info().levels 映射 + cachedTile 像素 == readTile + 失败计数。
+    {
+        auto source = std::make_shared<TileStoreSource>(key, m, QImage(), 0);
+        CHECK(source->info().levels.size() == m.levels.size());
+        CHECK(source->sourceSize() == m.source);
+        for (int l = 0; l < m.levels.size(); ++l) {
+            CHECK(source->info().levels.at(l).width == m.levels.at(l).width);
+            CHECK(source->info().levels.at(l).height == m.levels.at(l).height);
+            CHECK(source->info().levels.at(l).tileW == TileStore::kTileSize);
+            CHECK(source->info().levels.at(l).tileH == TileStore::kTileSize);
+        }
+        QString terr;
+        const QImage direct = TileStore::readTile(m, 0, 0, 0, &terr);
+        const QImage viaSource = source->cachedTile(0, 0, 0);
+        CHECK(!direct.isNull() && !viaSource.isNull());
+        CHECK(direct.size() == viaSource.size());
+        CHECK(direct.pixelColor(7, 7) == viaSource.pixelColor(7, 7));
+        CHECK(source->cacheBytes() > 0);
+
+        // 同块 3 次失败只发 1 次 tileFailed；用一个不存在 store 的 key 注入失败。
+        TileStore::Manifest missing;
+        missing.key = key;
+        missing.key.canonicalPath = tmp.path() + QStringLiteral("/__missing__.png");
+        missing.source = m.source;
+        missing.levels = m.levels;
+        auto bad = std::make_shared<TileStoreSource>(missing.key, missing, QImage(), 0);
+        int failedSignals = 0;
+        QObject::connect(bad.get(), &ITileSource::tileFailed, bad.get(),
+                         [&](int, int, int) { ++failedSignals; });
+        CHECK(bad->cachedTile(0, 0, 0).isNull());
+        CHECK(bad->cachedTile(0, 0, 0).isNull());
+        CHECK(failedSignals == 0);   // 前 2 次只计数
+        CHECK(bad->cachedTile(0, 0, 0).isNull());
+        CHECK(failedSignals == 1);   // 第 3 次恰好发一次
+        CHECK(bad->failureCount(0, 0, 0) == 3);
+        CHECK(bad->cachedTile(0, 0, 0).isNull());
+        CHECK(failedSignals == 1);   // 第 4 次不再发
+    }
+
+    // K3 T2-b：build() 的 onOverview 恰好回调 1 次，且早于 complete manifest 落盘。
+    {
+        QTemporaryDir ovHookDir;
+        CHECK(ovHookDir.isValid());
+        TileStore::setRootOverride(ovHookDir.path() + QStringLiteral("/tiles/ovhook"));
+        const QString src = makeSourcePng(ovHookDir.path(), QStringLiteral("ovhook.png"));
+        CHECK(!src.isEmpty());
+        if (!src.isEmpty()) {
+            const TileStore::Key k = keyFor(src);
+            int calls = 0;
+            bool overviewValid = false;
+            bool manifestCompleteAtCallback = false;
+            QString cbErr;
+            const bool ok = TileBuilder::build(src, nullptr, &cbErr,
+                [&](const QImage &ov) {
+                    ++calls;
+                    overviewValid = !ov.isNull() && !ov.size().isEmpty();
+                    TileStore::Manifest during;
+                    manifestCompleteAtCallback =
+                        TileStore::load(k, &during) && during.complete;
+                });
+            CHECK(ok);
+            CHECK(calls == 1);
+            CHECK(overviewValid);
+            CHECK(!manifestCompleteAtCallback);   // 回投早于 complete manifest 落盘
+            QString againErr;
+            CHECK(TileBuilder::build(src, nullptr, &againErr,
+                [&](const QImage &) { ++calls; }));
+            CHECK(calls == 1);   // 二次命中不再回调
+        }
+        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/v1"));
+    }
 
     // 6. 不合格输入：非 PNG 直接拒绝。
     const QString junk = tmp.path() + QStringLiteral("/junk.png");

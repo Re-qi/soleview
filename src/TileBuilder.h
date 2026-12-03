@@ -6,6 +6,7 @@
 // 具体 IO 错误）。已完整建好的图直接返回 true（命中），不重复解码。
 // 线程契约：在后台车道调用；内部会 reserveInFlight 并在所有出口释放。
 
+#include <QImage>
 #include <QSize>
 #include <QString>
 
@@ -17,8 +18,13 @@ namespace TileBuilder {
 // 建层过程中最多保留的层数（L0 + 5 级降采样，最小边到 ~350px 停）。
 constexpr int kMaxLevels = 6;
 
+// K3 T2/T4：overview 生产回传 seam。在 worker 线程被调用一次，回调运行在 Heavy
+// 车道；只允许用 QImage（隐式共享、只读安全）做 queued 回投，禁止触碰 QWidget。
+// 默认空 std::function，零开销；setTestHook 仅供 QA 确定性测试，不进生产路径。
+using OverviewHandler = std::function<void(const QImage &)>;
+
 bool build(const QString &path, const std::atomic<bool> *cancel = nullptr,
-           QString *err = nullptr);
+           QString *err = nullptr, OverviewHandler onOverview = {});
 
 // 纯函数：按源尺寸算层数（最小边缩到 ~350px 即停，至少 1 层）。
 int levelCountFor(const QSize &source);

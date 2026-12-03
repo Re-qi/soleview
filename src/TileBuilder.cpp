@@ -343,7 +343,8 @@ QSize levelSize(const QSize &source, int level)
     return QSize((source.width() + d - 1) / d, (source.height() + d - 1) / d);
 }
 
-bool build(const QString &path, const std::atomic<bool> *cancel, QString *err)
+bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
+           OverviewHandler onOverview)
 {
     if (err) {
         err->clear();
@@ -439,6 +440,12 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err)
         guard.removeOnExit();   // 取消：不留半成品（guard 先解锁再 remove）
         if (err) *err = QStringLiteral("cancelled");
         return false;
+    }
+    // K3 T2/T4 生产回传 seam（§4.1 I3）：overview 一解出就立即回投一次，
+    // 绝不等待 sink.finish()/落盘（10.4 s）。回调运行在 Heavy 车道，
+    // 调用方只用它做 queued 回投，禁止触碰 QWidget。
+    if (onOverview && !overview.isNull()) {
+        onOverview(overview);
     }
     if (sink.failed()) {
         guard.removeOnExit();
