@@ -841,6 +841,7 @@ int main(int argc, char **argv)
         qputenv("SOLEVIEW_TILE_RETIRE_LEGACY", "0");
         CHECK(!Config::instance().tileRetireLegacy());
         qunsetenv("SOLEVIEW_TILE_RETIRE_LEGACY");
+        CHECK(Config::instance().tileRetireLegacy());   // T5 默认 true
 
         ImageCache cache;
         const QString p = QStringLiteral("C:/tmp/soleview-tile-managed-probe.png");

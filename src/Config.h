@@ -137,8 +137,9 @@ public:
     // #25 K3：PNG 瓦片路径运行期开关（默认开；SOLEVIEW_TILE_STORE=0 整体关闭，
     // 回到 dae7c95 逐字节行为，供 #73 判据隔离）。
     bool tileStore() const;
-    // #25 K3 T4/T5：旧整图升级撤旧门。T4 默认 false（旧升级照常发），
-    // T5 翻 true；SOLEVIEW_TILE_RETIRE_LEGACY=0/1 可覆盖供复判。
+    // #25 K3 T5：旧整图升级撤旧门，默认 true（瓦片接管路径不再发旧升级）。
+    // #73 判据代码一行未删；SOLEVIEW_TILE_RETIRE_LEGACY=0/1 可覆盖供复判，
+    // SOLEVIEW_TILE_STORE=0 仍可整条关闭瓦片路径。
     bool tileRetireLegacy() const;
     int cacheSizeMb() const;           // 原图缓存上限 MB（默认 300，clamp 64..4096）
     bool alignTopWhenLarge() const;    // 图片大于窗口时显示图片顶部（默认开）

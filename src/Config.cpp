@@ -787,16 +787,16 @@ bool Config::tileStore() const
 
 bool Config::tileRetireLegacy() const
 {
-    // K3 T4 默认 false（旧升级照常发，#73 判据对象完整）；T5 翻默认 true。
-    // env 可覆盖：显式 1 打开，显式 0 关闭，未设置走编译期默认。
+    // K3 T5 默认 true：瓦片接管路径不再走旧整图解升级（#73 代码完整保留，
+    // 只是被显式门挡住）。env 可覆盖：显式 0 关闭，显式 1 打开，未设置走默认。
     const QByteArray v = qgetenv("SOLEVIEW_TILE_RETIRE_LEGACY");
-    if (v == "1") {
-        return true;
-    }
     if (v == "0") {
         return false;
     }
-    return false;   // T4 默认；T5 改为 true
+    if (v == "1") {
+        return true;
+    }
+    return true;   // T5：撤旧默认生效
 }
 
 bool Config::alignTopWhenLarge() const
