@@ -9,16 +9,114 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QImage>
+#include <QLockFile>
+#include <QSet>
 #include <QVector>
 #include <QtConcurrent>
 #include <QMutex>
 
+#include <functional>
+#include <utility>
 #include <vector>
 
 namespace TileBuilder {
 namespace {
 
 constexpr int kTile = TileStore::kTileSize;   // 256
+
+// 进程内去重 + 测试钩子的共享状态。临界区都很短，绝不在持锁时调用钩子。
+QMutex g_stateMutex;
+QSet<QString> g_inflightKeys;
+std::function<void()> g_testHook;
+
+// manifest 完整即命中；命中时顺带刷新 lastUsed（与改造前 A9 热路径的 IO 完全一致）。
+bool tryManifestHit(const TileStore::Key &key)
+{
+    TileStore::Manifest m;
+    if (!TileStore::load(key, &m) || !m.complete) {
+        return false;
+    }
+    m.lastUsed = QDateTime::currentSecsSinceEpoch();
+    TileStore::writeManifest(key, m);
+    return true;
+}
+
+// 与 storeDir 目录 token 同源（sha1Prefix(canonicalPath)-size-mtime），
+// 保证同一文件的不同拼写不会绕过去重；纯字符串计算，无 IO。
+QString keyToken(const TileStore::Key &key)
+{
+    return QFileInfo(TileStore::storeDir(key)).fileName();
+}
+
+bool tryEnterInflight(const QString &token)
+{
+    QMutexLocker lock(&g_stateMutex);
+    if (g_inflightKeys.contains(token)) {
+        return false;
+    }
+    g_inflightKeys.insert(token);
+    return true;
+}
+
+void leaveInflight(const QString &token)
+{
+    QMutexLocker lock(&g_stateMutex);
+    g_inflightKeys.remove(token);
+}
+
+void invokeTestHook()
+{
+    std::function<void()> hook;
+    {
+        QMutexLocker lock(&g_stateMutex);
+        hook = g_testHook;
+    }
+    if (hook) {
+        hook();
+    }
+}
+
+// RAII：析构体内顺序固定——先解锁，再清半成品目录，最后释放 in-flight 名额
+// （清理期间同进程同键请求仍立即拿到 busy，不会并发写同一目录）。
+class BuildGuard
+{
+public:
+    BuildGuard(const TileStore::Key &key, const QString &token)
+        : m_key(key), m_token(token)
+    {
+    }
+
+    ~BuildGuard()
+    {
+        if (m_lock && m_lockHeld) {
+            m_lock->unlock();
+            m_lockHeld = false;
+        }
+        if (m_removeOnExit) {
+            TileStore::remove(m_key);
+        }
+        if (m_inflightHeld) {
+            leaveInflight(m_token);
+            m_inflightHeld = false;
+        }
+    }
+
+    void setLock(QLockFile *lock)
+    {
+        m_lock = lock;
+        m_lockHeld = (lock != nullptr);
+    }
+
+    void removeOnExit() { m_removeOnExit = true; }
+
+private:
+    TileStore::Key m_key;
+    QString m_token;
+    QLockFile *m_lock = nullptr;
+    bool m_lockHeld = false;
+    bool m_inflightHeld = true;
+    bool m_removeOnExit = false;
+};
 
 QImage bandToTile(const QRgb *band, int bandWidth, int rowsInBand, int tx, int ty,
                   int rowOffset, int levelW, int levelH)
@@ -262,15 +360,50 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err)
     const QSize src(facts.w, facts.h);
     const int levels = levelCountFor(src);
 
-    // 命中：manifest 完整就跳过整个解码（A9 的前提）。
-    {
-        TileStore::Manifest m;
-        if (TileStore::load(key, &m) && m.complete) {
-            m.lastUsed = QDateTime::currentSecsSinceEpoch();
-            TileStore::writeManifest(key, m);
-            return true;
-        }
+    // ① 无锁命中快路径：manifest 完整直接跳过整个解码。
+    //    绝不在命中前取锁，避免给 A9「跨进程重开 <300 ms」热路径新增锁文件 IO。
+    if (tryManifestHit(key)) {
+        return true;
     }
+
+    // ② 进程内 in-flight 去重（零 IO 快速路径）：直接复用 storeDir 的目录 token，
+    //    同一文件的不同拼写也落到同一把锁。重复请求立即返回 busy。
+    const QString token = keyToken(key);
+    if (!tryEnterInflight(token)) {
+        if (err) {
+            *err = QStringLiteral("busy");
+        }
+        return false;
+    }
+    // QLockFile 必须先于 guard 构造： guard 析构时先解锁，锁对象随后析构（此时已解锁）。
+    QLockFile lock(TileStore::rootDir() + QStringLiteral("/.locks/") + token
+                   + QStringLiteral(".lock"));
+    BuildGuard guard(key, token);
+
+    // ③ 跨进程兜底：锁文件放 <root>/.locks/，绝不进 storeDir，
+    //    这样 TileStore::remove() / pruneTo() 不会误删锁文件。
+    const QString lockDir = QFileInfo(lock.fileName()).path();
+    if (!QDir().mkpath(lockDir)) {
+        if (err) {
+            *err = QStringLiteral("lock-dir");
+        }
+        return false;
+    }
+    if (!lock.tryLock()) {
+        if (err) {
+            *err = QStringLiteral("busy");
+        }
+        return false;
+    }
+    guard.setLock(&lock);
+
+    // ④ 双重检查：取锁后再查一次 manifest，避免给已经建好的图重复解码。
+    if (tryManifestHit(key)) {
+        return true;
+    }
+
+    // ⑤ 仅供 QA 的确定性屏障钩子（默认空实现，零开销）。
+    invokeTestHook();
 
     // 预算：行带 + 各级降采样带，按 buildReserveBytes 的两倍预留（安全侧）。
     const qint64 reserve = TileStore::buildReserveBytes(src) * 2;
@@ -283,13 +416,13 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err)
                 DecodeService::instance().ledger().releaseInFlight(bytes);
             }
         }
-    } guard;
+    } budgetGuard;
     if (reserve > 0) {
         if (!DecodeService::instance().ledger().reserveInFlight(reserve)) {
             if (err) *err = QStringLiteral("budget");
             return false;
         }
-        guard.bytes = reserve;
+        budgetGuard.bytes = reserve;
     }
 
     Sink sink(key, src, levels, cancel);
@@ -297,23 +430,23 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err)
     const QImage overview = RegionProvider::readOverview(path, QSize(2048, 2048),
                                                          &ovErr, &sink);
     if (overview.isNull() && ovErr == QLatin1String("cancelled")) {
-        TileStore::remove(key);   // 取消：不留半成品
+        guard.removeOnExit();   // 取消：不留半成品（guard 先解锁再 remove）
         if (err) *err = QStringLiteral("cancelled");
         return false;
     }
     if (sink.failed()) {
-        TileStore::remove(key);
+        guard.removeOnExit();
         if (err) *err = sink.error();
         return false;
     }
     sink.finish();
     if (sink.failed()) {
-        TileStore::remove(key);
+        guard.removeOnExit();
         if (err) *err = sink.error();
         return false;
     }
     if (sink.writtenRowsL0() <= 0) {
-        TileStore::remove(key);
+        guard.removeOnExit();
         if (err) *err = QStringLiteral("no-rows");
         return false;
     }
@@ -336,6 +469,7 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err)
     m.builtAt = QDateTime::currentSecsSinceEpoch();
     m.lastUsed = m.builtAt;
     if (!TileStore::writeManifest(key, m, err)) {
+        guard.removeOnExit();
         return false;
     }
     // 全览垫底帧：二次打开首屏直接读它（失败不影响瓦片可用性）。
@@ -343,6 +477,12 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err)
         overview.save(TileStore::storeDir(key) + QStringLiteral("/overview.png"), "PNG");
     }
     return true;
+}
+
+void setTestHook(std::function<void()> hook)
+{
+    QMutexLocker lock(&g_stateMutex);
+    g_testHook = std::move(hook);
 }
 
 } // namespace TileBuilder

@@ -10,6 +10,7 @@
 #include <QString>
 
 #include <atomic>
+#include <functional>
 
 namespace TileBuilder {
 
@@ -24,5 +25,9 @@ int levelCountFor(const QSize &source);
 
 // 纯函数（单测用）：32000×9038 → 6 层，各层最小边 9038/4519/2260/1130/565/283。
 QSize levelSize(const QSize &source, int level);
+
+// 仅供测试的确定性屏障钩子：在「已取跨进程锁 + 双重检查未命中」之后调用一次。
+// 传入空 std::function 即恢复默认（空实现、零开销）；不进 UI / 设置页，不走环境变量。
+void setTestHook(std::function<void()> hook);
 
 } // namespace TileBuilder
