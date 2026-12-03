@@ -412,6 +412,20 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
     // ⑤ 仅供 QA 的确定性屏障钩子（默认空实现，零开销）。
     invokeTestHook();
 
+    // K3 A1（以代码为准的时序修正）：实际 Sink::onBandReady 在每带内就
+    // QtConcurrent::blockingMap 同步写盘，带 sink 的 readOverview 返回时
+    // L0 数千块已全部落盘（实测 PBRMAX 首帧被拖到 12.5 s）。因此先用无 sink
+    // 的轻量 readOverview 拿一帧并**立即**回投 onOverview（~3 s），随后的
+    // 带 sink inflate 仍按单遍建层。onOverview 签名/「恰好回调 1 次」不变。
+    if (onOverview) {
+        QString ovOnlyErr;
+        const QImage firstFrame = RegionProvider::readOverview(path, QSize(2048, 2048),
+                                                               &ovOnlyErr, nullptr);
+        if (!firstFrame.isNull() && !(cancel && cancel->load())) {
+            onOverview(firstFrame);
+        }
+    }
+
     // 预算：行带 + 各级降采样带，按 buildReserveBytes 的两倍预留（安全侧）。
     const qint64 reserve = TileStore::buildReserveBytes(src) * 2;
     struct ReserveGuard
@@ -441,12 +455,8 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
         if (err) *err = QStringLiteral("cancelled");
         return false;
     }
-    // K3 T2/T4 生产回传 seam（§4.1 I3）：overview 一解出就立即回投一次，
-    // 绝不等待 sink.finish()/落盘（10.4 s）。回调运行在 Heavy 车道，
-    // 调用方只用它做 queued 回投，禁止触碰 QWidget。
-    if (onOverview && !overview.isNull()) {
-        onOverview(overview);
-    }
+    // overview 已在上面的无 sink 轻量读之后回投过一次；这里的 overview 仅用于
+    // overview.png 落盘，不再二次回调（保证 §9.3「恰好回调 1 次」）。
     if (sink.failed()) {
         guard.removeOnExit();
         if (err) *err = sink.error();

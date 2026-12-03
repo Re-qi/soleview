@@ -778,6 +778,27 @@ bool Config::cacheNextImage() const
     return m_settings.value(QStringLiteral("config/imageproc/cache_image"), true).toBool();
 }
 
+bool Config::tileStore() const
+{
+    // K3：运行期总开关，不写盘。只有显式 "0" 关闭；其余（含未设置）全开。
+    const QByteArray v = qgetenv("SOLEVIEW_TILE_STORE");
+    return v.isEmpty() || v != "0";
+}
+
+bool Config::tileRetireLegacy() const
+{
+    // K3 T4 默认 false（旧升级照常发，#73 判据对象完整）；T5 翻默认 true。
+    // env 可覆盖：显式 1 打开，显式 0 关闭，未设置走编译期默认。
+    const QByteArray v = qgetenv("SOLEVIEW_TILE_RETIRE_LEGACY");
+    if (v == "1") {
+        return true;
+    }
+    if (v == "0") {
+        return false;
+    }
+    return false;   // T4 默认；T5 改为 true
+}
+
 bool Config::alignTopWhenLarge() const
 {
     return m_settings.value(QStringLiteral("config/imageproc/align_top_when_large"), true).toBool();

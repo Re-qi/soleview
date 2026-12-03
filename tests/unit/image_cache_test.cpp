@@ -8,6 +8,7 @@
 //     走 lambda + QEventLoop + QTimer 超时判失败，不许 sleep 死等；
 //   - 不往 Config 写值：配置路径重定向到临时 ini，失效断言走磁盘 mtime/size 主路径；
 //   - 用例确定性、单进程可重跑。
+#include "Config.h"
 #include "ImageCache.h"
 #include "BootPreloader.h"
 #include "LoadError.h"
@@ -827,6 +828,27 @@ int main(int argc, char **argv)
         CHECK_MSG(waitUntil(cache, [&]() { return settled && cache.isIdle(); }),
                   "等待畸形 TIFF 解码结束超时");
         CHECK(preview.isNull());   // 守卫拦下后没有 stride 快帧，更没有垃圾像素
+    }
+
+    // K3 T4：瓦片管理路径登记 + 两个运行期 env 开关（#73 判据隔离）。
+    {
+        qputenv("SOLEVIEW_TILE_STORE", "0");
+        CHECK(!Config::instance().tileStore());
+        qunsetenv("SOLEVIEW_TILE_STORE");
+        CHECK(Config::instance().tileStore());
+        qputenv("SOLEVIEW_TILE_RETIRE_LEGACY", "1");
+        CHECK(Config::instance().tileRetireLegacy());
+        qputenv("SOLEVIEW_TILE_RETIRE_LEGACY", "0");
+        CHECK(!Config::instance().tileRetireLegacy());
+        qunsetenv("SOLEVIEW_TILE_RETIRE_LEGACY");
+
+        ImageCache cache;
+        const QString p = QStringLiteral("C:/tmp/soleview-tile-managed-probe.png");
+        CHECK(!cache.isTileManaged(p));
+        cache.setTileManaged(p, true);
+        CHECK(cache.isTileManaged(p));
+        cache.setTileManaged(p, false);
+        CHECK(!cache.isTileManaged(p));
     }
 
     BootPreloader::reset();

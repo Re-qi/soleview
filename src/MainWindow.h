@@ -14,6 +14,7 @@
 #include <QVariant>
 #include <QVector>
 
+#include <atomic>
 #include <memory>
 #include <optional>
 
@@ -31,6 +32,8 @@ class PanoChip;
 class ImageCache;
 class PyramidEngine;
 class ITileSource;
+namespace RegionProvider { struct PngFacts; }
+namespace TileStore { struct Key; struct Manifest; }
 class DirectoryLoader;
 class SettingsDialog;
 class MetadataPanel;
@@ -378,7 +381,10 @@ private:
     // 确认=回绕到另一端继续；取消=留在当前图片。幻灯片到边界先暂停，
     // 确认后恢复、取消后停止。单图目录/空目录不弹。返回 true=已回绕。
     bool askEdgeWrap(bool forward);
-    void showImage(const QImage &image, const QString &path, bool preview = false);
+    // fitAfter=false：装图后不再由 applyCurrentZoom 做一次适配（切源保视口时
+    // installTiled 已恢复用户视图，再 fit 会覆盖）。默认 true 保持所有旧调用点。
+    void showImage(const QImage &image, const QString &path, bool preview = false,
+                   bool fitAfter = true);
     // 「顶端菜单隐藏时显示文件名 (Shift+TAB)」：画布顶部居中浮层，3s 后淡出。
     void showNameOverlay();
     // 批次03 #10：设置页把开关刚打开时运行态要先于写盘生效（此路径不再回读
@@ -612,8 +618,21 @@ private:
     QString m_iccFallbackPath;   // 带 ICC 的 TIFF：已提示并回退普通解码
     quint64 m_pyramidProbeToken = 0;
     QString m_pyramidProbePath;
+    // K3 T4：PNG 首建在飞取消令牌 + 建层标志（都是 GUI 线程读写，
+    // atomic 只为 worker lambda 安全捕获；zoom 门据此抑制整图解）。
+    std::shared_ptr<std::atomic<bool>> m_pngCancel;
+    bool m_pngBuilding = false;
+    bool m_tileL0FallbackDone = false;   // L0 缺失时每会话仅 1 次整图回退
+    bool m_pngL0Complete = false;        // 当前瓦片源 L0 是否全量落盘
     bool pyramidActive() const;
+    bool tileManagedActive() const;
     QSize currentImageLogicalSize() const;
+    void openPngTiled(const QString &path, const QSize &previewSize,
+                      bool preempt, bool deferFull,
+                      const RegionProvider::PngFacts &facts, quint64 token);
+    // 命中 manifest / 首建完成后统一装源：读 overview、切源保视口、视口预热。
+    void installPngTile(const QString &path, const TileStore::Key &key,
+                        const TileStore::Manifest &manifest, int seq, bool warm);
     void startPyramidProbe(const QString &path, const QSize &previewSize, bool preempt,
                            bool deferFull, quint64 token);
     void startPyramidLoad(const QString &path, const std::shared_ptr<PyramidEngine> &engine);

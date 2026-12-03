@@ -1700,8 +1700,30 @@ void ImageCache::requestRetest(const QString &path, const QSize &previewSize)
     requestFull(path, previewSize, /*preempt=*/false, /*deferFull=*/false);
 }
 
+void ImageCache::setTileManaged(const QString &path, bool managed)
+{
+    if (path.isEmpty()) {
+        return;
+    }
+    if (managed) {
+        m_tileManagedPaths.insert(path);
+    } else {
+        m_tileManagedPaths.remove(path);
+    }
+}
+
+bool ImageCache::isTileManaged(const QString &path) const
+{
+    return m_tileManagedPaths.contains(path);
+}
+
 void ImageCache::scheduleUpgradeIfOverview(const QString &path, const QImage &shown)
 {
+    // K3 §6.3 第一层门（T4 落地、T5 默认翻转）：瓦片接管路径不再排队旧整图解。
+    // 门受 tileRetireLegacy 控制，T4 默认 false 时旧升级照常发，#73 判据完整保留。
+    if (Config::instance().tileRetireLegacy() && m_tileManagedPaths.contains(path)) {
+        return;
+    }
     if (shown.isNull()) {
         return;
     }

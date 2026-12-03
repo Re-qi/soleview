@@ -110,6 +110,10 @@
 #include "ImageCache.h"
 #include "ImageCanvas.h"
 #include "PyramidEngine.h"
+#include "RegionProvider.h"
+#include "TileBuilder.h"
+#include "TileStore.h"
+#include "TileStoreSource.h"
 #include "MenuCatalog.h"
 #include "PsdLoader.h"
 #include "SvgLoader.h"
@@ -744,11 +748,27 @@ MainWindow::MainWindow(QWidget *parent, bool gpuCanvas)
             m_currentImage.text(QStringLiteral("soleview/sourceWidth")).toInt();
         const bool overviewOnScreen = overviewSrcW > 0 && m_currentImage.width() < overviewSrcW;
         if (z >= 0.95 && !m_zoomSaveGuard && m_cache
-            && (previewOnScreen || overviewOnScreen)) {
-            // 必须走 requestFullResolution：全览帧在主帧缓存里，普通 requestFull
-            // 会判定命中、把降采样图重发一遍（实测就是这样：decode-start 没发生，
-            // show-full 却多了一次）。
-            m_cache->requestFullResolution(m_currentPath, m_lastPreviewSize);
+            && (previewOnScreen || overviewOnScreen)
+            && !(m_pngCancel || m_pngBuilding)) {
+            // K3 §12/§6.3：首建在飞时整条 zoom 整图解门抑制；建完后由下面两层决定。
+            bool legacyZoomGate = true;
+            if (Config::instance().tileRetireLegacy()
+                && m_cache->isTileManaged(m_currentPath)) {
+                legacyZoomGate = false;   // 瓦片已接管 L0，旧升级不发火
+                if (!m_pngL0Complete && !m_tileL0FallbackDone) {
+                    // L0 缺失：每会话仅 1 次回退，打点说明（A7 不计红）。
+                    m_tileL0FallbackDone = true;
+                    PerfProbe::mark(PerfProbe::currentSeq(), "tile-l0-fallback",
+                                    "zoom>=95% once-per-session");
+                    legacyZoomGate = true;
+                }
+            }
+            if (legacyZoomGate) {
+                // 必须走 requestFullResolution：全览帧在主帧缓存里，普通 requestFull
+                // 会判定命中、把降采样图重发一遍（实测就是这样：decode-start 没发生，
+                // show-full 却多了一次）。
+                m_cache->requestFullResolution(m_currentPath, m_lastPreviewSize);
+            }
         }
         // 底岛缩放胶囊独立显示（与目录进度无关）：文案与下一步语义跟画布真实状态走。
         if (m_control) {
@@ -4752,9 +4772,29 @@ void MainWindow::loadAsync(const QString &path, bool preempt)
     m_pyramid.reset();
     m_pyramidPath.clear();
     m_iccFallbackPath.clear();
+    // K3 T4：PNG 首建在飞若被切图打断，置取消令牌让 build() 在 256 行带边界停下。
+    if (m_pngCancel) {
+        m_pngCancel->store(true);
+        m_pngCancel.reset();
+    }
+    m_pngBuilding = false;
     // S1.5：顺序翻页（preempt=false）先只出视口档预览，不排全量；停手 260ms
     // 或切 100%/放大后由 showImage/zoomChanged 再请求全分辨率。显式跳转仍全量。
     const bool deferFull = !preempt && Config::instance().decodeViewportScaled();
+    // K3 T4 分派点（§6.1）：PNG 白名单 + 尺寸阈值，全部用现成 API。
+    // 任一条件不满足 → 落到 requestFull，与 dae7c95 逐字节一致。
+    const RegionProvider::PngFacts facts = RegionProvider::probeFacts(path);
+    const QSize factsSize(facts.w, facts.h);
+    if (!ArchiveStore::isEntryPath(path)
+        && Config::instance().tileStore()
+        && RegionProvider::supportsOverview(path)
+        && facts.valid
+        && RegionProvider::tileEligible(facts)
+        && RegionProvider::wantsOverview(factsSize, previewSize)
+        && !DecodeLimits::exceeds(factsSize)) {
+        openPngTiled(path, previewSize, preempt, deferFull, facts, probeToken);
+        return;
+    }
     // S3a：TIFF 的打开/目录扫描/首块试解不能压在 GUI 线程（UNC/OneDrive 会卡）。
     // 先提交后台探测，回调里再决定装瓦片引擎还是回普通解码。
     if (PyramidEngine::isTiffPath(path) && !ArchiveStore::isEntryPath(path)) {
@@ -4928,6 +4968,198 @@ void MainWindow::startPyramidLoad(const QString &path,
     watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::Heavy, [engine, seq]() {
         return engine->buildOverview(2048, seq);
     }));
+}
+
+bool MainWindow::tileManagedActive() const
+{
+    return m_pyramid && !m_pyramidPath.isEmpty() && m_pyramidPath == m_currentPath
+           && dynamic_cast<TileStoreSource *>(m_pyramid.get()) != nullptr;
+}
+
+// K3 T4：PNG 大图瓦片分派入口（§6.2 双状态机）。
+// token 与 path 双重校验：切图后所有迟到的 onOverview / finished 一律丢弃。
+void MainWindow::openPngTiled(const QString &path, const QSize &previewSize,
+                              bool preempt, bool deferFull,
+                              const RegionProvider::PngFacts &facts, quint64 token)
+{
+    Q_UNUSED(preempt);
+    Q_UNUSED(deferFull);
+    // 瓦片页绕过 requestFull：必须先作废旧图在飞预览/全量，否则旧图解码晚到会盖回。
+    m_cache->cancelPending();
+    m_pendingSpreadFirst.clear();
+    m_pendingSpreadSecond.clear();
+    m_previewOnlyPath.clear();
+    m_pyramidPath = path;   // pyramidActive() 依赖它，否则逻辑尺寸退回 overview 尺寸
+    m_loadFailed = false;
+    hideLoadStatus();
+    if (m_currentImage.isNull() && m_emptyState) {
+        m_emptyState->setStatus(tr("正在打开 %1 …").arg(QFileInfo(path).fileName()), false);
+        m_emptyState->update();
+    } else if (path != m_displayedPath) {
+        startLoadWaitTimer();
+    }
+
+    const QFileInfo fi(path);
+    TileStore::Key key;
+    key.canonicalPath = fi.canonicalFilePath();
+    key.sizeBytes = fi.size();
+    key.mtimeSec = fi.lastModified().toSecsSinceEpoch();
+    TileStore::Manifest manifest;
+    const bool hit = TileStore::load(key, &manifest) && manifest.complete;
+    const int seq = PerfProbe::currentSeq();
+    PerfProbe::mark(seq, "tile-open",
+                    QStringLiteral("%1x%2 hit=%3").arg(facts.w).arg(facts.h)
+                        .arg(hit ? 1 : 0).toUtf8().constData());
+
+    if (hit) {
+        // ② 二次打开：Heavy 读 overview.png（target ≤30ms），GUI 回投装源。
+        auto *watcher = new QFutureWatcher<QImage>(this);
+        connect(watcher, &QFutureWatcher<QImage>::finished, this,
+                [this, watcher, token, path, key, manifest, seq]() {
+            watcher->deleteLater();
+            if (token != m_pyramidProbeToken || path != m_currentPath) {
+                return;   // 已切到别的图
+            }
+            const QImage overview = watcher->result();
+            if (overview.isNull()) {
+                PerfProbe::mark(seq, "tile-fallback", "overview-unreadable");
+                m_pyramidPath.clear();
+                m_cache->setTileManaged(path, false);
+                m_cache->requestFull(path, m_lastPreviewSize, true, false);
+                return;
+            }
+            installPngTile(path, key, manifest, seq, /*warm=*/true);
+        });
+        watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::Heavy,
+            [key]() -> QImage {
+                QImageReader reader(TileStore::storeDir(key)
+                                    + QStringLiteral("/overview.png"));
+                return reader.canRead() ? reader.read() : QImage();
+            }));
+        return;
+    }
+
+    // ① 首开：异步建层，overview 一解出就上屏（不等落盘），建完再装源。
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    m_pngCancel = cancel;
+    m_pngBuilding = true;
+    auto errPtr = std::make_shared<QString>();
+    auto *watcher = new QFutureWatcher<bool>(this);
+    connect(watcher, &QFutureWatcher<bool>::finished, this,
+            [this, watcher, token, path, key, seq, errPtr, cancel]() {
+        watcher->deleteLater();
+        if (token != m_pyramidProbeToken || path != m_currentPath) {
+            return;
+        }
+        m_pngBuilding = false;
+        m_pngCancel.reset();
+        if (!watcher->result()) {
+            if (*errPtr == QLatin1String("cancelled")) {
+                return;   // 切图作废：不发错误页
+            }
+            if (*errPtr == QLatin1String("busy")) {
+                PerfProbe::mark(seq, "tile-build", "busy-poll");
+                // 300ms 轮询 manifest，上限 20s（覆盖 10.4s 建层 + 余量）。
+                auto *timer = new QTimer(this);
+                auto elapsed = std::make_shared<int>(0);
+                connect(timer, &QTimer::timeout, this,
+                        [this, timer, elapsed, token, path, key, seq]() {
+                    *elapsed += 300;
+                    if (token != m_pyramidProbeToken || path != m_currentPath) {
+                        timer->stop();
+                        timer->deleteLater();
+                        return;
+                    }
+                    TileStore::Manifest polled;
+                    const bool ready = TileStore::load(key, &polled) && polled.complete;
+                    if (ready || *elapsed >= 20000) {
+                        timer->stop();
+                        timer->deleteLater();
+                        if (ready) {
+                            installPngTile(path, key, polled, seq, /*warm=*/true);
+                        } else {
+                            PerfProbe::mark(seq, "tile-build", "busy-timeout");
+                            m_pyramidPath.clear();
+                            m_cache->requestFull(path, m_lastPreviewSize, true, false);
+                        }
+                    }
+                });
+                timer->start(300);
+                return;
+            }
+            PerfProbe::mark(seq, "tile-fallback", errPtr->toUtf8().constData());
+            m_pyramidPath.clear();
+            m_cache->setTileManaged(path, false);
+            m_cache->requestFull(path, m_lastPreviewSize, true, false);
+            return;
+        }
+        TileStore::Manifest built;
+        if (!TileStore::load(key, &built) || !built.complete) {
+            PerfProbe::mark(seq, "tile-fallback", "manifest-missing");
+            m_pyramidPath.clear();
+            m_cache->requestFull(path, m_lastPreviewSize, true, false);
+            return;
+        }
+        installPngTile(path, key, built, seq, /*warm=*/true);
+    });
+    watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::Heavy,
+        [this, path, token, cancel, errPtr]() -> bool {
+            // onOverview 运行在 Heavy 车道：只做 queued 回投，禁止触碰 QWidget。
+            return TileBuilder::build(path, cancel.get(), errPtr.get(),
+                [this, path, token](const QImage &overview) {
+            QMetaObject::invokeMethod(this, [this, path, token, overview]() {
+                if (token != m_pyramidProbeToken || path != m_currentPath) {
+                    return;   // 首屏在飞期间已切图
+                }
+                m_canvas->setTileRequestsEnabled(false);
+                m_cache->setTileManaged(path, false);   // overview 帧不是瓦片源
+                showImage(overview, path, /*preview=*/false);
+            }, Qt::QueuedConnection);
+        });
+    }));
+}
+
+// 命中/首建成功统一装源：overview 垫底 → 切源保视口 → 视口块预热。
+void MainWindow::installPngTile(const QString &path, const TileStore::Key &key,
+                                const TileStore::Manifest &manifest, int seq, bool warm)
+{
+    QImage overview;
+    QImageReader reader(TileStore::storeDir(key) + QStringLiteral("/overview.png"));
+    if (reader.canRead()) {
+        overview = reader.read();
+    }
+    if (overview.isNull()) {
+        // overview 缺失/损坏：现场补一帧（Heavy）；仍失败回落整图。
+        PerfProbe::mark(seq, "tile-fallback", "overview-unreadable");
+        m_pyramidPath.clear();
+        m_cache->setTileManaged(path, false);
+        m_cache->requestFull(path, m_lastPreviewSize, true, false);
+        return;
+    }
+    const QSize sourceSize = manifest.source;
+    auto src = std::make_shared<TileStoreSource>(key, manifest, overview, seq);
+    m_pyramid = src;
+    m_pyramidPath = path;
+    m_pngL0Complete = manifest.l0Complete;
+    m_cache->setTileManaged(path, true);
+
+    // K3 §12.2：装源前检测首建窗口内用户是否已手动缩放/平移。
+    const bool adjusted = m_canvas->armViewportRestoreIfAdjusted();
+    m_canvas->setPendingTiled(src, sourceSize);
+    showImage(overview, path, /*preview=*/false, /*fitAfter=*/!adjusted);
+
+    if (warm && src && !src->info().levels.isEmpty()) {
+        const QRectF exposed = m_canvas->visibleSceneRect();
+        const int level = PyramidMath::chooseLevel(src->info().levels,
+                                                   sourceSize.width(),
+                                                   m_canvas->effectiveZoom());
+        const PyramidLevel &lv = src->info().levels.at(level);
+        const PyramidMath::TileSpan span =
+            PyramidMath::visibleTileSpan(lv, exposed, sourceSize);
+        DecodeService::instance().submit(DecodeService::Lane::Heavy,
+            [src, level, span]() { src->warmViewport(level, span, src); });
+    }
+    updateInfoOverlay();
 }
 
 void MainWindow::preloadNeighbors()
@@ -5637,7 +5869,8 @@ void MainWindow::positionLoadStatus()
     }
 }
 
-void MainWindow::showImage(const QImage &image, const QString &path, bool preview)
+void MainWindow::showImage(const QImage &image, const QString &path, bool preview,
+                           bool fitAfter)
 {
     // Issue #56：SVG 的「100%」= intrinsic size，不是按视口栅格化后的位图尺寸。
     // intrinsic size 由 SvgLoader 随 QImage 元数据带出来（缓存命中也不丢）。
@@ -5828,7 +6061,10 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
     // 保存缩放状态（键 "config/view/save_zoom_state"）：开关开着且该路径有记录时，
     // 按记录恢复（fit / width / 具体比例）；没有记录才回落到 default_zoom。
     // 锁定缩放优先级更高——它的语义就是「翻页一律沿用上一张比例」。
+    // K3 §12.2：fitAfter=false 表示 installTiled 已恢复用户手动视口，
+    // 这段适配必须整段跳过，否则会被重新 fit 覆盖。
     QString savedState;
+    if (fitAfter) {
     if (!hdrRefresh && Config::instance().saveZoomState() && !m_zoomLocked) {
         savedState = Config::instance().savedViewState(path);
     }
@@ -5866,6 +6102,7 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
         // 单图与双页拼图走同一条适配：只看 m_zoomMode（0 原始 / 1 窗口 / 2 宽度）
         applyCurrentZoom();
     }
+    }   // if (fitAfter)
     // 每次装图后把勾选态/图标对齐（首图、默认 actual、双页拼图都覆盖到）
     syncViewModeActions();
     // #73：记下这次上屏的位图像素尺寸，供「全览→全分辨率」替换时换算缩放。
@@ -5892,7 +6129,9 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
     m_topBar->setTitle(ArchiveStore::displayName(path));
     // D1-2(b)：帧导航（多帧探测/整套帧解码）移出 GUI 线程，后台备好再换入。
     // S3a 巨图不做帧扫描：避免 QImageReader 在超大 TIFF 上另开一条整图/多帧路径。
-    if (!pyramidActive()) {
+    // K3 T4：首建在飞时也不开帧探测——否则会和 TileBuilder 的 readOverview
+    // 并发读同一个 PNG（实测崩溃），瓦片页本身也没有帧导航语义。
+    if (!pyramidActive() && !m_pngBuilding) {
         openFramesAsync(path);
     }
     // 动图打开即自动播放（P0：仅 GIF）；换到静态图 / 多页 TIFF / 双页模式则停。

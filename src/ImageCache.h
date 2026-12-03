@@ -58,6 +58,10 @@ public:
     // 全览帧会被放进主帧缓存，requestFull 会判定缓存命中、把那张降采样图
     // 重新发一遍（等于什么都没做）。本接口置升级标记并跳过缓存与全览分支。
     void requestFullResolution(const QString &path, const QSize &previewSize = QSize());
+    // #25 K3 §6.3：登记/查询「已由瓦片源接管」的路径。dwell 升级门在此集合上早退；
+    // MainWindow 不自建第二份集合，避免状态漂移。切图/失败回落时取消登记。
+    void setTileManaged(const QString &path, bool managed);
+    bool isTileManaged(const QString &path) const;
     // 缩略图优先级（D2-3）：当前可见区域用 Visible，预取/未可见用 Prefetch。
     // 同一 key 已在队列里时，Visible 会把 Prefetch 提前；在飞任务不受影响。
     enum class ThumbPriority { Visible = 0, Prefetch = 1 };
@@ -239,6 +243,8 @@ private:
     QSet<QString> m_forceFull;
     // #67：只测速、不上屏的路径。finishFullDecode 见到它时只发 perfRetestFinished。
     QSet<QString> m_retestPaths;
+    // #25 K3：瓦片源已接管的路径集合（dwell 升级早退门，受 tileRetireLegacy 控制）。
+    QSet<QString> m_tileManagedPaths;
     // #73 修订：全分辨率补全改成「停留到点才解」。全量解码 6.8 s、峰值 2.3 GB，
     // 且 QImageReader::read() 不可中断——快速连翻时立刻解等于成批白跑。
     QTimer *m_upgradeDwell = nullptr;

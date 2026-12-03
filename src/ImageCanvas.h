@@ -75,6 +75,12 @@ public:
     void replacePixmapInPlace(const QPixmap &pixmap, bool animated = false);
     QPointF viewCenterNormalized() const;
     QRect imageViewportRect() const;
+    // K3 T4：视口预热用只读几何（原图像素坐标 + 当前有效倍率）。
+    QRectF visibleSceneRect() const
+    {
+        return mapToScene(viewport()->rect()).boundingRect();
+    }
+    qreal effectiveZoom() const { return transform().m11(); }
     void centerImageAt(const QPointF &normalized);
     void clear();
 
