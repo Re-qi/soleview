@@ -83,8 +83,8 @@ void invokeTestHook()
 class BuildGuard
 {
 public:
-    BuildGuard(const TileStore::Key &key, const QString &token)
-        : m_key(key), m_token(token)
+    BuildGuard(const TileStore::Key &key, const QString &token, QString *err)
+        : m_key(key), m_token(token), m_err(err)
     {
     }
 
@@ -95,7 +95,10 @@ public:
             m_lockHeld = false;
         }
         if (m_removeOnExit) {
-            TileStore::remove(m_key);
+            QString removeErr;
+            if (!TileStore::remove(m_key, &removeErr) && m_err) {
+                m_err->append(QStringLiteral("+remove-failed"));
+            }
         }
         if (m_inflightHeld) {
             leaveInflight(m_token);
@@ -114,6 +117,7 @@ public:
 private:
     TileStore::Key m_key;
     QString m_token;
+    QString *m_err = nullptr;
     QLockFile *m_lock = nullptr;
     bool m_lockHeld = false;
     bool m_inflightHeld = true;
@@ -380,7 +384,7 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err)
     // QLockFile 必须先于 guard 构造： guard 析构时先解锁，锁对象随后析构（此时已解锁）。
     QLockFile lock(TileStore::rootDir() + QStringLiteral("/.locks/") + token
                    + QStringLiteral(".lock"));
-    BuildGuard guard(key, token);
+    BuildGuard guard(key, token, err);
 
     // ③ 跨进程兜底：锁文件放 <root>/.locks/，绝不进 storeDir，
     //    这样 TileStore::remove() / pruneTo() 不会误删锁文件。

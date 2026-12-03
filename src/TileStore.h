@@ -76,7 +76,8 @@ bool writeTile(const Key &key, int level, int tx, int ty, const QImage &rgb,
 QImage readTile(const Manifest &m, int level, int tx, int ty, QString *err = nullptr);
 
 qint64 dirBytes(const Key &key);
-void remove(const Key &key);
+// 递归删除单图缓存目录；失败时 err 写原因。err 可空，兼容旧的忽略返回值调用。
+bool remove(const Key &key, QString *err = nullptr);
 qint64 totalBytes();              // 遍历 rootDir()，仅延迟/后台调用
 void pruneTo(qint64 capBytes);    // 全局 LRU（按 lastUsed），仅延迟/后台调用
 int sweepOldVersions();           // 删 tiles/* 中目录名 != "v1" 的整目录，返回删除数

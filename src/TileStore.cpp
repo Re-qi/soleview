@@ -343,11 +343,22 @@ qint64 dirBytes(const Key &key)
     return dirBytesRecursive(storeDir(key));
 }
 
-void remove(const Key &key)
+bool remove(const Key &key, QString *err)
 {
-    if (key.valid()) {
-        QDir(storeDir(key)).removeRecursively();
+    if (!key.valid()) {
+        if (err) {
+            *err = QStringLiteral("无效缓存键");
+        }
+        return false;
     }
+    const QString dir = storeDir(key);
+    if (QDir(dir).removeRecursively()) {
+        return true;
+    }
+    if (err) {
+        *err = QStringLiteral("删除缓存目录失败: %1").arg(dir);
+    }
+    return false;
 }
 
 qint64 totalBytes()
