@@ -382,7 +382,7 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err)
         return false;
     }
     // QLockFile 必须先于 guard 构造： guard 析构时先解锁，锁对象随后析构（此时已解锁）。
-    QLockFile lock(TileStore::rootDir() + QStringLiteral("/.locks/") + token
+    QLockFile lock(TileStore::locksDir() + QLatin1Char('/') + token
                    + QStringLiteral(".lock"));
     BuildGuard guard(key, token, err);
 

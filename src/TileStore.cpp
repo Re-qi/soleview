@@ -103,6 +103,11 @@ void setRootOverride(const QString &dir)
     g_rootOverride = dir;
 }
 
+QString locksDir()
+{
+    return rootDir() + QStringLiteral("/.locks");
+}
+
 QString storeDir(const Key &key)
 {
     return rootDir() + QStringLiteral("/%1-%2-%3")
@@ -382,6 +387,10 @@ void pruneTo(qint64 capBytes)
     const QDir root(rootDir());
     const QFileInfoList subs = root.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
     for (const QFileInfo &fi : subs) {
+        // 锁目录不是单图缓存：既不参与字节统计，也不参与 LRU 淘汰。
+        if (fi.fileName() == QLatin1String(".locks")) {
+            continue;
+        }
         Entry e;
         e.dir = fi.absoluteFilePath();
         e.bytes = dirBytesRecursive(e.dir);

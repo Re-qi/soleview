@@ -62,6 +62,10 @@ struct Manifest
 QString rootDir();
 void setRootOverride(const QString &dir);
 
+// 跨进程建层锁的专属目录：<root>/.locks。不属于任何单图目录，
+// pruneTo() 会跳过它，避免锁文件被 LRU 回收误删。
+QString locksDir();
+
 QString storeDir(const Key &key);
 QString tilePath(const Key &key, int level, int tx, int ty);
 
