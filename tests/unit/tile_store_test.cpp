@@ -191,6 +191,72 @@ int main()
         CHECK(QDir(base + QStringLiteral("/v1")).exists());
     }
 
+    // P1-5：remove() 返回真实删除结果，失败时带原因。
+    {
+        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/p1-remove"));
+
+        // 正常目录：true，目录消失。
+        const auto okKey = makeKey(QStringLiteral("D:/x/rem-ok.png"), 500, 50);
+        TileStore::Manifest okManifest;
+        okManifest.key = okKey;
+        okManifest.source = QSize(300, 300);
+        CHECK(TileStore::writeManifest(okKey, okManifest));
+        CHECK(TileStore::writeTile(okKey, 0, 0, 0, solid(256, 256, 7, 8, 9)));
+        QString okErr;
+        CHECK(TileStore::remove(okKey, &okErr));
+        CHECK(okErr.isEmpty());
+        CHECK(!QDir(TileStore::storeDir(okKey)).exists());
+
+        // 文件被未关闭的 QFile 句柄占用（Windows 上 DeleteFile 失败）→ false + err。
+        const auto heldKey = makeKey(QStringLiteral("D:/x/rem-held.png"), 501, 51);
+        TileStore::Manifest heldManifest;
+        heldManifest.key = heldKey;
+        heldManifest.source = QSize(300, 300);
+        CHECK(TileStore::writeManifest(heldKey, heldManifest));
+        CHECK(TileStore::writeTile(heldKey, 0, 0, 0, solid(256, 256, 10, 11, 12)));
+        QFile hold(TileStore::tilePath(heldKey, 0, 0, 0));
+        const bool opened = hold.open(QIODevice::ReadOnly);
+        CHECK(opened);
+        QString heldErr;
+        const bool removed = TileStore::remove(heldKey, &heldErr);
+        CHECK(!removed);
+        CHECK(!heldErr.isEmpty());
+        CHECK(QDir(TileStore::storeDir(heldKey)).exists());
+        hold.close();
+        QDir(TileStore::storeDir(heldKey)).removeRecursively();   // 清理，保持用例独立
+    }
+
+    // P1-6：pruneTo 跳过 .locks，锁文件在极小 cap 下依然存活。
+    {
+        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/p1-prune"));
+        const QString root = TileStore::rootDir();
+        CHECK(TileStore::locksDir() == root + QStringLiteral("/.locks"));
+        CHECK(QDir().mkpath(TileStore::locksDir()));
+        const QString sentinel = TileStore::locksDir() + QStringLiteral("/sentinel.lock");
+        QFile lockFile(sentinel);
+        CHECK(lockFile.open(QIODevice::WriteOnly));
+        lockFile.write("lock-marker");
+        lockFile.close();
+        CHECK(QFile::exists(sentinel));
+
+        const auto victim = makeKey(QStringLiteral("D:/x/lru-victim.png"), 600, 60);
+        TileStore::Manifest victimManifest;
+        victimManifest.key = victim;
+        victimManifest.source = QSize(256, 256);
+        victimManifest.lastUsed = 1;   // 最旧，必被淘汰
+        CHECK(TileStore::writeManifest(victim, victimManifest));
+        CHECK(TileStore::writeTile(victim, 0, 0, 0, solid(256, 256, 3, 4, 5)));
+        const QString victimDir = TileStore::storeDir(victim);
+        CHECK(QDir(victimDir).exists());
+        CHECK(TileStore::dirBytes(victim) > 0);
+
+        TileStore::pruneTo(1);   // 极小上限，强制进入 LRU 删除
+        CHECK(QFile::exists(sentinel));
+        CHECK(QDir(TileStore::locksDir()).exists());
+        CHECK(!QDir(victimDir).exists());
+        CHECK(TileStore::dirBytes(victim) == 0);
+    }
+
     TileStore::setRootOverride(QString());
 
     if (g_failures == 0) {
