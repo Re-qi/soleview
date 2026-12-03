@@ -90,7 +90,21 @@ public:
         qreal scale = 1.0;                 // view->transform().m11()
         QPointF centerNorm{0.5, 0.5};       // 视口中心在原图 item 内的归一化坐标；(-1,-1)=不可用
         ZoomMode mode = ZoomMode::Fit;
+        // §12.2：捕获时 item 几何宽度（overview 态约 2048）。QGraphicsView::scale()
+        // 是场景单位，装源后几何变 32000，必须按几何比换算才能保持视觉尺度连续。
+        qreal oldGeomWidth = 0.0;
     };
+    // 视觉尺度连续换算（纯函数、单测可直调）：scaleAfter = scale × oldW/newW。
+    // 几何非法时返回 fallbackScale（降级保当前 transform，绝不 fitInView）。
+    static qreal visualScaleAfterRestore(qreal scale, qreal oldGeomWidth,
+                                         qreal newGeomWidth, qreal fallbackScale)
+    {
+        if (scale <= 0.0 || oldGeomWidth <= 0.0 || newGeomWidth <= 0.0) {
+            return fallbackScale;
+        }
+        const qreal ratio = oldGeomWidth / newGeomWidth;
+        return ratio > 0.0 ? scale * ratio : fallbackScale;
+    }
     // 首屏 fit 后写基线、清 pending；装图链路末尾由 MainWindow 调用。
     void noteFitBaseline();
     ViewportSnapshot fitBaseline() const { return m_fitBaseline; }

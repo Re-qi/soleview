@@ -9,6 +9,7 @@
 //   - 不往 Config 写值：配置路径重定向到临时 ini，失效断言走磁盘 mtime/size 主路径；
 //   - 用例确定性、单进程可重跑。
 #include "Config.h"
+#include "ImageCanvas.h"
 #include "ImageCache.h"
 #include "BootPreloader.h"
 #include "LoadError.h"
@@ -828,6 +829,22 @@ int main(int argc, char **argv)
         CHECK_MSG(waitUntil(cache, [&]() { return settled && cache.isIdle(); }),
                   "等待畸形 TIFF 解码结束超时");
         CHECK(preview.isNull());   // 守卫拦下后没有 stride 快帧，更没有垃圾像素
+    }
+
+    // K3 §12.2：切源视觉尺度连续（scale × geomWidth 前后 1% 内一致）。
+    {
+        const qreal oldScale = 1.5;
+        const qreal oldW = 2048.0;
+        const qreal newW = 32000.0;
+        const qreal after = ImageCanvas::visualScaleAfterRestore(oldScale, oldW, newW, oldScale);
+        const qreal beforeVisual = oldScale * oldW;
+        const qreal afterVisual = after * newW;
+        CHECK(qAbs(afterVisual - beforeVisual) / beforeVisual < 0.01);
+        CHECK(after < oldScale);   // 几何放大 15.6×，scale 必须相应缩小
+        CHECK(qAbs(after - oldScale * oldW / newW) < 1e-9);
+        // 降级：几何非法时保持当前 transform，不放大/缩小。
+        CHECK(ImageCanvas::visualScaleAfterRestore(oldScale, 0.0, newW, 0.7) == 0.7);
+        CHECK(ImageCanvas::visualScaleAfterRestore(oldScale, oldW, 0.0, 0.7) == 0.7);
     }
 
     // K3 T4：瓦片管理路径登记 + 两个运行期 env 开关（#73 判据隔离）。

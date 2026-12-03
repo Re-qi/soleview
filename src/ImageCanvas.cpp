@@ -1726,6 +1726,7 @@ ImageCanvas::ViewportSnapshot ImageCanvas::captureViewport() const
     snap.scale = transform().m11();
     snap.mode = m_zoomMode;
     const QRectF r = m_item ? m_item->sceneBoundingRect() : QRectF();
+    snap.oldGeomWidth = r.width();
     const QPointF c = mapToScene(viewport()->rect().center());
     if (r.width() > 0.0 && r.height() > 0.0) {
         // 不 clamp：padding 区允许视口中心落在图外，恢复时按同一口径还原。
@@ -1785,8 +1786,12 @@ void ImageCanvas::restoreViewport(const ViewportSnapshot &snap)
         return;
     }
     const qreal currentScale = transform().m11();
-    const qreal restoreScale = snap.scale > 0.0 ? snap.scale : currentScale;
     const QRectF r = m_item->sceneBoundingRect();
+    // §12.2：新几何 = 装源后 TiledImageItem 的 sceneBoundingRect；按几何比换算，
+    // 保持 scale×geomWidth（屏幕像素/场景源像素的视觉尺度）连续，不再原样赋回 scale。
+    const qreal newW = m_tiledItem ? m_tiledItem->sceneBoundingRect().width() : r.width();
+    const qreal restoreScale = visualScaleAfterRestore(snap.scale, snap.oldGeomWidth,
+                                                       newW, currentScale);
     // 口径一致：item 从 (0,0) 起且有正尺寸；否则走「保持当前比例与中心」降级。
     const bool geometryOk = r.width() > 0.0 && r.height() > 0.0
                             && qAbs(r.left()) < 1e-6 && qAbs(r.top()) < 1e-6;
@@ -1800,8 +1805,8 @@ void ImageCanvas::restoreViewport(const ViewportSnapshot &snap)
     m_fitWidth = false;
     updateSceneRect();
     if (geometryOk && centerOk) {
-        centerOn(qBound(0.0, snap.centerNorm.x(), 1.0) * r.width(),
-                 qBound(0.0, snap.centerNorm.y(), 1.0) * r.height());
+        centerOn(r.left() + snap.centerNorm.x() * r.width(),
+                 r.top() + snap.centerNorm.y() * r.height());
     } else {
         // 绝不 fitInView：锁住当前视口中心（可能在 padding 区，原样保住）。
         centerOn(mapToScene(viewport()->rect().center()));
@@ -1819,6 +1824,9 @@ QString ImageCanvas::viewStateDump() const
     QString out;
     QTextStream ts(&out);
     ts << "scale=" << snap.scale
+       << " geomW=" << r.width() << " geomH=" << r.height()
+       << " effectiveScale=" << snap.scale * r.width()
+       << " oldGeomWidth=" << snap.oldGeomWidth
        << " centerNorm=" << snap.centerNorm.x() << "," << snap.centerNorm.y()
        << " mode=" << mode
        << " itemRect=" << r.left() << "," << r.top() << "," << r.width() << "x" << r.height()
