@@ -95,6 +95,19 @@ public:
         return m_cancel && m_cancel->load();
     }
 
+    // 收尾：降采样层最后不足 256 行的残带必须补写，否则每层底部会缺一条。
+    void finish()
+    {
+        for (int l = 1; l < m_levels && !m_failed; ++l) {
+            if (m_rows[l] <= 0) {
+                continue;
+            }
+            writeBand(l, m_bands[l].data(), m_sizes[l].width(), m_rows[l], m_written[l]);
+            m_written[l] += m_rows[l];
+            m_rows[l] = 0;
+        }
+    }
+
     bool failed() const { return m_failed; }
     QString error() const { return m_err; }
     int writtenRowsL0() const { return m_written.empty() ? 0 : m_written[0]; }
@@ -288,6 +301,12 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err)
         if (err) *err = QStringLiteral("cancelled");
         return false;
     }
+    if (sink.failed()) {
+        TileStore::remove(key);
+        if (err) *err = sink.error();
+        return false;
+    }
+    sink.finish();
     if (sink.failed()) {
         TileStore::remove(key);
         if (err) *err = sink.error();
