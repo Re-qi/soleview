@@ -5912,6 +5912,10 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
     m_zoomSaveGuard = false;
     // #67：本图阶段耗时 + 资源占用落到性能页（HUD 关着也只存快照，不额外画）。
     perfFinishLoad();
+    // K3 §12.2：首屏装完写视口基线（仅用于 PNG 首建切源的用户手动调整检测）。
+    if (m_canvas) {
+        m_canvas->noteFitBaseline();
+    }
 }
 
 // 360° 全景识别（派单 2026-11-20「识别结果与入口」）：只扫 JPEG 头部 XMP，
@@ -6628,6 +6632,24 @@ void MainWindow::runSmokeCommand(const QString &cmd)
     else if (c.startsWith(QLatin1String("zoomset:"))) {
         if (m_canvas) {
             m_canvas->setZoom(c.mid(8).trimmed().toDouble());
+        }
+    }
+    // K3 §12.2 视口取证（只读钩子 + 模拟手动平移，仅 --smoke 路径，不进产品行为）。
+    else if (c.startsWith(QLatin1String("viewstate:"))) {
+        const QString out = c.mid(10).trimmed();
+        if (!out.isEmpty() && m_canvas) {
+            QFile f(out);
+            if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+                QTextStream ts(&f);
+                ts << m_canvas->viewStateDump();
+            }
+        }
+    }
+    else if (c.startsWith(QLatin1String("panby:"))) {
+        // 用冒号分隔：--smoke 本身按逗号拆命令，逗号会把一条 panby 拆成两条。
+        const QStringList a = c.mid(6).split(QLatin1Char(':'));
+        if (a.size() == 2 && m_canvas) {
+            m_canvas->smokePanBy(a.at(0).toInt(), a.at(1).toInt());
         }
     }
     else if (c.startsWith(QLatin1String("svgwheelburst:"))

@@ -77,6 +77,25 @@ public:
     QRect imageViewportRect() const;
     void centerImageAt(const QPointF &normalized);
     void clear();
+
+    // K3 §12.2 切源保视口：缩放模式与视口快照。
+    enum class ZoomMode { Fit, OneToOne, Manual };
+    struct ViewportSnapshot {
+        qreal scale = 1.0;                 // view->transform().m11()
+        QPointF centerNorm{0.5, 0.5};       // 视口中心在原图 item 内的归一化坐标；(-1,-1)=不可用
+        ZoomMode mode = ZoomMode::Fit;
+    };
+    // 首屏 fit 后写基线、清 pending；装图链路末尾由 MainWindow 调用。
+    void noteFitBaseline();
+    ViewportSnapshot fitBaseline() const { return m_fitBaseline; }
+    // 阈值：mode != Fit 或 |Δscale| > 1% 或 |ΔcenterNorm| > 0.5% 即判手动调整。
+    bool userAdjustedSince(const ViewportSnapshot &base) const;
+    // 命中手动调整则写快照 + 置 pending，供 installTiled 恢复；返回是否命中。
+    bool armViewportRestoreIfAdjusted();
+    // 冒烟只读/模拟钩子（仅 --smoke 路径调用，不参与产品行为）。
+    QString viewStateDump() const;
+    void smokePanBy(int dx, int dy);
+
     void setSmooth(bool on);
     // 插值算法："bilinear"(0) / "bicubic"(1) / "lanczos"(2)。bicubic 走 GPU 平滑，
     // lanczos 在缩小显示时按目标尺寸做一次高质量重采样（原版标注「慢，高品质」）。
@@ -300,6 +319,13 @@ private:
     bool m_vectorRasterPending = false;
     QFutureWatcher<QImage> *m_vectorWatcher = nullptr;
 
+    // §12.2 切源保视口状态：首屏 fit 基线 + 装源前捕获的待恢复快照。
+    ViewportSnapshot m_fitBaseline{};
+    bool m_hasFitBaseline = false;
+    bool m_restoreViewportPending = false;
+    ViewportSnapshot m_viewportToRestore{};
+    ZoomMode m_zoomMode = ZoomMode::Fit;
+
     QGraphicsPixmapItem *m_item = nullptr;
     TiledImageItem *m_tiledItem = nullptr;   // 非空 = 当前处于 S3a 瓦片模式
     std::shared_ptr<ITileSource> m_pendingTiled;
@@ -307,6 +333,11 @@ private:
     QMetaObject::Connection m_tileConn;
     void installTiled(const QPixmap &overview, const std::shared_ptr<ITileSource> &engine,
                       const QSize &sourceSize, bool fitAfter);
+    // §12.2：捕获/检测/恢复视口。restoreViewport 只赋回 transform + centerOn，
+    // 绝不调用 fitInView；口径不一致或 centerNorm 取不到时保持当前比例与中心。
+    ViewportSnapshot captureViewport() const;
+    void restoreViewport(const ViewportSnapshot &snap);
+    void noteZoomMode(ZoomMode m) { m_zoomMode = m; }
     // 当前显示的逻辑尺寸：普通图 = pixmap.dpr 尺寸；瓦片图 = 原图像素尺寸。
     QSizeF imageDisplaySize() const;
     QImage m_backgroundImage;   // 空 = 只用纯色背景

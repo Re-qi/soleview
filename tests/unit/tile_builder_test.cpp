@@ -9,6 +9,7 @@
 #include "TileStore.h"
 #include "TileStoreSource.h"
 
+#include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -159,6 +160,20 @@ int main(int argc, char **argv)
         CHECK(direct.size() == viaSource.size());
         CHECK(direct.pixelColor(7, 7) == viaSource.pixelColor(7, 7));
         CHECK(source->cacheBytes() > 0);
+
+        // T3：两种取块路径都能触发 tileReady（同步读盘 + Heavy warm queued 回投）。
+        int readySignals = 0;
+        QObject::connect(source.get(), &ITileSource::tileReady, source.get(),
+                         [&](int, int, int) { ++readySignals; });
+        source->cachedTile(0, 1, 0);   // 新块：同步读盘命中
+        CHECK(readySignals == 1);
+        source->setActiveLevel(1);
+        PyramidMath::TileSpan span;
+        span.tx0 = 0; span.ty0 = 0; span.tx1 = 0; span.ty1 = 0;
+        source->warmViewport(1, span, source);
+        QCoreApplication::processEvents();   // 投递 queued 回投
+        CHECK(readySignals == 2);
+        source->setActiveLevel(1);   // 同层不重置
 
         // 同块 3 次失败只发 1 次 tileFailed；用一个不存在 store 的 key 注入失败。
         TileStore::Manifest missing;

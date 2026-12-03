@@ -949,6 +949,7 @@ bool ImageCanvas::navigateMinimapNormalized(qreal nx, qreal ny)
     } else {
         centerOn(scenePt);
     }
+    noteZoomMode(ZoomMode::Manual);   // §12.2：导航器定位算用户手动视口调整
     updateMinimap();
     return true;
 }
@@ -1575,7 +1576,12 @@ void ImageCanvas::installTiled(const QPixmap &overview,
             m_tiledItem->onTileReady(level);
         }
     });
-    if (fitAfter) {
+    // §12.2：用户已在首建窗口内手动缩放/平移 → 恢复其比例与视口中心，
+    // 绝不先 fit 再跳回（避免两次位移）。无手动调整时保持原 fitAfter 行为。
+    if (m_restoreViewportPending) {
+        restoreViewport(m_viewportToRestore);
+        m_restoreViewportPending = false;
+    } else if (fitAfter) {
         fitToWindow();
     }
     if (m_logo) {
@@ -1710,6 +1716,126 @@ QPointF ImageCanvas::viewCenterNormalized() const
     const QPointF c = mapToScene(viewport()->rect().center());
     return QPointF(qBound(0.0, (c.x() - r.left()) / r.width(), 1.0),
                    qBound(0.0, (c.y() - r.top()) / r.height(), 1.0));
+}
+
+// —— K3 §12.2 切源保视口 ——
+
+ImageCanvas::ViewportSnapshot ImageCanvas::captureViewport() const
+{
+    ViewportSnapshot snap;
+    snap.scale = transform().m11();
+    snap.mode = m_zoomMode;
+    const QRectF r = m_item ? m_item->sceneBoundingRect() : QRectF();
+    const QPointF c = mapToScene(viewport()->rect().center());
+    if (r.width() > 0.0 && r.height() > 0.0) {
+        // 不 clamp：padding 区允许视口中心落在图外，恢复时按同一口径还原。
+        snap.centerNorm = QPointF((c.x() - r.left()) / r.width(),
+                                  (c.y() - r.top()) / r.height());
+    } else {
+        snap.centerNorm = QPointF(-1.0, -1.0);   // 不可用哨兵
+    }
+    return snap;
+}
+
+void ImageCanvas::noteFitBaseline()
+{
+    // 模式沿用装图链路末尾的真实状态（fit / 100% / 恢复的手动比例）：
+    // 基线只需记「这一屏刚装完时」的几何，后续用户改动正是相对它判定。
+    m_fitBaseline = captureViewport();
+    m_fitBaseline.mode = m_zoomMode;
+    m_hasFitBaseline = true;
+    m_restoreViewportPending = false;
+}
+
+bool ImageCanvas::userAdjustedSince(const ViewportSnapshot &base) const
+{
+    if (!m_hasFitBaseline) {
+        return false;
+    }
+    const ViewportSnapshot cur = captureViewport();
+    if (cur.mode != ZoomMode::Fit) {
+        return true;   // OneToOne / Manual 都算用户主动改过
+    }
+    if (base.scale > 0.0 && qAbs(cur.scale - base.scale) / base.scale > 0.01) {
+        return true;   // scale 差 > 1%
+    }
+    if (cur.centerNorm.x() >= 0.0 && base.centerNorm.x() >= 0.0) {
+        if (qAbs(cur.centerNorm.x() - base.centerNorm.x()) > 0.005
+            || qAbs(cur.centerNorm.y() - base.centerNorm.y()) > 0.005) {
+            return true;   // 归一化中心差 > 0.5%
+        }
+    }
+    return false;
+}
+
+bool ImageCanvas::armViewportRestoreIfAdjusted()
+{
+    if (!userAdjustedSince(m_fitBaseline)) {
+        return false;
+    }
+    m_viewportToRestore = captureViewport();
+    m_restoreViewportPending = true;
+    return true;
+}
+
+void ImageCanvas::restoreViewport(const ViewportSnapshot &snap)
+{
+    if (!m_item) {
+        m_restoreViewportPending = false;
+        return;
+    }
+    const qreal currentScale = transform().m11();
+    const qreal restoreScale = snap.scale > 0.0 ? snap.scale : currentScale;
+    const QRectF r = m_item->sceneBoundingRect();
+    // 口径一致：item 从 (0,0) 起且有正尺寸；否则走「保持当前比例与中心」降级。
+    const bool geometryOk = r.width() > 0.0 && r.height() > 0.0
+                            && qAbs(r.left()) < 1e-6 && qAbs(r.top()) < 1e-6;
+    const bool centerOk = snap.centerNorm.x() >= 0.0 && snap.centerNorm.y() >= 0.0;
+
+    stopZoomAnimation();
+    resetTransform();
+    scale(restoreScale, restoreScale);
+    m_zoom = restoreScale;
+    m_fitToWindow = false;
+    m_fitWidth = false;
+    updateSceneRect();
+    if (geometryOk && centerOk) {
+        centerOn(qBound(0.0, snap.centerNorm.x(), 1.0) * r.width(),
+                 qBound(0.0, snap.centerNorm.y(), 1.0) * r.height());
+    } else {
+        // 绝不 fitInView：锁住当前视口中心（可能在 padding 区，原样保住）。
+        centerOn(mapToScene(viewport()->rect().center()));
+    }
+    m_zoomMode = ZoomMode::Manual;   // 恢复后不得被重置为 Fit
+    emit zoomChanged(m_zoom);
+}
+
+QString ImageCanvas::viewStateDump() const
+{
+    const ViewportSnapshot snap = captureViewport();
+    const QRectF r = m_item ? m_item->sceneBoundingRect() : QRectF();
+    const char *mode = snap.mode == ZoomMode::Fit      ? "Fit"
+                       : snap.mode == ZoomMode::OneToOne ? "OneToOne" : "Manual";
+    QString out;
+    QTextStream ts(&out);
+    ts << "scale=" << snap.scale
+       << " centerNorm=" << snap.centerNorm.x() << "," << snap.centerNorm.y()
+       << " mode=" << mode
+       << " itemRect=" << r.left() << "," << r.top() << "," << r.width() << "x" << r.height()
+       << " sourceSize=" << (m_tiledItem ? m_tiledItem->sourceSize().width() : 0)
+       << "x" << (m_tiledItem ? m_tiledItem->sourceSize().height() : 0)
+       << " baseline=" << m_hasFitBaseline
+       << " restorePending=" << m_restoreViewportPending
+       << " tiled=" << (m_tiledItem != nullptr)
+       << "\n";
+    return out;
+}
+
+void ImageCanvas::smokePanBy(int dx, int dy)
+{
+    noteZoomMode(ZoomMode::Manual);
+    horizontalScrollBar()->setValue(horizontalScrollBar()->value() + dx);
+    verticalScrollBar()->setValue(verticalScrollBar()->value() + dy);
 }
 
 QRect ImageCanvas::imageViewportRect() const
@@ -2110,6 +2236,7 @@ void ImageCanvas::fitToWindowGeom()
     applyAlignTopIfLarge();
     emit zoomChanged(m_zoom);
     updateMinimap();
+    noteZoomMode(ZoomMode::Fit);
 }
 
 // 浏览模式 2：宽度贴合 viewport（含滚动条边距），高度超出则顶部对齐可滚，
@@ -2160,6 +2287,7 @@ void ImageCanvas::fitToWidthGeom()
     }
     emit zoomChanged(m_zoom);
     updateMinimap();
+    noteZoomMode(ZoomMode::Fit);
 }
 
 void ImageCanvas::zoomIn()
@@ -2178,6 +2306,7 @@ void ImageCanvas::zoomActual()
     applyZoomAt(1.0, viewport()->rect().center());
     // 100% 显示且图片高于视口：按设置显示顶部（关=保持居中，即 applyZoomAt 的锚点结果）
     applyAlignTopIfLarge();
+    noteZoomMode(ZoomMode::OneToOne);   // §12.2：100% 是独立模式，装源后不得重置为 Fit
 }
 
 // 「图片大于窗口时显示图片顶部」（键 imageproc/align_top_when_large，默认开）：
@@ -2271,6 +2400,7 @@ void ImageCanvas::applyZoomAtInternal(qreal zoom, const QPoint &anchorViewportPt
     m_zoom = zoom;
     m_fitToWindow = false;
     m_fitWidth = false;
+    noteZoomMode(ZoomMode::Manual);   // 任何显式缩放入口都记为手动
     // 先发信号：主窗口会在这里同步把上下安全区归零（并 centerOn 保持中心），
     // 之后再按锚点做一次像素级对齐，避免「进入手动缩放」那一下跳图。
     emit zoomChanged(m_zoom);
@@ -2402,6 +2532,7 @@ void ImageCanvas::scrollVerticallyBy(qreal fraction)
         return;
     }
     bar->setValue(bar->value() + qRound(viewport()->height() * fraction));
+    noteZoomMode(ZoomMode::Manual);   // §12.2：键盘上下滚动也算手动视口调整
 }
 
 // 长图轴锁（D2）：自动判定、无开关。条件是「当前显示方向的高/宽 ≥ 2.5
@@ -2448,6 +2579,7 @@ void ImageCanvas::scrollHorizontallyBy(qreal fraction)
         return;
     }
     bar->setValue(bar->value() + qRound(viewport()->width() * fraction));
+    noteZoomMode(ZoomMode::Manual);   // §12.2：键盘左右滚动也算手动视口调整
 }
 
 // ---------------------------------------------------------------------------
@@ -2549,6 +2681,7 @@ void ImageCanvas::mousePressEvent(QMouseEvent *event)
         if (drag == QLatin1String("pan")) {
             m_panning = true;
             m_lastPan = event->pos();
+            noteZoomMode(ZoomMode::Manual);   // §12.2：中键拖拽平移
             setCursor(Qt::ClosedHandCursor);
             if (!m_panSignalActive) {
                 m_panSignalActive = true;
@@ -2602,6 +2735,7 @@ void ImageCanvas::mouseMoveEvent(QMouseEvent *event)
     if (m_panning) {
         const QPoint delta = event->pos() - m_lastPan;
         m_lastPan = event->pos();
+        noteZoomMode(ZoomMode::Manual);
         verticalScrollBar()->setValue(verticalScrollBar()->value() - delta.y());
         // 长图轴锁（D2）：横向钉回中心，拖动只上下动。
         if (longStripLock()) {
@@ -2623,6 +2757,7 @@ void ImageCanvas::mouseMoveEvent(QMouseEvent *event)
             viewport()->setCursor(Qt::ClosedHandCursor);
         }
         m_pressTracked = false;
+        noteZoomMode(ZoomMode::Manual);   // §12.2：左键 ScrollHandDrag 平移
         // 拖动取消中央单击待判动作，避免拖完平移又翻一页。
         m_pendingActionTimer.stop();
         m_pendingAction.clear();
