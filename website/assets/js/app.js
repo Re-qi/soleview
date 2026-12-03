@@ -7,7 +7,7 @@
   var RELEASES_API_URL = "https://api.github.com/repos/" + REPO_OWNER + "/" + REPO_NAME + "/releases?per_page=20";
   var RAW_CHANGELOG_URL = "https://raw.githubusercontent.com/" + REPO_OWNER + "/" + REPO_NAME + "/main/CHANGELOG.md";
   var JSDELIVR_CHANGELOG_URL = "https://cdn.jsdelivr.net/gh/" + REPO_OWNER + "/" + REPO_NAME + "@main/CHANGELOG.md";
-  var CACHE_KEY = "sv-changelog-cache-v1";
+  var CACHE_KEY = "sv-changelog-cache-v2";
   var CACHE_TTL_MS = 15 * 60 * 1000;
   var INITIAL_VISIBLE_RELEASES = 5;
 
@@ -531,36 +531,39 @@
       version: "0.7.0",
       title: "SoleView 0.7.0",
       subtitle: "显示与色彩收口 · 底栏三档与拖放排序 · 旋转无损保存",
-      date: "2026-12-01",
+      date: "2026-12-04",
       url: REPO_URL + "/releases/tag/v0.7.0",
       prerelease: false,
       unreleased: false,
       assets: [
-        { name: "SoleView-0.7.0-setup.exe", size: 32981426, url: REPO_URL + "/releases/download/v0.7.0/SoleView-0.7.0-setup.exe" },
-        { name: "soleview-0.7.0-win64.zip", size: 47071485, url: REPO_URL + "/releases/download/v0.7.0/soleview-0.7.0-win64.zip" },
-        { name: "soleview-pano-0.7.0.zip", size: 79308, url: REPO_URL + "/releases/download/v0.7.0/soleview-pano-0.7.0.zip" },
-        { name: "SHA256SUMS.txt", size: 0, url: REPO_URL + "/releases/download/v0.7.0/SHA256SUMS.txt" }
+        { name: "SoleView-0.7.0-setup.exe", size: 33112715, url: REPO_URL + "/releases/download/v0.7.0/SoleView-0.7.0-setup.exe" },
+        { name: "soleview-0.7.0-win64.zip", size: 47272506, url: REPO_URL + "/releases/download/v0.7.0/soleview-0.7.0-win64.zip" },
+        { name: "soleview-pano-0.7.0.zip", size: 210293, url: REPO_URL + "/releases/download/v0.7.0/soleview-pano-0.7.0.zip" },
+        { name: "SHA256SUMS.txt", size: 272, url: REPO_URL + "/releases/download/v0.7.0/SHA256SUMS.txt" }
       ],
       markdown: [
-        "> 0.6.2 从未单独发布，本版把它一并发出去：从 0.6.1 或更早版本升级，改名 SoleView、109 种格式、HDR 与底栏贴边等内容一次拿全。",
+        "> **0.6.2 从未单独发布**，本版把它一并发出去：从 0.6.1 或更早版本升级，改名 SoleView、109 种格式、HDR 与底栏贴边等内容一次拿全。",
         "",
         "### 显示与色彩",
         "- **AdobeRGB 编码的 JPEG 不再发灰**：EXIF 标了色彩空间但没带 ICC 的图，此前一律按 sRGB 上屏。",
-        "- **JXL 的 Display P3 图按 P3 上屏**；HEIC / AVIF 缩略图改后台解码，13MP 首帧 489ms → 368ms。",
+        "- **JXL 的 Display P3 图按 P3 上屏**；HEIC / AVIF 缩略图改后台解码并回填 ICC，13MP 首帧 489ms → 368ms。",
+        "- **SVG 的 100% 按原始尺寸**，缩放落点防抖重栅格化，放大 4 倍边缘仍清晰。",
         "- **HDR 浮层按验收意见重做**：深色主题下不再是白卡，描边与分隔线不再变黄线。",
         "",
-        "### 底栏",
+        "### 底栏与界面",
         "- **三档样式**（悬浮 / 长胶囊 / 贴边）用预览卡切换，翻页键统一相邻并排在滑条左侧。",
         "- **按钮可以拖动排序**，「恢复默认」一键回出厂；修掉恢复默认后四个按钮被抹掉的问题。",
+        "- **汉堡菜单与右键菜单显示规则完全独立**，汉堡菜单底部移除「删除」项；中文界面按语言点名字体族，不取日文字形。",
         "",
-        "### 旋转与打开",
-        "- **旋转 / 翻转改为无损方向元数据写回**，提供仅预览 / 手动 / 自动三档。",
-        "- **快帧预览按视口铺满**，不再先小一圈再弹大；TIFF 里套 RAW 的照片直接能开。",
-        "- **快速连翻更稳**：解码调度统一到同一套车道，内存账本跨线程重派淘汰。",
+        "### 大图与性能",
+        "- **大图先出全览、再补全分辨率**：停留 1.5 秒或放大时补全，实测大图首屏 6.5 → 3.0 s、峰值内存 2280 → 130 MB。",
+        "- **16K HDR / EXR 解码并行化提速**；长条大图单边门限扩到 65536 像素；无压缩 TIFF 走 stride 快帧，4.6 GB PSB 总览可降采样预览。",
+        "- **快速连翻更稳**：解码调度统一到同一套车道，内存账本跨线程重派淘汰；命令行带图启动时后台预解码首图。",
         "",
-        "### 其他",
-        "- 中文输入法开着时字母快捷键不再被组词吞掉；界面字体按语言点名，中文界面不出日文字形。",
-        "- 便携 ZIP 的配置固定落程序目录；RAR4 / RAR5 压缩包可直接浏览包内图片。"
+        "### 旋转、全景与格式",
+        "- **旋转 / 翻转改为无损方向元数据写回**，提供仅预览 / 手动 / 自动三档；RAR4 / RAR5 压缩包可直接浏览包内图片。",
+        "- **全景窗口单实例复用**，换图直接投进已有窗口、恢复标题栏与任务栏图标，HDR/EXR 识别与 2 GB 上限对齐主程序。",
+        "- **打印入口固定到汉堡菜单根级**；TIFF 容器内套 RAW 回落 libraw 解全尺寸并按 IFD0 方向补翻；便携 ZIP 配置固定落程序目录。"
       ].join("\n")
     },
     {
@@ -983,7 +986,9 @@
 
   function formatSizeMB(bytes) {
     if (!bytes || isNaN(bytes)) return "";
-    return (bytes / 1000000).toFixed(1) + " MB";
+    if (bytes < 1024) return bytes + " B";
+    if (bytes < 1048576) return Math.round(bytes / 1024) + " KB";
+    return (bytes / 1048576).toFixed(1) + " MB";
   }
 
   function syncHeroAndDownload(releases) {
