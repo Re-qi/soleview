@@ -412,20 +412,6 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
     // ⑤ 仅供 QA 的确定性屏障钩子（默认空实现，零开销）。
     invokeTestHook();
 
-    // K3 A1（以代码为准的时序修正）：实际 Sink::onBandReady 在每带内就
-    // QtConcurrent::blockingMap 同步写盘，带 sink 的 readOverview 返回时
-    // L0 数千块已全部落盘（实测 PBRMAX 首帧被拖到 12.5 s）。因此先用无 sink
-    // 的轻量 readOverview 拿一帧并**立即**回投 onOverview（~3 s），随后的
-    // 带 sink inflate 仍按单遍建层。onOverview 签名/「恰好回调 1 次」不变。
-    if (onOverview) {
-        QString ovOnlyErr;
-        const QImage firstFrame = RegionProvider::readOverview(path, QSize(2048, 2048),
-                                                               &ovOnlyErr, nullptr);
-        if (!firstFrame.isNull() && !(cancel && cancel->load())) {
-            onOverview(firstFrame);
-        }
-    }
-
     // 预算：行带 + 各级降采样带，按 buildReserveBytes 的两倍预留（安全侧）。
     const qint64 reserve = TileStore::buildReserveBytes(src) * 2;
     struct ReserveGuard
@@ -446,17 +432,36 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
         budgetGuard.bytes = reserve;
     }
 
+    // K3 方案 A（用户拍板 / §12.3）：第一遍无 sink 轻量读（sink=nullptr 时
+    // RegionProvider 的带分配与 flushBand 全跳过，只剩 inflate + 降采样）。
+    // 一解出就立即 onOverview 回投首屏（Heavy 线程，Queued 由调用方做），
+    // 不等第二遍的 4500 块落盘。ReserveGuard 两遍串行单 guard，reserve/release
+    // 各一次；cancel 两遍共用。
+    QImage overview1;
+    QString ovErr1;
+    overview1 = RegionProvider::readOverview(path, QSize(2048, 2048), &ovErr1, nullptr);
+    if (overview1.isNull() && ovErr1 == QLatin1String("cancelled")) {
+        guard.removeOnExit();
+        if (err) *err = QStringLiteral("cancelled");
+        return false;
+    }
+    // 其它错误不直接失败：落回第二遍带 sink 路径保 A8（overview 缺失时降级跳过落盘）。
+    if (onOverview && !overview1.isNull() && !(cancel && cancel->load())) {
+        onOverview(overview1);
+    }
+
+    // 第二遍原样重建 Sink + 带 sink 的 readOverview（单遍 inflate 建层）。
     Sink sink(key, src, levels, cancel);
     QString ovErr;
-    const QImage overview = RegionProvider::readOverview(path, QSize(2048, 2048),
-                                                         &ovErr, &sink);
-    if (overview.isNull() && ovErr == QLatin1String("cancelled")) {
+    const QImage overview2 = RegionProvider::readOverview(path, QSize(2048, 2048),
+                                                          &ovErr, &sink);
+    if (overview2.isNull() && ovErr == QLatin1String("cancelled")) {
         guard.removeOnExit();   // 取消：不留半成品（guard 先解锁再 remove）
         if (err) *err = QStringLiteral("cancelled");
         return false;
     }
-    // overview 已在上面的无 sink 轻量读之后回投过一次；这里的 overview 仅用于
-    // overview.png 落盘，不再二次回调（保证 §9.3「恰好回调 1 次」）。
+    // overview1 已回投首屏；overview.png 用 overview1 落盘，保证首屏帧与
+    // 缓存垫底帧完全一致；第二遍的 overview2 只用于校验带 sink 路径成功。
     if (sink.failed()) {
         guard.removeOnExit();
         if (err) *err = sink.error();
@@ -493,11 +498,11 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
 
     // 全览垫底帧：先落盘并验证，最后才写 complete manifest。
     // complete=1 是唯一的提交点，绝不出现「宣告完整却没有 overview.png」的目录。
-    if (!overview.isNull()) {
+    if (!overview1.isNull()) {
         const QString dir = TileStore::storeDir(key);
         const QString tmp = dir + QStringLiteral("/overview.png.tmp");
         const QString finalPath = dir + QStringLiteral("/overview.png");
-        if (!overview.save(tmp, "PNG")) {
+        if (!overview1.save(tmp, "PNG")) {
             guard.removeOnExit();
             if (err) {
                 *err = QStringLiteral("overview-save-failed");

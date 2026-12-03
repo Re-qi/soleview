@@ -195,7 +195,8 @@ int main(int argc, char **argv)
         CHECK(failedSignals == 1);   // 第 4 次不再发
     }
 
-    // K3 T2-b：build() 的 onOverview 恰好回调 1 次，且早于 complete manifest 落盘。
+    // K3 T2-b / §12.3：onOverview 恰好回调 1 次，且早于任何 writeTile、
+    // 早于 complete=1 落盘。
     {
         QTemporaryDir ovHookDir;
         CHECK(ovHookDir.isValid());
@@ -207,6 +208,7 @@ int main(int argc, char **argv)
             int calls = 0;
             bool overviewValid = false;
             bool manifestCompleteAtCallback = false;
+            bool tileWrittenAtCallback = false;
             QString cbErr;
             const bool ok = TileBuilder::build(src, nullptr, &cbErr,
                 [&](const QImage &ov) {
@@ -215,10 +217,14 @@ int main(int argc, char **argv)
                     TileStore::Manifest during;
                     manifestCompleteAtCallback =
                         TileStore::load(k, &during) && during.complete;
+                    // L0 目录由 writeBand 在首块写盘前 mkpath；存在即说明回投已晚。
+                    tileWrittenAtCallback =
+                        QDir(TileStore::storeDir(k) + QStringLiteral("/L0")).exists();
                 });
             CHECK(ok);
             CHECK(calls == 1);
             CHECK(overviewValid);
+            CHECK(!tileWrittenAtCallback);        // 回投早于任何 writeTile
             CHECK(!manifestCompleteAtCallback);   // 回投早于 complete manifest 落盘
             QString againErr;
             CHECK(TileBuilder::build(src, nullptr, &againErr,
