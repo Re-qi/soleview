@@ -16,6 +16,7 @@
 #include "UiFont.h"
 
 #include <QFutureWatcher>
+#include <QtConcurrent/QtConcurrentRun>
 
 #include <QAction>
 #include <QActionGroup>
@@ -110,6 +111,7 @@
 #include "HeifLoader.h"
 #include "ImageCache.h"
 #include "ImageCanvas.h"
+#include "AsyncTrash.h"
 #include "PyramidEngine.h"
 #include "RegionProvider.h"
 #include "TileBuilder.h"
@@ -4738,6 +4740,9 @@ void MainWindow::jumpTo(const QString &path)
 
 void MainWindow::loadAsync(const QString &path, bool preempt)
 {
+    // #50：所有真正换图入口（jumpTo / onNext/onPrev / ±10 / 幻灯片 / 换目录 /
+    // --smoke next/prev）最终都汇到这里，统一自增导航代次。
+    ++m_navGeneration;
     m_canvas->setTileRequestsEnabled(false);
     if (!m_pendingSpreadSecond.isEmpty()) {
         m_cache->cancelPending();
@@ -9688,6 +9693,153 @@ void MainWindow::runSmokeCommand(const QString &cmd)
     else if (c == QLatin1String("deactivate")) {
         onActivationChanged(false);
     }
+    // #50 验收探针：关闭删除确认后按间隔连续触发 onDeleteFile（后台异步，
+    // 每次由 m_deletePending 防重入）。仅 --smoke 可达，不写产品配置以外的状态。
+    else if (c.startsWith(QLatin1String("delburst:"))) {
+        const QStringList a = c.mid(9).split(QLatin1Char(':'));
+        const int n = qBound(1, a.value(0).toInt(), 100);
+        const int gap = qBound(100, a.value(1).toInt(), 10000);
+        Config::instance().settings().setValue(QStringLiteral("config/delete_confirm"), false);
+        Config::instance().settings().sync();
+        auto *timer = new QTimer(this);
+        auto *count = new int(0);
+        connect(timer, &QTimer::timeout, this, [this, timer, count, n]() {
+            if (*count >= n) {
+                timer->stop();
+                timer->deleteLater();
+                delete count;
+                return;
+            }
+            ++(*count);
+            onDeleteFile();
+        });
+        timer->start(gap);
+    }
+    // #50：同一事件循环内连按两次 Delete，验证第二次被 pending 挡下。
+    else if (c == QLatin1String("deldouble")) {
+        Config::instance().settings().setValue(QStringLiteral("config/delete_confirm"), false);
+        Config::instance().settings().sync();
+        onDeleteFile();
+        onDeleteFile();
+    }
+    // #50：落盘删除在飞状态与当前目录剩余张数（只读）。
+    else if (c.startsWith(QLatin1String("delstate:"))) {
+        const QString out = c.mid(9).trimmed();
+        QFile f(out);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            QTextStream ts(&f);
+            ts << "deletePending=" << (m_deletePending.active() ? 1 : 0)
+               << " path=" << m_currentPath
+               << " dirCount=" << (m_dir ? m_dir->count() : -1)
+               << '\n';
+        }
+    }
+    // #50：给当前模态对话框合成回答（no=Esc 取默认 No，yes=方向键+回车）。
+    else if (c.startsWith(QLatin1String("dlganswer:"))) {
+        const QStringList parts = c.mid(10).split(QLatin1Char(':'));
+        const QString ans = parts.value(0);
+        const int delay = qBound(100, parts.value(1).toInt(), 20000);
+        QTimer::singleShot(delay, this, [ans]() {
+            QWidget *dlg = QApplication::activeModalWidget();
+            if (!dlg) {
+                return;
+            }
+            // 直接点对应的 QMessageBox 按钮，避免 Windows 下焦点/键位差异。
+            if (auto *mb = qobject_cast<QMessageBox *>(dlg)) {
+                QAbstractButton *btn = mb->button(ans == QLatin1String("yes")
+                                                      ? QMessageBox::Yes : QMessageBox::No);
+                if (btn) {
+                    btn->click();
+                    return;
+                }
+            }
+            QKeyEvent key(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+            QApplication::sendEvent(dlg, &key);
+        });
+    }
+    // #50 P1 验收探针：确认框显示 A → 嵌套事件循环内由真幻灯片定时器翻到 B →
+    // 按 Yes/No/关闭。仅驱动真实入口（onDeleteFile / m_slideshowTimer /
+    // onSlideshowTick），测试期间不真删由 AsyncTrash 的 dry-run env 硬拦截。
+    // 语法：delrace:<yes|no|close|double>:<stepMs>:<answerMs>:<prefix>
+    //   prefix 为相对当前目录的文件前缀（不含盘符冒号，避免和 : 分隔冲突）。
+    else if (c.startsWith(QLatin1String("delrace:"))) {
+        const QStringList a = c.mid(8).split(QLatin1Char(':'));
+        const QString mode = a.value(0);
+        const int stepMs = qBound(50, a.value(1).toInt(), 10000);
+        const int answerMs = qBound(stepMs + 50, a.value(2).toInt(), 20000);
+        const QString prefix = a.value(3).trimmed();
+        auto writeFile = [](const QString &path, const QString &text) {
+            QFile f(path);
+            if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+                f.write(text.toUtf8());
+            }
+        };
+        // 硬护栏：没有 dry-run/模拟 env 就拒绝运行，保证该探针任何情况下都不会
+        // 走到真实 QFile::moveToTrash（即使外部忘了设置测试 env）。
+        const bool dryRunArmed = qgetenv("SOLEVIEW_TRASH_DRYRUN") == "1"
+                                 || qgetenv("SOLEVIEW_TRASH_TEST_FAIL") == "1"
+                                 || qgetenv("SOLEVIEW_TRASH_TEST_OK") == "1";
+        if (!dryRunArmed) {
+            writeFile(prefix + QStringLiteral(".refused.txt"),
+                      QStringLiteral("refused: dry-run env not set\n"));
+            return;
+        }
+        Config::instance().settings().setValue(QStringLiteral("config/delete_confirm"), true);
+        Config::instance().settings().sync();
+        if (mode == QLatin1String("double")) {
+            // 确认期间从嵌套循环再触发一次 Delete：应被弹窗前占位的 pending 挡下。
+            QTimer::singleShot(stepMs, this, [this]() { onDeleteFile(); });
+        } else {
+            // 真幻灯片定时器：短间隔启动，tick 走 onSlideshowTick → onNext。
+            m_slideshowTimer->setInterval(stepMs);
+            setSlideshow(true);
+        }
+        QTimer::singleShot(answerMs, this, [this, mode, prefix, writeFile]() {
+            setSlideshow(false);
+            QWidget *dlg = QApplication::activeModalWidget();
+            QString text;
+            if (auto *mb = qobject_cast<QMessageBox *>(dlg)) {
+                text = mb->text();
+            }
+            // 落盘确认框文案与「答话时刻」的当前路径，证明框里是 A、循环里已翻到 B。
+            writeFile(prefix + QStringLiteral(".dialog.txt"),
+                      QStringLiteral("modal=%1\ntext=%2\npath=%3\n")
+                          .arg(dlg ? 1 : 0)
+                          .arg(text, m_currentPath));
+            if (!dlg) {
+                return;
+            }
+            if (mode == QLatin1String("no")) {
+                if (auto *mb = qobject_cast<QMessageBox *>(dlg)) {
+                    if (QAbstractButton *btn = mb->button(QMessageBox::No)) {
+                        btn->click();
+                        return;
+                    }
+                }
+                QKeyEvent key(QEvent::KeyPress, Qt::Key_Escape, Qt::NoModifier);
+                QApplication::sendEvent(dlg, &key);
+            } else if (mode == QLatin1String("close")) {
+                dlg->close();
+            } else {   // yes / double
+                if (auto *mb = qobject_cast<QMessageBox *>(dlg)) {
+                    if (QAbstractButton *btn = mb->button(QMessageBox::Yes)) {
+                        btn->click();
+                        return;
+                    }
+                }
+            }
+        });
+        onDeleteFile();   // 阻塞在模态嵌套循环；上面的 singleShot 在循环内执行
+        // 删除完成回调（dry-run 下立即返回）后的状态，用于确认 B 视图未被覆盖。
+        QTimer::singleShot(1200, this, [this, prefix, writeFile]() {
+            writeFile(prefix + QStringLiteral(".after.txt"),
+                      QStringLiteral("pending=%1\npath=%2\ndisplayed=%3\ndirCount=%4\n")
+                          .arg(m_deletePending.active() ? 1 : 0)
+                          .arg(m_currentPath, m_displayedPath)
+                          .arg(m_dir ? m_dir->count() : -1));
+        });
+    }
+
     // #68 验收探针：关闭当前可见设置窗（含 --smoke settings 创建的未登记实例），
     // 便于随后 settingshudcheck 观察 HUD 是否保留。仅 --smoke 路径可达。
     else if (c == QLatin1String("settingsclose")) {
@@ -12589,28 +12741,101 @@ void MainWindow::onDeleteFile()
         m_toast->showMessage(tr("压缩包内文件暂不支持此操作"));
         return;
     }
-    const QString name = QFileInfo(m_currentPath).fileName();
+    // #50：后台删除在飞时挡下重复 Delete（所有出口统一复位 pending）。
+    if (m_deletePending.active()) {
+        m_toast->showMessage(AsyncTrash::busyToast(), Chrome::Toast::Tone::Warning);
+        return;
+    }
+    // #50 P1：确认框会开嵌套事件循环，幻灯片定时器等回调能在这期间把
+    // m_currentPath 翻到 B。目标路径、显示名、导航代次必须在弹窗前一次固定，
+    // 确认后只认这份快照——否则「确认 A、实删 B」。
+    const QString deleteTarget = m_currentPath;
+    const quint64 deleteNav = m_navGeneration;
+    const QString name = QFileInfo(deleteTarget).fileName();
+    // 防重门在弹窗前占位：确认期间任何重入（连按/自动化）都被挡下，
+    // No/关闭出口负责复位。
+    if (!m_deletePending.begin()) {
+        m_toast->showMessage(AsyncTrash::busyToast(), Chrome::Toast::Tone::Warning);
+        return;
+    }
     if (Config::instance().deleteConfirm()) {
         const auto ret = QMessageBox::question(
             this, tr("删除文件"), tr("删除文件 %1？此操作进入回收站").arg(name),
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
         if (ret != QMessageBox::Yes) {
+            m_deletePending.end();
             return;
         }
     }
-    const QString deletedPath = m_currentPath;
-    if (!QFile::moveToTrash(deletedPath)) {
-        QMessageBox::warning(this, tr("删除失败"), tr("无法删除文件：%1").arg(deletedPath));
+    const QString deletedPath = deleteTarget;
+    m_deleteNavGeneration = deleteNav;
+    m_toast->showMessage(tr("正在删除…"), Chrome::Toast::Tone::Info);
+
+    // #50：回收站操作移出 GUI 线程。GUI 线程只装 watcher、收结果与弹窗。
+    auto *watcher = new QFutureWatcher<TrashResult>(this);
+    connect(watcher, &QFutureWatcher<TrashResult>::finished, this,
+            [this, watcher, deletedPath, name]() {
+        const TrashResult result = watcher->result();
+        watcher->deleteLater();
+        if (result.ok) {
+            finishDelete(deletedPath, true);
+            return;
+        }
+        // 失败：明确提示网络盘可能不支持回收站，默认 No，绝不擅自永久删除。
+        const auto ret = QMessageBox::question(
+            this, tr("删除失败"), AsyncTrash::trashFailurePrompt(name),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (ret != QMessageBox::Yes) {
+            m_deletePending.end();
+            m_toast->showMessage(AsyncTrash::cancelledToast(), Chrome::Toast::Tone::Info);
+            return;
+        }
+        // 用户明确选择永久删除：再起一条后台 remove，pending 保持到此回调。
+        auto *purge = new QFutureWatcher<TrashResult>(this);
+        connect(purge, &QFutureWatcher<TrashResult>::finished, this,
+                [this, purge, deletedPath, name]() {
+            const TrashResult pr = purge->result();
+            purge->deleteLater();
+            if (!pr.ok) {
+                m_deletePending.end();
+                m_toast->showMessage(AsyncTrash::permanentFailedToast(pr.error),
+                                     Chrome::Toast::Tone::Warning);
+                return;
+            }
+            m_toast->showMessage(AsyncTrash::permanentDeletedToast(name),
+                                 Chrome::Toast::Tone::Success);
+            finishDelete(deletedPath, true);
+        });
+        purge->setFuture(QtConcurrent::run(&AsyncTrash::removePermanently, deletedPath));
+    });
+    watcher->setFuture(QtConcurrent::run(&AsyncTrash::moveToTrash, deletedPath));
+}
+
+// #50：只有 ok=true 才走原删除成功后的状态更新；所有失败/取消出口在调用方复位。
+void MainWindow::finishDelete(const QString &deletedPath, bool ok)
+{
+    m_deletePending.end();
+    if (!ok) {
+        return;
+    }
+    if (m_cache) {
+        m_cache->forgetPath(deletedPath);
+    }
+    // #50：同步时代「删完必前进」的前提在异步下失效——pending 期间用户可能
+    // 已翻图。路径 + 导航代次双条件都成立才 onNext，否则保持用户当前图。
+    const AsyncTrash::DeleteAdvance advance = AsyncTrash::shouldAdvanceAfterDelete(
+        deletedPath, m_currentPath, m_deleteNavGeneration, m_navGeneration,
+        m_dir ? m_dir->count() : 0);
+    if (advance == AsyncTrash::DeleteAdvance::Keep) {
+        // 目录重扫负责同步页码；保留当前图片的动画和帧缓冲。
+        m_toast->showMessage(tr("已删除"), Chrome::Toast::Tone::Success);
         return;
     }
     stopAnimation();
     if (m_frames) {
         m_frames->clear();
     }
-    if (m_cache) {
-        m_cache->forgetPath(deletedPath);
-    }
-    if (m_dir->count() > 1) {
+    if (advance == AsyncTrash::DeleteAdvance::Advance) {
         onNext();
     } else {
         m_currentPath.clear();
