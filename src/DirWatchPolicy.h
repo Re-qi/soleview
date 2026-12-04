@@ -35,6 +35,29 @@ inline InitialWatch initialWatch(const QString &dirPath, bool dirReachable)
                                              : InitialWatch::LocalDirect;
 }
 
+// 打开新文件时（后台索引回来之前）对既有本地监视的处置。
+// 网络目标必须先撤销本地监视：MainWindow::activeWatchedDirectory() 是本地优先，
+// 不清掉旧本地目录，它就会在本段网络浏览期间一直遮蔽 UNC 目录——事件重扫取错
+// 目录、旧目录的 QFileSystemWatcher 句柄也一直挂着（独立复审 2026-12-05 P1）。
+enum class LocalWatchAction {
+    Revoke,   // 网络目标：撤销旧的本地监视（stopWatching）
+    Move,     // 本地目标：沿用 watchDirectory（其内部自带 stopWatching）
+};
+
+inline LocalWatchAction localWatchForOpen(const QString &openedPath)
+{
+    return PathNormalize::isUncPath(openedPath) ? LocalWatchAction::Revoke
+                                                : LocalWatchAction::Move;
+}
+
+// 当前生效的监视目录：本地 watcher 非空则优先，否则用网络目录。
+// 「同一时刻只有一个非空」由打开入口的配对撤销保证（本地→网络撤本地、
+// 网络→本地撤网络），这里只做优先级兜底。
+inline QString effectiveWatchDir(const QString &localDir, const QString &uncDir)
+{
+    return !localDir.isEmpty() ? localDir : uncDir;
+}
+
 // 监视线程处理「挂载/停止」任务时的代次准入：只接受比已处理更新的代次。
 // 用户已切到别的目录时，排队中更旧的任务直接丢弃、不碰网络。
 inline bool acceptTask(quint64 taskToken, quint64 lastHandledToken)

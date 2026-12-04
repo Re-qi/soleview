@@ -4551,7 +4551,13 @@ void MainWindow::continueOpenFile(const QString &canonical, bool transient)
     // 目录不可达/网络盘断开时 watchDirectory 内部静默降级，不影响打开流程。
     // #53：网络目录不在这里挂——addPath 本身也是 GUI 线程的 SMB 调用，掉线时同样
     // 会卡；改到后台索引回来、确认目录可达之后再挂（见下方索引回调）。
-    if (!PathNormalize::isUncPath(canonical)) {
+    // #53 复审 P1：切到网络目录时必须显式撤销旧的本地监视。watchDirectory 内部的
+    // stopWatching 只有走本地分支才会执行；网络分支跳过它，旧本地目录就会一直
+    // 遮蔽 UNC 监视（activeWatchedDirectory 本地优先），事件重扫取错目录。
+    if (DirWatchPolicy::localWatchForOpen(canonical)
+        == DirWatchPolicy::LocalWatchAction::Revoke) {
+        m_dir->stopWatching();
+    } else {
         m_dir->watchDirectory(openDir);
     }
     m_displayedFileMissing = false;
@@ -5722,13 +5728,10 @@ void MainWindow::onWatchedDirectoryChanged()
 // 网络走 UncDirectoryWatcher 的独立线程；同一时刻只有一个非空。
 QString MainWindow::activeWatchedDirectory() const
 {
-    if (m_dir) {
-        const QString local = m_dir->watchedDirectory();
-        if (!local.isEmpty()) {
-            return local;
-        }
-    }
-    return m_uncWatchDir;
+    // #53：本地优先、网络兜底。两侧不会同时非空——打开入口负责配对撤销
+    // （网络目标撤本地见 continueOpenFile，本地目标撤网络见 openFile 的目录比对）。
+    const QString local = m_dir ? m_dir->watchedDirectory() : QString();
+    return DirWatchPolicy::effectiveWatchDir(local, m_uncWatchDir);
 }
 
 void MainWindow::startUncDirectoryWatch(const QString &dirPath)

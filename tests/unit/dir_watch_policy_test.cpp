@@ -66,6 +66,25 @@ int main()
     CHECK(DirWatchPolicy::sameWatchDir(QStringLiteral("C:/Pics"), QStringLiteral("c:\\pics")));
     CHECK(!DirWatchPolicy::sameWatchDir(QStringLiteral("C:/pics"), QStringLiteral("C:/pics2")));
 
+    // 5) 打开目标切换：本地目录 → 网络图必须撤销旧的本地监视（独立复审 P1）。
+    //    旧本地监视若残留，本地优先的生效口径会一直返回旧本地目录，网络目录的
+    //    事件重扫就串到旧目录；撤销后 watchedDirectory 归空才轮到网络目录生效。
+    const QString localDir = QStringLiteral("C:/pics");
+    const QString uncDir = QStringLiteral("//server/share/pics");
+    CHECK(DirWatchPolicy::localWatchForOpen(QStringLiteral("//server/share/pics/a.png"))
+          == DirWatchPolicy::LocalWatchAction::Revoke);
+    CHECK(DirWatchPolicy::localWatchForOpen(QStringLiteral("\\\\server\\share\\pics\\a.png"))
+          == DirWatchPolicy::LocalWatchAction::Revoke);
+    CHECK(DirWatchPolicy::localWatchForOpen(QStringLiteral("C:/pics/a.png"))
+          == DirWatchPolicy::LocalWatchAction::Move);
+    // 撤销后本地监视（watchedDirectory）为空：生效目录切到网络目录。
+    CHECK(DirWatchPolicy::effectiveWatchDir(QString(), uncDir) == uncDir);
+    // 回归保护：本地监视没撤销时生效目录仍被旧本地目录遮蔽——这正是 P1 的失效形态。
+    CHECK(DirWatchPolicy::effectiveWatchDir(localDir, uncDir) == localDir);
+    // 反向（网络 → 本地）：目录不同，openFile 入口据此撤销网络监视；撤后本地生效。
+    CHECK(!DirWatchPolicy::sameWatchDir(localDir, uncDir));
+    CHECK(DirWatchPolicy::effectiveWatchDir(localDir, QString()) == localDir);
+
     if (g_failures == 0) {
         std::printf("dir-watch.pure: PASS\n");
         return 0;
