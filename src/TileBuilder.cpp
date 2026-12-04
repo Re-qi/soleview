@@ -32,6 +32,7 @@ QMutex g_stateMutex;
 QSet<QString> g_inflightKeys;
 std::function<void()> g_testHook;
 qint64 g_testCapBytes = 0;
+QString g_testFirstPassError;
 
 qint64 dirBytesOf(const QString &path)
 {
@@ -92,8 +93,9 @@ void invokeTestHook()
     }
 }
 
-// RAII：析构体内顺序固定——先解锁，再清半成品目录，最后释放 in-flight 名额
-// （清理期间同进程同键请求仍立即拿到 busy，不会并发写同一目录）。
+// RAII：析构体内顺序固定——先持锁清半成品目录，再解锁，最后释放 in-flight 名额
+// （删除期间仍持跨进程锁，杜绝「先解锁、被别的进程新建、再误删已写带」的微秒窗口；
+//  清理期间同进程同键请求仍立即拿到 busy，不会并发写同一目录）。
 class BuildGuard
 {
 public:
@@ -104,15 +106,17 @@ public:
 
     ~BuildGuard()
     {
-        if (m_lock && m_lockHeld) {
-            m_lock->unlock();
-            m_lockHeld = false;
-        }
         if (m_removeOnExit) {
+            // 锁还在手：删除期间其他进程无法对同一 key 取锁重建。
+            // .locks 在 storeDir 之外，删 storeDir 不会占用锁文件。
             QString removeErr;
             if (!TileStore::remove(m_key, &removeErr) && m_err) {
                 m_err->append(QStringLiteral("+remove-failed"));
             }
+        }
+        if (m_lock && m_lockHeld) {
+            m_lock->unlock();
+            m_lockHeld = false;
         }
         if (m_inflightHeld) {
             leaveInflight(m_token);
@@ -386,6 +390,12 @@ void setTestPerImageCapBytes(qint64 capBytes)
     g_testCapBytes = qMax<qint64>(0, capBytes);
 }
 
+void setTestFirstPassError(const QString &error)
+{
+    QMutexLocker lock(&g_stateMutex);
+    g_testFirstPassError = error;
+}
+
 bool enforceImageCap(const TileStore::Key &key, qint64 capBytes,
                      TileStore::Manifest *m, const QSize &source)
 {
@@ -452,9 +462,11 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
     const int levels = levelCountFor(src);
 
     qint64 imageCap = 0;
+    QString testFirstPassError;
     {
         QMutexLocker lock(&g_stateMutex);
         imageCap = g_testCapBytes;
+        testFirstPassError = g_testFirstPassError;
     }
     if (imageCap <= 0) {
         imageCap = perImageCapBytes(fi.size());
@@ -475,7 +487,7 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
         }
         return false;
     }
-    // QLockFile 必须先于 guard 构造： guard 析构时先解锁，锁对象随后析构（此时已解锁）。
+    // QLockFile 先于 guard 构造： guard 析构时持锁删除瓦片、再解锁，锁对象随后析构。
     QLockFile lock(TileStore::locksDir() + QLatin1Char('/') + token
                    + QStringLiteral(".lock"));
     BuildGuard guard(key, token, err);
@@ -541,6 +553,12 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
     bool alpha1 = false;
     overview1 = RegionProvider::readOverview(path, QSize(2048, 2048), &ovErr1, nullptr,
                                              &alpha1);
+    if (!testFirstPassError.isEmpty()) {
+        // 仅供 QA 注入首遍非取消失败的确定性钩子（默认空，生产零影响）。
+        overview1 = QImage();
+        ovErr1 = testFirstPassError;
+        alpha1 = false;
+    }
     // 透明 PNG 不能进 RGB888 瓦片层：首遍一发现 alpha<255 就回落 #73 保透明路径。
     if (alpha1) {
         guard.removeOnExit();
@@ -550,6 +568,17 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
     if (overview1.isNull() && ovErr1 == QLatin1String("cancelled")) {
         guard.removeOnExit();
         if (err) *err = QStringLiteral("cancelled");
+        return false;
+    }
+    // 首遍非取消原因失败时 alpha 结论不可靠：RGBA 若继续走第二遍会 strip alpha，
+    // 以 alphaChecked=true 落成不透明瓦片。宁可回落整图，绝不误标。
+    if (facts.colorType == 6 && overview1.isNull()) {
+        guard.removeOnExit();
+        if (err) {
+            *err = ovErr1.isEmpty()
+                       ? QStringLiteral("overview-first-pass-failed")
+                       : QStringLiteral("overview-first-pass-failed: %1").arg(ovErr1);
+        }
         return false;
     }
     // 其它错误不直接失败：落回第二遍带 sink 路径保 A8（overview 缺失时降级跳过落盘）。
@@ -563,7 +592,7 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
     const QImage overview2 = RegionProvider::readOverview(path, QSize(2048, 2048),
                                                           &ovErr, &sink);
     if (overview2.isNull() && ovErr == QLatin1String("cancelled")) {
-        guard.removeOnExit();   // 取消：不留半成品（guard 先解锁再 remove）
+        guard.removeOnExit();   // 取消：不留半成品（guard 持锁删除后再解锁）
         if (err) *err = QStringLiteral("cancelled");
         return false;
     }

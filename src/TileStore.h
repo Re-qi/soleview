@@ -81,6 +81,10 @@ QString tilePath(const Key &key, int level, int tx, int ty);
 bool load(const Key &key, Manifest *out);
 bool writeManifest(const Key &key, const Manifest &m, QString *err = nullptr);
 
+// 命中判据：complete 且（非 RGBA 或已验 alpha）。busy 轮询与命中分支共用同一口径，
+// 避免把旧版本未验 alpha 的 RGBA 缓存当成就绪。
+bool manifestReadyForHit(const Manifest &m, int pngColorType);
+
 // A10②：给某一代打持久墓碑（原子写 .invalid）。墓碑存在时 load() 一律 miss，
 // 跨进程可见；即使随后删目录失败或建层锁占用，也不会再命中带毒 manifest。
 bool markInvalid(const Key &key, qint64 expectedBuiltAt, QString *err = nullptr);
@@ -88,7 +92,8 @@ bool clearInvalid(const Key &key);
 bool hasInvalidMarker(const Key &key);
 // 重建前把带墓碑的旧目录整体改名让位（原子）；无墓碑直接成功；改名失败返回 false。
 bool quarantineInvalid(const Key &key);
-// 旧代/RGBA 未验缓存重建前让位：目录存在则整体改名，避免旧 overview 冲突。
+// 旧代/RGBA 未验缓存重建前让位：目录存在则整体改名，成功后立即尝试回收改名的垃圾目录
+// （删不掉则忽略，留给后续 prune）。返回改名结果。
 bool quarantineStore(const Key &key);
 
 // 命中刷新 LRU：只更新 manifest.lastUsed，不动像素/字节/代次。后台调用。
@@ -122,6 +127,8 @@ int wipeAll(int *failedDirs = nullptr);
 void pruneTo(qint64 capBytes);    // 全局 LRU（按 lastUsed），仅延迟/后台调用
 int sweepOldVersions();           // 删 tiles/* 中目录名 != "v1" 的整目录，返回删除数
 int sweepLegacyOverview();        // 删 #74 遗留的 cache/overview 目录（启动后延迟调用）
+// 两项 sweep 只在默认真源 / setRootOverride 测试根上执行；SOLEVIEW_TILE_ROOT
+// 指向 env 根时一律跳过，避免启动清理误删 env 根的上级 overview 或兄弟目录。
 
 // 磁盘总量上限：2 GiB；可用盘 <10 GiB 时降为「可用空间 × 5%」（下限 200 MB）。
 // 纯函数，单测覆盖；pruneTo 在后台自行取磁盘可用空间后调用。

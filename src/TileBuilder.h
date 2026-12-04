@@ -40,6 +40,10 @@ qint64 perImageCapBytes(qint64 sourceBytes);
 // 仅供测试：把单图上限强制压到指定值（0 = 恢复按源文件计算）。不进 UI/配置。
 void setTestPerImageCapBytes(qint64 capBytes);
 
+// 仅供测试：让首遍 overview 解码确定性失败（空串恢复默认）。用于验证
+// 「首遍非取消失败的 RGBA 不得继续 strip alpha 落成不透明瓦片」。不进 UI/配置。
+void setTestFirstPassError(const QString &error);
+
 // 超限截断：按数值顺序从末尾丢 L0 行目录，更新 manifest 的 l0Complete / rowsDoneL0 / bytes。
 // build() 内部调用；单测用合成目录直接覆盖 >100 行的字典序陷阱。
 bool enforceImageCap(const TileStore::Key &key, qint64 capBytes,
