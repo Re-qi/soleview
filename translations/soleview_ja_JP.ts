@@ -334,7 +334,11 @@
             <source>打开…</source>
             <translation>開く…</translation>
         </message>
-    </context>
+            <message>
+            <source>打印预览…</source>
+            <translation>印刷プレビュー…</translation>
+        </message>
+</context>
         <context>
         <name>BatchConvertDialog</name>
         <message>
@@ -2068,7 +2072,11 @@
             <source>设置</source>
             <translation>設定</translation>
         </message>
-    </context>
+            <message>
+            <source>打印预览…</source>
+            <translation>印刷プレビュー…</translation>
+        </message>
+</context>
         <context>
         <name>MetadataPanel</name>
         <message>
@@ -5135,6 +5143,89 @@ https://github.com/xdsT2/soleview</translation>
         <message>
             <source>图片超出可解码尺寸</source>
             <translation>画像がデコード可能なサイズを超えています</translation>
+        </message>
+    </context>
+    <context>
+        <name>PrintPreviewDialog</name>
+        <message>
+            <source>打印预览</source>
+            <translation>印刷プレビュー</translation>
+        </message>
+        <message>
+            <source>自动（按图像）</source>
+            <translation>自動（画像に合わせる）</translation>
+        </message>
+        <message>
+            <source>纵向</source>
+            <translation>縦</translation>
+        </message>
+        <message>
+            <source>横向</source>
+            <translation>横</translation>
+        </message>
+        <message>
+            <source>适应页面</source>
+            <translation>ページに合わせる</translation>
+        </message>
+        <message>
+            <source>1:1 实际尺寸</source>
+            <translation>1:1 実寸</translation>
+        </message>
+        <message>
+            <source>纸张方向</source>
+            <translation>用紙の向き</translation>
+        </message>
+        <message>
+            <source>打印模式</source>
+            <translation>印刷モード</translation>
+        </message>
+        <message>
+            <source>页边距</source>
+            <translation>余白</translation>
+        </message>
+        <message>
+            <source>左</source>
+            <translation>左</translation>
+        </message>
+        <message>
+            <source>上</source>
+            <translation>上</translation>
+        </message>
+        <message>
+            <source>右</source>
+            <translation>右</translation>
+        </message>
+        <message>
+            <source>下</source>
+            <translation>下</translation>
+        </message>
+        <message>
+            <source>图像 %1 × %2 像素 · 实际尺寸 %3 × %4 mm · %5 dpi</source>
+            <translation>画像 %1 × %2 ピクセル · 実寸 %3 × %4 mm · %5 dpi</translation>
+        </message>
+        <message>
+            <source>未找到 EXIF DPI，按 96 dpi 估算（@96）</source>
+            <translation>EXIF DPI がありません。96 dpi で推定します（@96）</translation>
+        </message>
+        <message>
+            <source>DPI 来自 EXIF</source>
+            <translation>EXIF の DPI</translation>
+        </message>
+        <message>
+            <source>页边距已按打印机硬边距下限钳制</source>
+            <translation>余白はプリンターのハード限界まで調整されました</translation>
+        </message>
+        <message>
+            <source>1:1 超出可打印区，已按页边距裁切（未缩小）</source>
+            <translation>1:1 が印刷可能領域を超えるため、余白で切り抜きます（縮小しません）</translation>
+        </message>
+        <message>
+            <source>打印…</source>
+            <translation>印刷…</translation>
+        </message>
+        <message>
+            <source>关闭</source>
+            <translation>閉じる</translation>
         </message>
     </context>
 </TS>

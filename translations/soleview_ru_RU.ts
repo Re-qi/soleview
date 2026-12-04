@@ -334,7 +334,11 @@
             <source>打开…</source>
             <translation>Открыть…</translation>
         </message>
-    </context>
+            <message>
+            <source>打印预览…</source>
+            <translation>Предпросмотр печати…</translation>
+        </message>
+</context>
         <context>
         <name>BatchConvertDialog</name>
         <message>
@@ -2068,7 +2072,11 @@
             <source>设置</source>
             <translation>Опции</translation>
         </message>
-    </context>
+            <message>
+            <source>打印预览…</source>
+            <translation>Предпросмотр печати…</translation>
+        </message>
+</context>
         <context>
         <name>MetadataPanel</name>
         <message>
@@ -5135,6 +5143,89 @@ https://github.com/xdsT2/soleview</translation>
         <message>
             <source>图片超出可解码尺寸</source>
             <translation>Изображение превышает допустимый размер декодирования</translation>
+        </message>
+    </context>
+    <context>
+        <name>PrintPreviewDialog</name>
+        <message>
+            <source>打印预览</source>
+            <translation>Предпросмотр печати</translation>
+        </message>
+        <message>
+            <source>自动（按图像）</source>
+            <translation>Авто (по изображению)</translation>
+        </message>
+        <message>
+            <source>纵向</source>
+            <translation>Книжная</translation>
+        </message>
+        <message>
+            <source>横向</source>
+            <translation>Альбомная</translation>
+        </message>
+        <message>
+            <source>适应页面</source>
+            <translation>Вписать в страницу</translation>
+        </message>
+        <message>
+            <source>1:1 实际尺寸</source>
+            <translation>1:1 реальный размер</translation>
+        </message>
+        <message>
+            <source>纸张方向</source>
+            <translation>Ориентация бумаги</translation>
+        </message>
+        <message>
+            <source>打印模式</source>
+            <translation>Режим печати</translation>
+        </message>
+        <message>
+            <source>页边距</source>
+            <translation>Поля</translation>
+        </message>
+        <message>
+            <source>左</source>
+            <translation>Слева</translation>
+        </message>
+        <message>
+            <source>上</source>
+            <translation>Сверху</translation>
+        </message>
+        <message>
+            <source>右</source>
+            <translation>Справа</translation>
+        </message>
+        <message>
+            <source>下</source>
+            <translation>Снизу</translation>
+        </message>
+        <message>
+            <source>图像 %1 × %2 像素 · 实际尺寸 %3 × %4 mm · %5 dpi</source>
+            <translation>Изображение %1 × %2 пикс. · реальный размер %3 × %4 мм · %5 dpi</translation>
+        </message>
+        <message>
+            <source>未找到 EXIF DPI，按 96 dpi 估算（@96）</source>
+            <translation>EXIF DPI не найден, оценка 96 dpi (@96)</translation>
+        </message>
+        <message>
+            <source>DPI 来自 EXIF</source>
+            <translation>DPI из EXIF</translation>
+        </message>
+        <message>
+            <source>页边距已按打印机硬边距下限钳制</source>
+            <translation>Поля ограничены аппаратными полями принтера</translation>
+        </message>
+        <message>
+            <source>1:1 超出可打印区，已按页边距裁切（未缩小）</source>
+            <translation>1:1 выходит за печатную область, обрезано по полям (без уменьшения)</translation>
+        </message>
+        <message>
+            <source>打印…</source>
+            <translation>Печать…</translation>
+        </message>
+        <message>
+            <source>关闭</source>
+            <translation>Закрыть</translation>
         </message>
     </context>
 </TS>

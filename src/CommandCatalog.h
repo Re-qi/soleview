@@ -39,6 +39,7 @@ inline constexpr const char *FileOpen            = "CMD_FILE_OPEN";
 inline constexpr const char *FileOpenFolder      = "CMD_FILE_OPEN_FOLDER";
 inline constexpr const char *FileSaveAs          = "CMD_FILE_SAVE_AS";
 inline constexpr const char *FilePrint           = "CMD_FILE_PRINT";
+inline constexpr const char *FilePrintPreview    = "CMD_FILE_PRINT_PREVIEW";
 inline constexpr const char *FileBatchConvert    = "CMD_FILE_BATCH_CONVERT";
 inline constexpr const char *FileClose           = "CMD_FILE_CLOSE";
 inline constexpr const char *FileQuit            = "CMD_FILE_QUIT";
@@ -187,6 +188,8 @@ inline const Entry kEntries[] = {
       QT_TRANSLATE_NOOP("MainWindow", "另存为…(&S)"),            "Ctrl+Shift+S",  false, false },
     { Cmd::FilePrint,          GroupFile,      "",           "",    "MainWindow",
       QT_TRANSLATE_NOOP("MainWindow", "打印"),                   "Ctrl+P",        false, false },
+    { Cmd::FilePrintPreview,   GroupFile,      "",           "",    "MainWindow",
+      QT_TRANSLATE_NOOP("MainWindow", "打印预览…"),              "Ctrl+Shift+P",  false, false },
     { Cmd::FileBatchConvert,   GroupFile,      "",           "",    "MainWindow",
       QT_TRANSLATE_NOOP("MainWindow", "批量转换(&B)"),           "Ctrl+T",        false, false },
     { Cmd::FileClose,          GroupFile,      "",           "close", "MainWindow",
