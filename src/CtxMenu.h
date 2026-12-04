@@ -35,19 +35,29 @@ public:
     static constexpr const char *kDangerProp   = "appmenu.danger";   // 危险行
     static constexpr const char *kRadioProp    = "appmenu.radio";    // 单选（实心圆点）
     static constexpr const char *kLockProp     = "appmenu.lock";     // 标签后画固定锁（设置…）
+    static constexpr const char *kQuickLabelProp = "appmenu.quicklabel"; // 快捷区短标签
+    static constexpr const char *kIdProp       = "appmenu.id";       // MenuCatalog id（探针按 id 寻址）
 
     // 顶层最小宽 256 / 子菜单最小宽 238（规格）；更宽按最长标签+快捷键列扩。
     void setMinWidth(int w);
 
-    // —— 顶部快捷区（解冻增量 2026-11-14）——
-    // 与正文共用同一批 QAction 实例（快捷键/可用/勾选/回调全部同步，本类只
-    // 提供图标按钮入口，不复制行为实现）。非空时在本菜单顶部保留 44px 布局
-    // 空间（按钮区 2+32+5=39px + 1px 分隔 + 4px 间距），并自管悬停/按下/
-    // 键盘焦点/触发/Tooltip；全部隐藏时不调用本函数，整行与下方分隔一并省略。
+    // —— 顶部快捷区（解冻增量 2026-11-14；#70 2026-12-04 放大到 6 格）——
+    // 快捷区使用独立 QAction（不与正文共用实例），按钮带 16→20px 线性图标 + 12px
+    // 短标签，横向等分铺满菜单宽度。非空时在本菜单顶部保留 64px 布局空间
+    // （按钮区 59px + 1px 分隔 + 4px 间距），并自管悬停/按下/键盘焦点/触发/Tooltip；
+    // 全部隐藏时不调用本函数，整行与下方分隔一并省略。
     void setQuickActions(const QList<QAction *> &acts);
     bool hasQuickArea() const { return !m_quick.isEmpty(); }
     // 探针支持：把键盘焦点放到快捷区第 idx 个可用按钮（-1 清除）。
-    void setQuickFocus(int idx) { m_quickFocus = idx; }
+    // 同时切到键盘导航态，让 2px 焦点环与正文的键盘聚焦口径一致。
+    void setQuickFocus(int idx)
+    {
+        m_quickFocus = idx;
+        m_keyboardNavigation = idx >= 0;
+    }
+    // 探针支持：直接指定快捷区悬停格（-1 交回真实光标位置），
+    // 避免高 DPI 下 QCursor::setPos 与逻辑坐标换算导致截图取不到悬停态。
+    void setQuickHover(int idx) { m_quickHover = idx; update(); }
     // 探针支持：快捷区按钮矩形（菜单坐标）与绑定动作。
     QRect quickButtonRect(int idx) const;
     QList<QAction *> quickActions() const { return m_quick; }
@@ -67,16 +77,17 @@ protected:
 
 private:
     QString displayLabel(const QAction *action) const;
+    QString displayQuickLabel(const QAction *action) const;
     QString displayShortcut(const QAction *action) const;
     bool hasShortcutColumn(const QList<QAction *> &actions) const;
     // 与 paintEvent 同口径复算行内列宽预算；返回需要提示的完整文本，未截断返回空串。
     QString actionToolTip(const QAction *action, const QRect &row,
                           bool shortcutCol, bool arrowCol,
                           const QFontMetrics &fmL, const QFontMetrics &fmS) const;
-    // 快捷区几何：按钮矩形（删除前短分隔占位）、短分隔 x、下方分隔线 y。
+    // 快捷区几何：按钮矩形（6 格等分铺满正文行宽）、下方分隔线 y。
     // 锚点取首条正文行的 actionGeometry（QSS padding 不进 contentsMargins，
     // 以正文行布局为唯一真源，保证绘制/命中/正文三者严格一致）。
-    void quickGeometry(QVector<QRect> *buttons, int *sepX, int *sepBelowY) const;
+    void quickGeometry(QVector<QRect> *buttons, int *sepBelowY) const;
     int quickBodyTop() const;
     int quickIndexAt(const QPoint &pos) const;
 
