@@ -24,6 +24,10 @@ public:
         QList<RawJpgGroup::Entry> entries;   // 与 files 等长的组表（与显示模式无关）
         int anchor = -1;     // filePath 在 files 中的位置；-1 = 不在清单
         bool found = false;  // 文件本身存在
+        // #53：目录本身是否可达。网络盘掉线时 files 也会是空的，靠这个字段区分
+        // 「空目录」与「目录不可达」，调用方据此决定是否停监视/给网络错误，
+        // 不必在 GUI 线程再 QDir::exists 一次（那次 stat 在死链上会卡几十秒）。
+        bool dirExists = false;
         qint64 scanMs = 0;   // 扫描+排序+过滤的工作线程耗时（取证用）
         // 压缩包虚拟目录专用（普通目录索引恒为 0 / 空）：
         int archiveStatus = 0;    // IArchive::Status，0 = 正常打开

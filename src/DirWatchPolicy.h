@@ -1,0 +1,60 @@
+#pragma once
+
+#include <QString>
+#include <QtGlobal>
+
+#include "PathNormalize.h"
+
+// #53：目录监视的纯逻辑决策（header-only，零 I/O、零 QObject）。
+//
+// QFileSystemWatcher::addPath 在不可达的 SMB 路径上会阻塞调用线程数十秒。所以：
+//   * 本地盘继续沿用 DirectoryLoader 的 GUI 线程 watcher（本地 stat 快，行为不变）；
+//   * 网络盘把挂载投到 UncDirectoryWatcher 的独立线程（阻塞只发生在那条线程）；
+//   * 后台索引说目录不可达时干脆不挂（与原来的静默降级一致）。
+//
+// 这里把「挂不挂 / 在哪挂 / 哪个结果该丢」收敛成纯函数，单测不需要真实 SMB
+// 也能确定性覆盖首次挂载策略与代次取消。
+namespace DirWatchPolicy {
+
+// 首次目录监视的落点。
+enum class InitialWatch {
+    Skip,          // 目录为空，或后台扫描证明不可达：不挂
+    LocalDirect,   // 本地盘：GUI 线程直挂（沿用既有 DirectoryLoader）
+    UncAsync,      // 网络盘：投到独立监视线程，GUI 线程绝不碰 addPath
+};
+
+// 后台索引回来后决定首次挂载方式。dirReachable 取 Index::dirExists（后台 stat 结果），
+// 调用方不得在 GUI 线程为这个判断再问一次网络。
+inline InitialWatch initialWatch(const QString &dirPath, bool dirReachable)
+{
+    if (dirPath.isEmpty() || !dirReachable) {
+        return InitialWatch::Skip;
+    }
+    return PathNormalize::isUncPath(dirPath) ? InitialWatch::UncAsync
+                                             : InitialWatch::LocalDirect;
+}
+
+// 监视线程处理「挂载/停止」任务时的代次准入：只接受比已处理更新的代次。
+// 用户已切到别的目录时，排队中更旧的任务直接丢弃、不碰网络。
+inline bool acceptTask(quint64 taskToken, quint64 lastHandledToken)
+{
+    return taskToken > lastHandledToken;
+}
+
+// GUI 侧回收挂载结果：只认最新代次（旧代次的结果静默丢弃）。
+inline bool acceptResult(quint64 taskToken, quint64 currentToken)
+{
+    return taskToken == currentToken;
+}
+
+// GUI 侧回收目录事件：窗口没在关、确实挂着目录、且事件目录与当前监视目录同源。
+// 切图/切目录/关窗后到达的旧事件一律丢弃，绝不触发一次无关重扫。
+inline bool acceptChangeEvent(const QString &eventDir, const QString &activeDir, bool closing)
+{
+    if (closing || activeDir.isEmpty() || eventDir.isEmpty()) {
+        return false;
+    }
+    return PathNormalize::samePath(eventDir, activeDir);
+}
+
+}   // namespace DirWatchPolicy

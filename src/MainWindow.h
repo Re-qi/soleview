@@ -36,6 +36,7 @@ class ITileSource;
 namespace RegionProvider { struct PngFacts; }
 namespace TileStore { struct Key; struct Manifest; }
 class DirectoryLoader;
+class UncDirectoryWatcher;
 class SettingsDialog;
 class MetadataPanel;
 class LayerPanel;
@@ -357,6 +358,14 @@ private:
     // preempt=true：显式跳转的抢占式加载（允许不等旧任务解完就启动新目标）；
     // 顺序翻页保持默认 false —— FIFO 逐张上屏，连按体感不变。
     void loadAsync(const QString &path, bool preempt = false);
+    // #53：UNC 打开的两个半段。startNetworkOpen 只投递后台探测（存在性 / 长名归一
+    // / 父目录可达性），GUI 线程不碰网络；探测回来且代次仍是最新时才走
+    // continueOpenFile（原来的同步打开主体）。本地路径直接走 continueOpenFile。
+    void startNetworkOpen(const QString &path, bool transient);
+    void continueOpenFile(const QString &canonical, bool transient);
+    // #53：所有「打开意图」的唯一失效入口。本地图、压缩包、网络图、会话恢复都先
+    // 走它——否则慢 UNC A 的探测结果会盖掉随后打开的 B（含压缩包），还会写最近记录。
+    void invalidatePendingOpen();
     // 空闲预读：翻页停手 300ms 且解码队列空了，向当前页前后各预读 1 张
     void preloadNeighbors();
     // 预读的实际执行段（不含开关判断）：设置页把「缓存下一张」当场打开时立即调一次，
@@ -366,6 +375,17 @@ private:
     // 防抖后的目录事件 → 后台重扫；同一时刻只跑一个扫描，期间新事件置脏补跑。
     // 回调（onWatchedDirectoryChanged）里不扫描、不解码。
     void onWatchedDirectoryChanged();
+    // #53：当前生效的监视目录。本地盘用 DirectoryLoader（GUI 线程 watcher），
+    // 网络盘用 UncDirectoryWatcher（独立线程）；两者最多只有一个非空。
+    QString activeWatchedDirectory() const;
+    // #53：网络目录的首次挂载——只投递到监视线程，GUI 线程不碰 addPath。
+    void startUncDirectoryWatch(const QString &dirPath);
+    // #53：撤销网络目录监视，并把在飞/迟到的挂载结果与事件全部作废。
+    void stopUncDirectoryWatch();
+    // #53：同时停掉本地与网络两路监视（目录消失/切到包时用）。
+    void stopDirectoryWatching();
+    void onUncWatchFinished(const QString &dirPath, quint64 token, bool ok);
+    void onUncDirectoryEvent(const QString &dirPath);
     // 启动时清理粘贴/拖放遗留的临时 PNG：只在各自临时目录内、按数量+年龄双阈值，
     // 先落清单到日志再删，跳过当前正在显示的那张；越出目录一律不碰。
     void cleanupTempClipDirs();
@@ -759,9 +779,23 @@ private:
     // 大文件夹首图响应：目录索引后台化后的代次令牌。每次 openFile 自增，
     // 旧索引/旧首图结果回来时发现 token 不匹配就丢弃，绝不覆盖当前画面与导航。
     quint64 m_openGeneration = 0;
+    // #53：UNC 打开的异步探测令牌。每次 openFile 自增，旧探测回来发现不匹配就丢弃，
+    // 保证「慢网络结果」绝不覆盖用户随后打开的本地图（也不弹错、不写最近记录）。
+    // #53：UNC 打开的异步探测代次。GUI 与探测线程共读一个原子值：换打开意图即自增，
+    // 排队中还没开始的探测在 worker 里先比代次，过期直接返回、不碰网络。
+    std::shared_ptr<std::atomic<quint64>> m_netOpenSeq =
+        std::make_shared<std::atomic<quint64>>(0);
+    QString m_netOpenPath;
     // 翻图计时探针的输入模式（load/next/prev/…）：只用于 FlipProbe 的 CSV 标注，
     // 不参与任何业务判断。burst 冒烟命令设置，序列结束后复位。
     QString m_flipMode = QStringLiteral("load");
+    // #53：网络目录的异步监视。挂载在 UncDirectoryWatcher 的独立线程里做，
+    // m_uncWatchDir 只在结果回到 GUI 线程、代次匹配后写入；m_uncWatchToken
+    // 每次 watch/stop 自增，旧结果与旧事件据此丢弃。
+    UncDirectoryWatcher *m_uncWatch = nullptr;
+    QString m_uncWatchDir;
+    quint64 m_uncWatchToken = 0;
+    QTimer *m_uncWatchDebounce = nullptr;
     // 最近一次解码失败的原因（QImageReader::errorString + 当时支持的格式列表）。
     // --smoke loadreport 会把它落到 Temp/load-report.txt：加载失败不能只剩一张空白
     // 画布，验收时必须能读出「为什么失败」。

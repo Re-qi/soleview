@@ -1,6 +1,9 @@
 #pragma once
 
 #include <QDateTime>
+
+#include <atomic>
+#include <memory>
 #include <QHash>
 #include <QImage>
 #include <QList>
@@ -11,6 +14,7 @@
 
 #include "UiStyle.h"   // hud:: 材质令牌用于成员默认值
 #include "ImagePerf.h"
+#include "FileMetaProbe.h"
 
 class QCheckBox;
 class QGridLayout;
@@ -58,6 +62,10 @@ public:
     // 与信息浮层同源的键值文本（多行，组间空行）；供「复制 EXIF 数据」使用，
     // 口径与浮层「复制参数」按钮完全一致，不另搞一套字段。
     QString copyText();
+
+    // #53：内容代次失效（目录监视事件 / 外部覆盖）。丢掉已缓存的元数据并推进代次，
+    // 浮层可见时立刻按新代次重建（后台重取）；在飞的旧代次结果回来会被丢弃。
+    void invalidateFileMeta();
 
     // 「用小字体显示 EXIF / 文件信息」：键值行 12px ↔ 10px。切换后按最近一次
     // showImage 的入参重建 grid，宽度与折行随之更新。
@@ -196,4 +204,21 @@ private:
     QSize m_lastDeclaredSize;   // S3a 巨图：垫底总览不是原图，尺寸由调用方声明
     qint64 m_lastKnownBytes = -1;          // 包内条目的字节数（-1 = 无注入）
     QDateTime m_lastKnownModified;
+
+    // #53：信息浮层的文件元数据（大小 / 修改时间 / DPI / EXIF）要 2 次 stat + 3 次
+    // 文件读。本地盘仍在 GUI 线程同步取（行为与耗时不变）；UNC 路径改到独立网络池
+    // 后台取，先按「未知」出基础行，结果回来再重建。缓存按「内容代次」失效：每次
+    // 新的 showImage 或目录监视事件都会推进代次，旧代次的结果一律丢弃。
+    void requestFileMeta(const QString &path);
+    void applyFileMeta(const QString &path, quint64 gen, const FileMeta &meta);
+
+    QString m_metaPath;        // m_meta 对应的 UNC 路径（本地路径不走缓存）
+    FileMeta m_meta;
+    quint64 m_metaGenAtFetch = 0;   // m_meta 是哪个代次取回的
+    QString m_metaFetchPath;        // 在飞请求的路径
+    quint64 m_metaFetchGen = 0;     // 在飞请求的代次（同路径但代次过期要重投）
+    // 内容代次：GUI 与网络池共读。换图 / 目录事件 / 手动失效都自增；排队任务在
+    // worker 开头先比代次，过期直接返回、不碰网络。
+    std::shared_ptr<std::atomic<quint64>> m_metaGen =
+        std::make_shared<std::atomic<quint64>>(0);
 };

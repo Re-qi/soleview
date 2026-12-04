@@ -69,4 +69,22 @@ bool samePath(const QString &a, const QString &b)
     return pathKey(a) == pathKey(b);
 }
 
+bool isUncPath(const QString &path)
+{
+    // 只认 "//server" / "\\\\server" 两种前缀；"///x" 这种畸形串与 "//?/C:/x"
+    // 设备前缀不算网络共享（后者不是 SMB，误判会让调用方白白跳过后面的检查）。
+    if (path.size() < 3) {
+        return false;
+    }
+    const QChar a = path.at(0);
+    const QChar b = path.at(1);
+    const bool twoSlashes = (a == QLatin1Char('/') && b == QLatin1Char('/'))
+                            || (a == QLatin1Char('\\') && b == QLatin1Char('\\'));
+    if (!twoSlashes) {
+        return false;
+    }
+    const QChar c = path.at(2);
+    return c != QLatin1Char('/') && c != QLatin1Char('\\') && c != QLatin1Char('?');
+}
+
 }   // namespace PathNormalize

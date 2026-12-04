@@ -180,7 +180,9 @@ bool DirectoryLoader::watchDirectory(const QString &dirPath)
     }
     stopWatching();
     // 目录不存在（被拔掉的 U 盘、已断开的网络盘）：静默不监视。
-    if (abs.isEmpty() || !QDir(abs).exists()) {
+    // #53：网络目录的 exists() 在 GUI 线程会卡 SMB 超时；网络目录的挂载前提由
+    // 调用方在后台确认，这里不再预检（addPath 失败照样静默降级）。
+    if (abs.isEmpty() || (!PathNormalize::isUncPath(abs) && !QDir(abs).exists())) {
         return false;
     }
     m_watchDir = abs;
@@ -211,13 +213,21 @@ void DirectoryLoader::flushWatchEvent()
         return;
     }
     // 目录本身消失（删除/改名/拔盘）：停止监视，列表与画面维持现状。
-    if (!QDir(m_watchDir).exists()) {
+    // #53：网络目录的 exists() 在掉线时会卡 SMB 超时，不能在 GUI 线程问；
+    // 这里只对本地路径做这个判断，网络目录交给后台重扫结果（Index::dirExists）。
+    if (!PathNormalize::isUncPath(m_watchDir) && !QDir(m_watchDir).exists()) {
         stopWatching();
         return;
     }
     // Qt 在目录暂时不可达后可能自行摘除路径；目录还在就补挂，
     // 保证「同名文件被删后又保存回来」仍能收到下一次事件。
+    // #53：网络目录不在这里重挂——addPath 是 GUI 线程的 SMB 调用，掉线时正好卡住；
+    // 网络监视若被系统摘掉就停下，等下一次打开（后台确认可达后）再挂。
     if (!m_watcher->directories().contains(m_watchDir)) {
+        if (PathNormalize::isUncPath(m_watchDir)) {
+            stopWatching();
+            return;
+        }
         m_watching = m_watcher->addPath(m_watchDir);
         if (!m_watching) {
             m_watchDir.clear();
@@ -324,7 +334,8 @@ DirectoryLoader::Index DirectoryLoader::buildIndexDir(const QString &dirPath,
     const QFileInfo anchorInfo(PathNormalize::toLongPath(anchorPath));
     out.found = !anchorPath.isEmpty() && anchorInfo.exists();
     const QDir dir(dirPath);
-    if (!dir.exists()) {
+    out.dirExists = dir.exists();
+    if (!out.dirExists) {
         return out;
     }
     QElapsedTimer scanClock;

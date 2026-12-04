@@ -167,6 +167,13 @@ add_executable(soleview WIN32
     # #67 性能页：把 PerfProbe 阶段时间戳收成 HUD 可直接消费的纯逻辑快照。
     src/ImagePerf.cpp
     src/ImagePerf.h
+    src/FileMetaProbe.cpp
+    src/FileMetaProbe.h
+    src/NetworkIo.cpp
+    src/NetworkIo.h
+    src/DirWatchPolicy.h
+    src/UncDirectoryWatcher.cpp
+    src/UncDirectoryWatcher.h
     src/HudShell.cpp
     src/HudShell.h
     src/ExifParser.h
@@ -1003,6 +1010,47 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME shortpath.pure COMMAND soleview-shortpath-test)
     soleview_enable_rar(soleview-shortpath-test)
+
+    # #53：信息浮层的文件元数据读取（大小/时间/DPI/EXIF）。本地路径走它同步取，
+    # UNC 路径把同一个 read() 投到后台——口径只有一份，这里用真文件钉住字段。
+    add_executable(soleview-filemeta-test
+        tests/unit/file_meta_probe_test.cpp
+        src/FileMetaProbe.cpp
+        src/ExifParser.cpp)
+    target_include_directories(soleview-filemeta-test PRIVATE src)
+    target_link_libraries(soleview-filemeta-test PRIVATE Qt6::Core Qt6::Gui)
+    add_test(NAME filemeta.pure COMMAND soleview-filemeta-test)
+    soleview_reset_integrity_label(soleview-filemeta-test)
+
+    # #53：解码失败「无类别」兜底——UNC 不得凭路径推出网络错误，也不得再 open 探测。
+    add_executable(soleview-load-error-test
+        tests/unit/load_error_test.cpp
+        src/PathNormalize.cpp)
+    target_include_directories(soleview-load-error-test PRIVATE src)
+    target_link_libraries(soleview-load-error-test PRIVATE Qt6::Core)
+    add_test(NAME load-error.pure COMMAND soleview-load-error-test)
+    soleview_reset_integrity_label(soleview-load-error-test)
+
+    # #53：目录监视策略纯逻辑——首次挂载落点（本地直挂 / 网络异步 / 跳过）、
+    # 代次准入与目录事件准入。零 I/O，不需要真实局域网。
+    add_executable(soleview-dir-watch-test
+        tests/unit/dir_watch_policy_test.cpp
+        src/PathNormalize.cpp)
+    target_include_directories(soleview-dir-watch-test PRIVATE src)
+    target_link_libraries(soleview-dir-watch-test PRIVATE Qt6::Core)
+    add_test(NAME dir-watch.pure COMMAND soleview-dir-watch-test)
+    soleview_reset_integrity_label(soleview-dir-watch-test)
+
+    # #53：UNC 目录监视的线程契约——挂载在独立线程完成、结果队列回投、
+    # 旧代次结果与撤销后的事件一律丢弃。用本地临时目录，不依赖 SMB。
+    add_executable(soleview-unc-watch-test
+        tests/unit/unc_watch_test.cpp
+        src/UncDirectoryWatcher.cpp
+        src/PathNormalize.cpp)
+    target_include_directories(soleview-unc-watch-test PRIVATE src)
+    target_link_libraries(soleview-unc-watch-test PRIVATE Qt6::Core)
+    add_test(NAME unc-watch.async COMMAND soleview-unc-watch-test)
+    soleview_reset_integrity_label(soleview-unc-watch-test)
 
     # BUG-20261129-01：HEIC/AVIF 的 ICC 回填 + HEIF 路径识别（后缀与 ftyp 头）。
     # 样本是 64×64 的 Display P3 HEIC/AVIF（tests/fixtures/heif），只有几 KB。
