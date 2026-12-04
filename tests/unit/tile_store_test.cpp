@@ -191,6 +191,29 @@ int main()
         CHECK(QDir(base + QStringLiteral("/v1")).exists());
     }
 
+    // 9. wipeAll：删掉全部 store 目录，rootDir 自身和 .locks 保留（A11）。
+    {
+        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/wipeall"));
+        const QString root = TileStore::rootDir();
+        const auto w1 = makeKey(QStringLiteral("D:/x/wipe-a.png"), 700, 70);
+        const auto w2 = makeKey(QStringLiteral("D:/x/wipe-b.png"), 701, 71);
+        for (auto *pair : {&w1, &w2}) {
+            TileStore::Manifest m;
+            m.key = *pair;
+            m.source = QSize(256, 256);
+            CHECK(TileStore::writeManifest(*pair, m));
+            CHECK(TileStore::writeTile(*pair, 0, 0, 0, solid(256, 256, 1, 2, 3)));
+        }
+        CHECK(QDir().mkpath(TileStore::locksDir()));   // 空锁目录，字节统计为 0
+        CHECK(TileStore::totalBytes() > 0);
+
+        const int removed = TileStore::wipeAll();
+        CHECK(removed == 2);
+        CHECK(TileStore::totalBytes() == 0);
+        CHECK(QDir(root).exists());
+        CHECK(QDir(TileStore::locksDir()).exists());
+    }
+
     // P1-5：remove() 返回真实删除结果，失败时带原因。
     {
         TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/p1-remove"));

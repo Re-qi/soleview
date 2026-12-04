@@ -83,6 +83,9 @@ qint64 dirBytes(const Key &key);
 // 递归删除单图缓存目录；失败时 err 写原因。err 可空，兼容旧的忽略返回值调用。
 bool remove(const Key &key, QString *err = nullptr);
 qint64 totalBytes();              // 遍历 rootDir()，仅延迟/后台调用
+// 删除 rootDir() 下全部单图 store 目录（保留 rootDir() 自身与 .locks），
+// 返回成功删除的目录数；失败只跳过，不抛异常。仅用户点「清除缓存」时调用。
+int wipeAll();
 void pruneTo(qint64 capBytes);    // 全局 LRU（按 lastUsed），仅延迟/后台调用
 int sweepOldVersions();           // 删 tiles/* 中目录名 != "v1" 的整目录，返回删除数
 

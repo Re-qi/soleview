@@ -371,6 +371,27 @@ qint64 totalBytes()
     return dirBytesRecursive(rootDir());
 }
 
+int wipeAll()
+{
+    const QDir root(rootDir());
+    if (!root.exists()) {
+        return 0;
+    }
+    int removed = 0;
+    const QFileInfoList subs = root.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
+    for (const QFileInfo &fi : subs) {
+        // 锁目录不是单图缓存：保留，避免正在建层的跨进程锁失效（A11 只清瓦片）。
+        if (fi.fileName() == QLatin1String(".locks")) {
+            continue;
+        }
+        // removeRecursively 失败只跳过，不抛异常；其余目录继续清。
+        if (QDir(fi.absoluteFilePath()).removeRecursively()) {
+            ++removed;
+        }
+    }
+    return removed;
+}
+
 void pruneTo(qint64 capBytes)
 {
     if (capBytes <= 0) {
