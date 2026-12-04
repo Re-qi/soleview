@@ -2076,6 +2076,14 @@
             <source>打印预览…</source>
             <translation>Print Preview…</translation>
         </message>
+        <message>
+            <source>测速中…</source>
+            <translation>Measuring…</translation>
+        </message>
+        <message>
+            <source>重新测速</source>
+            <translation>Re-measure</translation>
+        </message>
 </context>
         <context>
         <name>MetadataPanel</name>
@@ -2267,7 +2275,179 @@
             <source>EXIF</source>
             <translation>EXIF</translation>
         </message>
-    </context>
+            <message>
+            <source>性能</source>
+            <translation>Performance</translation>
+        </message>
+        <message>
+            <source>性能检测</source>
+            <translation>Performance monitoring</translation>
+        </message>
+        <message>
+            <source>清理缓存</source>
+            <translation>Clear cache</translation>
+        </message>
+        <message>
+            <source>重新测速</source>
+            <translation>Re-measure</translation>
+        </message>
+        <message>
+            <source>清空主帧缓存（当前画面保留，可重新解码恢复）</source>
+            <translation>Clear the primary frame cache (current view stays; decoded again on demand)</translation>
+        </message>
+        <message>
+            <source>绕过缓存重新解码本图并刷新耗时明细</source>
+            <translation>Decode this image again, bypassing the cache, and refresh timings</translation>
+        </message>
+        <message>
+            <source>概览</source>
+            <translation>Overview</translation>
+        </message>
+        <message>
+            <source>总耗时</source>
+            <translation>Total time</translation>
+        </message>
+        <message>
+            <source>加载路径</source>
+            <translation>Load path</translation>
+        </message>
+        <message>
+            <source>缓存状态</source>
+            <translation>Cache status</translation>
+        </message>
+        <message>
+            <source>链路耗时</source>
+            <translation>Pipeline timing</translation>
+        </message>
+        <message>
+            <source>信息探测</source>
+            <translation>Info probe</translation>
+        </message>
+        <message>
+            <source>首帧预览</source>
+            <translation>First preview</translation>
+        </message>
+        <message>
+            <source>图像解码</source>
+            <translation>Image decode</translation>
+        </message>
+        <message>
+            <source>色彩转换</source>
+            <translation>Color conversion</translation>
+        </message>
+        <message>
+            <source>渲染上屏</source>
+            <translation>Render to screen</translation>
+        </message>
+        <message>
+            <source>资源占用</source>
+            <translation>Resource usage</translation>
+        </message>
+        <message>
+            <source>像素缓冲</source>
+            <translation>Pixel buffer</translation>
+        </message>
+        <message>
+            <source>加载峰值</source>
+            <translation>Load peak</translation>
+        </message>
+        <message>
+            <source>进程占用</source>
+            <translation>Process memory</translation>
+        </message>
+        <message>
+            <source>CPU 占用</source>
+            <translation>CPU usage</translation>
+        </message>
+        <message>
+            <source>主缓存命中</source>
+            <translation>Primary cache hit</translation>
+        </message>
+        <message>
+            <source>常规解码</source>
+            <translation>Standard decode</translation>
+        </message>
+        <message>
+            <source>RAW 解码</source>
+            <translation>RAW decode</translation>
+        </message>
+        <message>
+            <source>HEIF 解码</source>
+            <translation>HEIF decode</translation>
+        </message>
+        <message>
+            <source>PSD 合成预览</source>
+            <translation>PSD composite preview</translation>
+        </message>
+        <message>
+            <source>SVG 栅格化</source>
+            <translation>SVG rasterization</translation>
+        </message>
+        <message>
+            <source>压缩包解码</source>
+            <translation>Archive entry decode</translation>
+        </message>
+        <message>
+            <source>扩展格式解码</source>
+            <translation>Extended format decode</translation>
+        </message>
+        <message>
+            <source>启动预解码复用</source>
+            <translation>Startup predecode reuse</translation>
+        </message>
+        <message>
+            <source>大图总览降采样</source>
+            <translation>Overview downsample (large image)</translation>
+        </message>
+        <message>
+            <source>TIFF 快帧</source>
+            <translation>TIFF fast frame</translation>
+        </message>
+        <message>
+            <source>快帧预览 → %1</source>
+            <translation>Fast preview → %1</translation>
+        </message>
+        <message>
+            <source>已清理（主缓存 %1）</source>
+            <translation>Cleared (primary cache %1)</translation>
+        </message>
+        <message>
+            <source>命中（主缓存）</source>
+            <translation>Hit (primary cache)</translation>
+        </message>
+        <message>
+            <source>未命中（本次解码）</source>
+            <translation>Miss (decoded now)</translation>
+        </message>
+        <message>
+            <source>未采样</source>
+            <translation>Not sampled</translation>
+        </message>
+        <message>
+            <source>%1% (单核)</source>
+            <translation>%1% (single core)</translation>
+        </message>
+        <message>
+            <source>%1% (%2 核)</source>
+            <translation>%1% (%2 cores)</translation>
+        </message>
+        <message>
+            <source>性能检测已关闭：耗时未采样</source>
+            <translation>Performance monitoring is off: timings not sampled</translation>
+        </message>
+        <message>
+            <source>尚未采集：打开图片或点「重新测速」</source>
+            <translation>No data yet: open an image or click "Re-measure"</translation>
+        </message>
+        <message>
+            <source>主缓存 %1 / %2</source>
+            <translation>Primary cache %1 / %2</translation>
+        </message>
+        <message>
+            <source>性能检测已关闭（当前为单次测速数据）</source>
+            <translation>Performance monitoring is off (showing one-shot measurement)</translation>
+        </message>
+</context>
         <context>
         <name>PsdLoader</name>
         <message>

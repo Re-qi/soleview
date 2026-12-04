@@ -21,6 +21,7 @@
 #include "PsdLoader.h"
 #include "DirectoryLoader.h"
 #include "PanoMetadata.h"
+#include "ImagePerf.h"
 
 class QFileDialog;
 class PhotoFolderPanel;
@@ -100,8 +101,22 @@ public:
     QWidget *themeScopeForLiveChange() const;
     // Tab 语义单点（真实快捷键与 --smoke tab 共用）：PSD→图层面板，普通图→信息 HUD
     void onTabPressed();
-    // 应用激活状态变化（changeEvent 与 --smoke deactivate 共用）：失活收起信息 HUD
+    // 应用激活状态变化（changeEvent 与 --smoke deactivate 共用）：失活收起信息 HUD。
+    // #68：应用内对话框（设置窗）激活时视为「仍在用本程序」，不收 HUD。
     void onActivationChanged(bool active);
+    // #68：失活瞬间是否由本应用内的顶层窗（典型设置窗）取得焦点。
+    // 切到别的程序时 QApplication::activeWindow() 为 null → false → 照原设计收 HUD。
+    bool appInternalWindowActive() const;
+
+    // —— Issue #67：图片信息 HUD「性能」页 ——
+    // 采样只记录 PerfProbe 的单调时间戳与进程占用，不增加解码/转换工作。
+    void perfBeginLoad(const QString &path, bool force = false);
+    void perfNotePreview();
+    void perfFinishLoad();
+    void perfRefreshPanel();
+    void onPerfClearCache();
+    void onPerfRetest();
+    void onPerfSamplingToggled(bool on);
 
     // —— SET-02/03 设置页即时预览 ——
     // 设置页在会话中直接下发运行态（不等「保存设置」）。已接：
@@ -754,6 +769,19 @@ private:
     QSize m_lastPreviewSize;   // 最近一次 loadAsync 的视口目标尺寸（升清时复用）
     QElapsedTimer m_seqNavClock;   // 关闭 S1.5 时的连续翻页节奏统计（高频连按转抢占）
     QTimer *m_loadWaitTimer = nullptr;   // 200ms 未出画面 → 页码旁等待提示
+
+    // Issue #67 性能页采样（只在 GUI 线程读写；RSS 定时器随一次加载启停）。
+    QTimer *m_perfRssTimer = nullptr;
+    QElapsedTimer m_perfClock;
+    QString m_perfPath;
+    int m_perfSeq = -1;
+    qint64 m_perfCpuStart = 0;
+    qint64 m_perfRssStart = 0;
+    qint64 m_perfPeakRss = 0;
+    bool m_perfLoadActive = false;
+    bool m_perfSampling = true;   // 与 HUD 开关一致；关闭时 perfBeginLoad 不取时
+    bool m_perfOneShot = false;   // 关闭采样时的「重新测速」一次性采集
+    ImagePerf::Snapshot m_perfSnapshot;
     QLabel *m_loadStatus = nullptr;      // 浮动状态标签（页码旁 / 空状态共用文案）
     QImage m_sourceImage;      // 文件原始像素，不做任何旋转/翻转/效果（「不旋转」的基准）
     QImage m_currentImage;

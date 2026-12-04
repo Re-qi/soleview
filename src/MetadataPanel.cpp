@@ -1,6 +1,7 @@
 #include "MetadataPanel.h"
 
 #include <QApplication>
+#include <QCheckBox>
 #include <QClipboard>
 #include <QColorSpace>
 #include <QDesktopServices>
@@ -14,6 +15,8 @@
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QKeyEvent>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPointer>
@@ -27,12 +30,20 @@
 #include <QVariantAnimation>
 #include <QtMath>
 
+#include <functional>
+
 #include "AppIcon.h"
 #include "ExifParser.h"
 #include "HudShell.h"
 #include "UiStyle.h"
 
 using namespace UiStyle;   // 令牌直取：UiStyle::hud::xxx 以 hud::xxx 书写
+
+namespace {
+// 信息｜性能分段控件在面板内的占位（28px 控件 + 6px 与内容间距）。
+constexpr int kSegRowH = 28;
+constexpr int kSegGap = 6;
+}
 
 // ---------------------------------------------------------------------------
 // EXIF 标签显示名翻译（多语言派单 2026-11-15）。
@@ -62,6 +73,31 @@ const struct { const char *key; } kExifLabelSources[] = {
     { QT_TRANSLATE_NOOP("MetadataPanel", "GPS 经度") },
     { QT_TRANSLATE_NOOP("MetadataPanel", "宽度") },
     { QT_TRANSLATE_NOOP("MetadataPanel", "高度") },
+};
+
+// 性能页里按数组下标取的动态标签：运行期用 translate()，这里给 lupdate
+// 提供提取点（tr() 只识别字面量，变量传入会漏译）。
+const struct { const char *key; } kPerfLabelSources[] = {
+    { QT_TRANSLATE_NOOP("MetadataPanel", "信息") },
+    { QT_TRANSLATE_NOOP("MetadataPanel", "性能") },
+    { QT_TRANSLATE_NOOP("MetadataPanel", "性能检测") },
+    { QT_TRANSLATE_NOOP("MetadataPanel", "清理缓存") },
+    { QT_TRANSLATE_NOOP("MetadataPanel", "重新测速") },
+    { QT_TRANSLATE_NOOP("MetadataPanel", "概览") },
+    { QT_TRANSLATE_NOOP("MetadataPanel", "总耗时") },
+    { QT_TRANSLATE_NOOP("MetadataPanel", "加载路径") },
+    { QT_TRANSLATE_NOOP("MetadataPanel", "缓存状态") },
+    { QT_TRANSLATE_NOOP("MetadataPanel", "链路耗时") },
+    { QT_TRANSLATE_NOOP("MetadataPanel", "信息探测") },
+    { QT_TRANSLATE_NOOP("MetadataPanel", "首帧预览") },
+    { QT_TRANSLATE_NOOP("MetadataPanel", "图像解码") },
+    { QT_TRANSLATE_NOOP("MetadataPanel", "色彩转换") },
+    { QT_TRANSLATE_NOOP("MetadataPanel", "渲染上屏") },
+    { QT_TRANSLATE_NOOP("MetadataPanel", "资源占用") },
+    { QT_TRANSLATE_NOOP("MetadataPanel", "像素缓冲") },
+    { QT_TRANSLATE_NOOP("MetadataPanel", "加载峰值") },
+    { QT_TRANSLATE_NOOP("MetadataPanel", "进程占用") },
+    { QT_TRANSLATE_NOOP("MetadataPanel", "CPU 占用") },
 };
 
 // 背板（HudBackdrop）/ 投影特效（HudEffect）/ 28×28 标题栏按钮（HudToolButton）
@@ -214,9 +250,238 @@ private:
     int m_bins[256] = {};
 };
 
-namespace {
+// 信息 / 性能两段式分段控件：与 HdrPanel 同一轨道与中性高亮做法，
+// 只是段数 2。命中区按 segmentRect() 暴露给冒烟探针，不靠硬编码坐标。
+class PageSegments : public QWidget
+{
+public:
+    explicit PageSegments(QWidget *parent = nullptr) : QWidget(parent)
+    {
+        setFixedHeight(28);
+        setMouseTracking(true);
+        setCursor(Qt::PointingHandCursor);
+        setFocusPolicy(Qt::StrongFocus);
+    }
 
-// GPS 十进制度 → 「N 30°36'19.03"」样式（GPS 信息行的度分秒格式）
+    std::function<void(int)> onPicked;
+    void setCurrent(int index)
+    {
+        if (m_current != index) {
+            m_current = index;
+            update();
+        }
+    }
+    QRect segmentRect(int index) const
+    {
+        const int w = width() / 2;
+        return QRect(qBound(0, index, 1) * w, 0, w, height());
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        const QRectF track(0.5, 0.5, width() - 1.0, height() - 1.0);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(QString::fromLatin1(UiStyle::hud::segTrack())));
+        p.drawRoundedRect(track, 8, 8);
+
+        const QStringList labels{ QCoreApplication::translate("MetadataPanel", "信息"),
+                                  QCoreApplication::translate("MetadataPanel", "性能") };
+        for (int i = 0; i < 2; ++i) {
+            const QRectF seg = QRectF(segmentRect(i)).adjusted(2, 2, -2, -2);
+            const bool on = (m_current == i);
+            if (on) {
+                p.setPen(QPen(QColor(QString::fromLatin1(UiStyle::hud::segOnEdge())), 1));
+                p.setBrush(QColor(QString::fromLatin1(UiStyle::hud::segOn())));
+                p.drawRoundedRect(seg.adjusted(0.5, 0.5, -0.5, -0.5), 7, 7);
+            } else if (m_hover == i) {
+                p.setPen(Qt::NoPen);
+                p.setBrush(QColor(QString::fromLatin1(UiStyle::hud::segHover())));
+                p.drawRoundedRect(seg, 7, 7);
+            }
+            QFont f = UiStyle::font(12);
+            f.setWeight(on ? QFont::DemiBold : QFont::Normal);
+            p.setFont(f);
+            p.setPen(on ? UiStyle::hud::valText() : UiStyle::hud::keyText());
+            p.drawText(seg, Qt::AlignCenter, labels.at(i));
+        }
+        if (hasFocus() && property("kbFocus").toBool()) {
+            p.setBrush(Qt::NoBrush);
+            p.setPen(QPen(UiStyle::hud::focusRing(), 2));
+            p.drawRoundedRect(track.adjusted(-1, -1, 1, 1), 9, 9);
+        }
+    }
+
+    void mousePressEvent(QMouseEvent *event) override
+    {
+        if (event->button() == Qt::LeftButton && onPicked) {
+            onPicked(segmentRect(0).contains(event->pos()) ? 0 : 1);
+        }
+        QWidget::mousePressEvent(event);
+    }
+
+    void mouseMoveEvent(QMouseEvent *event) override
+    {
+        const int hover = segmentRect(0).contains(event->pos()) ? 0 : 1;
+        if (hover != m_hover) {
+            m_hover = hover;
+            update();
+        }
+        QWidget::mouseMoveEvent(event);
+    }
+
+    void leaveEvent(QEvent *event) override
+    {
+        if (m_hover != -1) {
+            m_hover = -1;
+            update();
+        }
+        QWidget::leaveEvent(event);
+    }
+
+    void keyPressEvent(QKeyEvent *event) override
+    {
+        int next = m_current;
+        if (event->key() == Qt::Key_Left) {
+            next = 0;
+        } else if (event->key() == Qt::Key_Right) {
+            next = 1;
+        } else {
+            QWidget::keyPressEvent(event);
+            return;
+        }
+        if (next != m_current && onPicked) {
+            onPicked(next);
+        }
+        event->accept();
+    }
+
+private:
+    int m_current = 0;
+    int m_hover = -1;
+};
+
+// 彩色分段耗时条：只画实测段（信息探测 / 图像解码 / 色彩转换 / 渲染上屏），
+// 总耗时里未被四段覆盖的排队/调度时间用中性「等待」补齐，不伪装成任何一段。
+class PerfBar : public QWidget
+{
+public:
+    explicit PerfBar(QWidget *parent = nullptr) : QWidget(parent) { setFixedHeight(10); }
+
+    void setValues(double infoMs, double decodeMs, double colorMs, double renderMs,
+                   double waitMs)
+    {
+        m_values = { infoMs, decodeMs, colorMs, renderMs, waitMs };
+        update();
+    }
+    void clearValues() { m_values = {}; update(); }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        const QRectF box(0.5, 0.5, width() - 1.0, height() - 1.0);
+        QPainterPath clip;
+        clip.addRoundedRect(box, 5, 5);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(QString::fromLatin1(UiStyle::hud::segTrack())));
+        p.drawPath(clip);
+
+        double total = 0.0;
+        for (double v : m_values) {
+            if (v > 0.0) {
+                total += v;
+            }
+        }
+        if (total <= 0.0) {
+            return;
+        }
+        p.setClipPath(clip);
+        const QColor colors[5] = { UiStyle::hud::perfInfo(), UiStyle::hud::perfDecode(),
+                                   UiStyle::hud::perfColor(), UiStyle::hud::perfRender(),
+                                   UiStyle::hud::perfWait() };
+        qreal x = box.left();
+        for (int i = 0; i < 5; ++i) {
+            const double v = qMax(0.0, m_values[i]);
+            if (v <= 0.0) {
+                continue;
+            }
+            const qreal w = box.width() * v / total;
+            p.fillRect(QRectF(x, box.top(), w, box.height()), colors[i]);
+            x += w;
+        }
+    }
+
+private:
+    QList<double> m_values;
+};
+
+// 性能检测开关：沿用设置页的 40×22 轨道 / 16 滑块几何，颜色换 HUD 的
+// 中性表面 + 项目唯一交互蓝，避免在深色信息浮层里出现设置页的绿色开关。
+class HudSwitch : public QCheckBox
+{
+public:
+    explicit HudSwitch(QWidget *parent = nullptr) : QCheckBox(parent)
+    {
+        setCursor(Qt::PointingHandCursor);
+        setFocusPolicy(Qt::StrongFocus);
+    }
+    QSize sizeHint() const override { return QSize(48, 30); }
+    QSize minimumSizeHint() const override { return sizeHint(); }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        const QRectF track((width() - 40) / 2.0, (height() - 22) / 2.0, 40, 22);
+        const bool on = isChecked();
+        p.setPen(Qt::NoPen);
+        p.setBrush(on ? UiStyle::interactive()
+                      : QColor(QString::fromLatin1(UiStyle::hud::switchOffTrack())));
+        p.drawRoundedRect(track, 11, 11);
+        const qreal knobX = on ? track.right() - 3 - 16 : track.left() + 3;
+        p.setBrush(UiStyle::color(UiStyle::isLight() ? "#ffffff" : "#f8f8f8"));
+        p.drawEllipse(QRectF(knobX, track.top() + 3, 16, 16));
+        if (hasFocus() && property("kbFocus").toBool()) {
+            p.setBrush(Qt::NoBrush);
+            p.setPen(QPen(UiStyle::hud::focusRing(), 2));
+            p.drawRoundedRect(track.adjusted(-4, -4, 4, 4), 15, 15);
+        }
+    }
+
+    bool hitButton(const QPoint &) const override { return true; }
+};
+
+QString formatPerfMs(double ms)
+{
+    if (ms < 0.0) {
+        return QStringLiteral("—");
+    }
+    return QStringLiteral("%1 ms").arg(QString::number(ms, 'f', 1));
+}
+
+QString formatPerfBytes(qint64 bytes)
+{
+    if (bytes < 0) {
+        return QStringLiteral("—");
+    }
+    if (bytes >= 1024LL * 1024 * 1024) {
+        return QStringLiteral("%1 GB").arg(QString::number(bytes / 1073741824.0, 'f', 2));
+    }
+    if (bytes >= 1024 * 1024) {
+        return QStringLiteral("%1 MB").arg(QString::number(bytes / 1048576.0, 'f', 1));
+    }
+    if (bytes >= 1024) {
+        return QStringLiteral("%1 KB").arg(QString::number(bytes / 1024.0, 'f', 0));
+    }
+    return QStringLiteral("%1 B").arg(bytes);
+}
+
+
 QString formatDms(double deg, QChar positive, QChar negative)
 {
     const QChar hem = deg >= 0 ? positive : negative;
@@ -228,8 +493,6 @@ QString formatDms(double deg, QChar positive, QChar negative)
     return QStringLiteral("%1 %2°%3'%4\"")
         .arg(hem).arg(d).arg(m).arg(s, 0, 'f', 2);
 }
-
-} // namespace
 
 // ---------------------------------------------------------------------------
 
@@ -290,6 +553,14 @@ void MetadataPanel::buildUi()
     titleLayout->addWidget(closeBtn);
     m_bodyLayout->addWidget(titleRow);
 
+    // —— 信息｜性能 两段式分段控件（Issue #67）——
+    // 独立一行放在标题栏下：标题两侧已有 28×28 热区，再塞分段会挤压命中和可读性。
+    m_segments = new PageSegments(m_body);
+    m_segments->onPicked = [this](int index) { setPage(index); };
+    m_segments->installEventFilter(this);
+    m_bodyLayout->addWidget(m_segments);
+    m_bodyLayout->addSpacing(6);
+
     rebuildGrid();
 
     // GPS 入口：中性文字链接（无强调蓝），放进 grid 的 GPS 组内（见 showImage）
@@ -311,6 +582,7 @@ void MetadataPanel::buildUi()
 
     // —— 直方图分隔（上下各 4px 留白 + 1px 细分隔）——
     auto *sepHolder = new QWidget(m_body);
+    m_histSepHolder = sepHolder;
     auto *sepLayout = new QVBoxLayout(sepHolder);
     sepLayout->setContentsMargins(0, 4, 0, 4);
     sepLayout->setSpacing(0);
@@ -335,9 +607,9 @@ void MetadataPanel::buildUi()
     m_histToggle->setIconSize(QSize(16, 16));
     m_histToggle->setText(tr("▾ 直方图"));
     connect(m_histToggle, &QPushButton::clicked, this, [this]() {
-        const bool show = m_histBody->isHidden();
-        m_histBody->setVisible(show);
-        m_histToggle->setText(show ? tr("▾ 直方图") : tr("▸ 直方图"));
+        m_histExpanded = !m_histExpanded;
+        m_histBody->setVisible(m_histExpanded && m_page == 0);
+        m_histToggle->setText(m_histExpanded ? tr("▾ 直方图") : tr("▸ 直方图"));
         // 折叠/展开改了内容高度：确定性重算总高（面板固定高随之变化），
         // MainWindow 收到 heightChanged 后重排浮层几何。
         updateHeights();
@@ -353,6 +625,10 @@ void MetadataPanel::buildUi()
     m_histBody->show();
     m_bodyLayout->addWidget(m_histBody);
 
+    // 性能页：默认隐藏，内容全部只在切到「性能」时显示（信息页布局零改动）。
+    buildPerfPage();
+    m_perfPage->hide();
+
     // 不加 addStretch：面板高度=内容自然高，多余的 stretch 只会在「面板被外部
     // 几何拉高」时把内容推开，形成无意义的空白。
 
@@ -367,10 +643,428 @@ void MetadataPanel::buildUi()
     m_histToggle->installEventFilter(this);
 }
 
+void MetadataPanel::buildPerfPage()
+{
+    m_perfPage = new QWidget(m_body);
+    auto *root = new QVBoxLayout(m_perfPage);
+    root->setContentsMargins(0, 0, 0, 0);
+    root->setSpacing(0);
+
+    auto styleLabel = [](QLabel *label, int px, bool strong, const char *role, int height) {
+        QFont f = UiStyle::font(px);
+        if (strong) {
+            f.setWeight(QFont::DemiBold);
+        }
+        label->setFont(f);
+        label->setObjectName(QString::fromLatin1(role));   // 颜色由 hudQss 按主题出
+        if (height > 0) {
+            label->setFixedHeight(height);
+        }
+    };
+    auto makeLabel = [this, &styleLabel](const QString &text, int px, bool strong,
+                                         const char *role, int height = 0) {
+        auto *label = new QLabel(text, m_perfPage);
+        styleLabel(label, px, strong, role, height);
+        return label;
+    };
+
+    // 性能检测开关（默认开）：只控制时间戳采样，不做任何解码/转换工作。
+    auto *switchRow = new QWidget(m_perfPage);
+    switchRow->setFixedHeight(30);
+    auto *switchLayout = new QHBoxLayout(switchRow);
+    switchLayout->setContentsMargins(0, 0, 0, 0);
+    switchLayout->setSpacing(0);
+    switchLayout->addWidget(makeLabel(tr("性能检测"), 12, false, "perfVal"));
+    switchLayout->addStretch(1);
+    m_perfSwitch = new HudSwitch(switchRow);
+    m_perfSwitch->setChecked(m_perfOn);
+    m_perfSwitch->setAccessibleName(tr("性能检测"));
+    switchLayout->addWidget(m_perfSwitch);
+    connect(m_perfSwitch, &QCheckBox::toggled, this, [this](bool on) {
+        m_perfOn = on;
+        renderPerformance();
+        emit perfSamplingChanged(on);
+    });
+    root->addWidget(switchRow);
+
+    // 两个真实动作：清理主帧缓存 / 绕过缓存重新测速。
+    auto *actionRow = new QWidget(m_perfPage);
+    actionRow->setFixedHeight(32);
+    auto *actionLayout = new QHBoxLayout(actionRow);
+    actionLayout->setContentsMargins(0, 2, 0, 4);
+    actionLayout->setSpacing(8);
+    m_perfClearBtn = new QPushButton(tr("清理缓存"), actionRow);
+    m_perfClearBtn->setFixedHeight(26);
+    m_perfClearBtn->setCursor(Qt::PointingHandCursor);
+    m_perfClearBtn->setToolTip(tr("清空主帧缓存（当前画面保留，可重新解码恢复）"));
+    m_perfRetestBtn = new QPushButton(tr("重新测速"), actionRow);
+    m_perfRetestBtn->setFixedHeight(26);
+    m_perfRetestBtn->setCursor(Qt::PointingHandCursor);
+    m_perfRetestBtn->setToolTip(tr("绕过缓存重新解码本图并刷新耗时明细"));
+    actionLayout->addWidget(m_perfClearBtn);
+    actionLayout->addStretch(1);
+    actionLayout->addWidget(m_perfRetestBtn);
+    connect(m_perfClearBtn, &QPushButton::clicked, this, &MetadataPanel::clearCacheRequested);
+    connect(m_perfRetestBtn, &QPushButton::clicked, this, &MetadataPanel::retestRequested);
+    root->addWidget(actionRow);
+
+    // 分段耗时条 + 四项图例（实测段之外用中性「等待」补齐总耗时）。
+    m_perfBar = new PerfBar(m_perfPage);
+    root->addWidget(m_perfBar);
+    root->addSpacing(4);
+    // 图例 2×2：长语种（en/de/ru）单行会截断，两列固定比按语言缩字号更稳。
+    auto *legend = new QWidget(m_perfPage);
+    legend->setFixedHeight(36);
+    auto *legendLayout = new QGridLayout(legend);
+    legendLayout->setContentsMargins(0, 0, 0, 0);
+    legendLayout->setHorizontalSpacing(10);
+    legendLayout->setVerticalSpacing(0);
+    legendLayout->setColumnStretch(0, 1);
+    legendLayout->setColumnStretch(1, 1);
+    const struct { const char *text; QColor color; } legendItems[] = {
+        { "信息探测", UiStyle::hud::perfInfo() },
+        { "图像解码", UiStyle::hud::perfDecode() },
+        { "色彩转换", UiStyle::hud::perfColor() },
+        { "渲染上屏", UiStyle::hud::perfRender() },
+    };
+    for (int i = 0; i < 4; ++i) {
+        auto *cell = new QWidget(legend);
+        auto *cellLayout = new QHBoxLayout(cell);
+        cellLayout->setContentsMargins(0, 0, 0, 0);
+        cellLayout->setSpacing(5);
+        auto *dot = new QLabel(cell);
+        dot->setFixedSize(6, 6);
+        m_perfDots.append(dot);
+        cellLayout->addWidget(dot);
+        cellLayout->addWidget(makeLabel(
+            QCoreApplication::translate("MetadataPanel", legendItems[i].text), 10, false,
+            "perfLegend"));
+        cellLayout->addStretch(1);
+        legendLayout->addWidget(cell, i / 2, i % 2);
+    }
+    root->addWidget(legend);
+
+    auto addSection = [this, root, &makeLabel](const QString &title) {
+        root->addSpacing(8);
+        auto *label = makeLabel(title, 12, true, "perfSection", 18);
+        root->addWidget(label);
+    };
+    auto addGrid = [this, root]() {
+        auto *grid = new QGridLayout();
+        grid->setContentsMargins(0, 0, 0, 0);
+        grid->setHorizontalSpacing(UiStyle::hud::KeyValGap);
+        grid->setVerticalSpacing(UiStyle::hud::RowGap);
+        grid->setColumnMinimumWidth(0, UiStyle::hud::KeyCol);
+        grid->setColumnStretch(1, 1);
+        auto *holder = new QWidget(m_perfPage);
+        holder->setLayout(grid);
+        root->addWidget(holder);
+        return grid;
+    };
+    auto addRow = [this, &makeLabel](QGridLayout *grid, int row,
+                                     const QString &key) -> QLabel * {
+        auto *keyLabel = makeLabel(key, 12, false, "perfKey", UiStyle::hud::RowH);
+        auto *valueLabel = makeLabel(QStringLiteral("—"), 12, false, "perfVal",
+                                     UiStyle::hud::RowH);
+        grid->addWidget(keyLabel, row, 0, Qt::AlignLeft | Qt::AlignVCenter);
+        grid->addWidget(valueLabel, row, 1, Qt::AlignLeft | Qt::AlignVCenter);
+        return valueLabel;
+    };
+
+    addSection(tr("概览"));
+    QGridLayout *overview = addGrid();
+    m_perfTotalVal = addRow(overview, 0, tr("总耗时"));
+    m_perfRouteVal = addRow(overview, 1, tr("加载路径"));
+    m_perfCacheVal = addRow(overview, 2, tr("缓存状态"));
+
+    addSection(tr("链路耗时"));
+    QGridLayout *chain = addGrid();
+    const char *chainKeys[] = { "信息探测", "首帧预览", "图像解码", "色彩转换", "渲染上屏" };
+    for (int i = 0; i < 5; ++i) {
+        m_perfLinkVal[i] = addRow(chain, i,
+                                  QCoreApplication::translate("MetadataPanel", chainKeys[i]));
+    }
+
+    addSection(tr("资源占用"));
+    QGridLayout *resource = addGrid();
+    const char *resKeys[] = { "像素缓冲", "加载峰值", "进程占用", "CPU 占用" };
+    for (int i = 0; i < 4; ++i) {
+        m_perfResVal[i] = addRow(resource, i,
+                                 QCoreApplication::translate("MetadataPanel", resKeys[i]));
+    }
+
+    root->addSpacing(6);
+    m_perfStatus = new QLabel(m_perfPage);
+    m_perfStatus->setWordWrap(true);
+    m_perfStatus->setFont(UiStyle::font(10));
+    m_perfStatus->setObjectName(QStringLiteral("perfStatus"));
+    m_perfStatus->setMinimumHeight(28);
+    root->addWidget(m_perfStatus);
+
+    m_bodyLayout->addWidget(m_perfPage);
+    applyPerfTheme();
+    renderPerformance();
+}
+
+void MetadataPanel::applyPerfTheme()
+{
+    if (!m_perfClearBtn || !m_perfRetestBtn) {
+        return;
+    }
+    // 按钮与图例点随主题重着色；正文/键名/状态行走 hudQss 的对象名选择器。
+    const QString buttonQss =
+        QStringLiteral("QPushButton { background: transparent; color: %1; border: 1px solid %2;"
+                       " border-radius: 6px; padding: 0 10px; min-height: 24px; font-size: 12px; }"
+                       "QPushButton:hover { background: %3; }"
+                       "QPushButton:pressed { background: %4; }"
+                       "QPushButton:disabled { color: %5; border-color: %2; }")
+            .arg(UiStyle::hud::valText().name(),
+                 QString::fromLatin1(UiStyle::hud::segOnEdge()),
+                 UiStyle::feedback::hover().name(), UiStyle::feedback::press().name(),
+                 UiStyle::hud::keyText().name());
+    m_perfClearBtn->setStyleSheet(buttonQss);
+    m_perfRetestBtn->setStyleSheet(buttonQss);
+
+    const QColor dots[4] = { UiStyle::hud::perfInfo(), UiStyle::hud::perfDecode(),
+                             UiStyle::hud::perfColor(), UiStyle::hud::perfRender() };
+    for (int i = 0; i < m_perfDots.size() && i < 4; ++i) {
+        m_perfDots[i]->setStyleSheet(QStringLiteral("background: %1; border-radius: 3px;")
+                                         .arg(dots[i].name()));
+    }
+    if (m_perfBar) {
+        m_perfBar->update();
+    }
+    if (m_perfSwitch) {
+        m_perfSwitch->update();
+    }
+    if (m_segments) {
+        m_segments->update();
+    }
+}
+
+void MetadataPanel::syncPageVisibility()
+{
+    const bool perf = (m_page == 1);
+    if (m_gridHolder) {
+        m_gridHolder->setVisible(!perf);
+    }
+    if (m_mapBtn) {
+        m_mapBtn->setVisible(!perf && !m_mapUrl.isEmpty());
+    }
+    if (m_histSepHolder) {
+        m_histSepHolder->setVisible(!perf);
+    }
+    if (m_histToggle) {
+        m_histToggle->setVisible(!perf);
+    }
+    if (m_histBody) {
+        m_histBody->setVisible(!perf && m_histExpanded);
+    }
+    if (m_perfPage) {
+        m_perfPage->setVisible(perf);
+    }
+}
+
+void MetadataPanel::setPage(int index)
+{
+    index = qBound(0, index, 1);
+    if (m_page == index) {
+        return;
+    }
+    m_page = index;
+    if (m_segments) {
+        m_segments->setCurrent(index);
+    }
+    syncPageVisibility();
+    updateHeights();
+    emit heightChanged();
+}
+
+QRect MetadataPanel::segmentGeometry(int index) const
+{
+    if (!m_segments) {
+        return QRect();
+    }
+    const QRect local = m_segments->segmentRect(index);
+    return QRect(m_segments->mapTo(this, local.topLeft()), local.size());
+}
+
+void MetadataPanel::clickSegment(int index)
+{
+    if (!m_segments) {
+        return;
+    }
+    const QPoint pos = m_segments->segmentRect(index).center();
+    const QPoint global = m_segments->mapToGlobal(pos);
+    QMouseEvent press(QEvent::MouseButtonPress, pos, global, Qt::LeftButton, Qt::LeftButton,
+                      Qt::NoModifier);
+    QApplication::sendEvent(m_segments, &press);
+    QMouseEvent release(QEvent::MouseButtonRelease, pos, global, Qt::LeftButton, Qt::NoButton,
+                        Qt::NoModifier);
+    QApplication::sendEvent(m_segments, &release);
+}
+
+QString MetadataPanel::routeText(ImagePerf::Route route) const
+{
+    QString base;
+    switch (route) {
+    case ImagePerf::Route::CacheHit: base = tr("主缓存命中"); break;
+    case ImagePerf::Route::Normal: base = tr("常规解码"); break;
+    case ImagePerf::Route::Raw: base = tr("RAW 解码"); break;
+    case ImagePerf::Route::Heif: base = tr("HEIF 解码"); break;
+    case ImagePerf::Route::Psd: base = tr("PSD 合成预览"); break;
+    case ImagePerf::Route::Svg: base = tr("SVG 栅格化"); break;
+    case ImagePerf::Route::Archive: base = tr("压缩包解码"); break;
+    case ImagePerf::Route::Extra: base = tr("扩展格式解码"); break;
+    case ImagePerf::Route::BootReuse: base = tr("启动预解码复用"); break;
+    case ImagePerf::Route::Overview: base = tr("大图总览降采样"); break;
+    case ImagePerf::Route::Pyramid: base = tr("TIFF 快帧"); break;
+    case ImagePerf::Route::None: return QStringLiteral("—");
+    }
+    if (m_perf.previewMs >= 0.0 && route != ImagePerf::Route::CacheHit) {
+        return tr("快帧预览 → %1").arg(base);
+    }
+    return base;
+}
+
+void MetadataPanel::setPerformance(const ImagePerf::Snapshot &snapshot)
+{
+    m_perf = snapshot;
+    renderPerformance();
+}
+
+void MetadataPanel::renderPerformance()
+{
+    if (!m_perfPage) {
+        return;
+    }
+    const bool on = m_perfOn;
+    // 关闭采样后仍可显示「重新测速」的一次性结果；新图会先清空快照，不串数据。
+    const bool sampled = m_perf.sampled;
+
+    m_perfTotalVal->setText(sampled ? formatPerfMs(m_perf.totalMs) : QStringLiteral("—"));
+    // 值列宽固定（面板宽 - 内边距 - 键列 - 列间）：长语种用省略号，Tooltip 读全。
+    const int valW = qMax(24, m_contentWidth - hud::PadH * 2 - hud::KeyCol
+                                  - hud::KeyValGap - 4);
+    const QString routeTextValue = sampled ? routeText(m_perf.route) : QStringLiteral("—");
+    m_perfRouteVal->setText(m_perfRouteVal->fontMetrics().elidedText(
+        routeTextValue, Qt::ElideRight, valW));
+    m_perfRouteVal->setToolTip(routeTextValue);
+
+    QString cacheText;
+    if (m_perf.cacheCleared) {
+        // 清理是即时真实动作，即使采样关着也要给回执。
+        cacheText = tr("已清理（主缓存 %1）")
+                        .arg(formatPerfBytes(qMax<qint64>(0, m_perf.cacheUsedBytes)));
+    } else if (!sampled) {
+        cacheText = QStringLiteral("—");
+    } else if (m_perf.cacheHit) {
+        cacheText = tr("命中（主缓存）");
+    } else if (m_perf.cacheMarked) {
+        cacheText = tr("未命中（本次解码）");
+    } else {
+        cacheText = tr("未采样");
+    }
+    m_perfCacheVal->setText(m_perfCacheVal->fontMetrics().elidedText(
+        cacheText, Qt::ElideRight, valW));
+    m_perfCacheVal->setToolTip(cacheText);
+
+    const double link[5] = { sampled ? m_perf.infoMs : -1.0, sampled ? m_perf.previewMs : -1.0,
+                             sampled ? m_perf.decodeMs : -1.0, sampled ? m_perf.colorMs : -1.0,
+                             sampled ? m_perf.renderMs : -1.0 };
+    for (int i = 0; i < 5; ++i) {
+        m_perfLinkVal[i]->setText(formatPerfMs(link[i]));
+    }
+
+    // 资源占用读的是真实进程/图像读数：采样关闭时仍显示，不伪造；没有数据才「—」。
+    m_perfResVal[0]->setText(formatPerfBytes(m_perf.pixelBytes));
+    m_perfResVal[1]->setText(formatPerfBytes(m_perf.peakRssBytes));
+    m_perfResVal[2]->setText(formatPerfBytes(m_perf.rssBytes));
+    if (m_perf.cpuPercent < 0.0) {
+        m_perfResVal[3]->setText(QStringLiteral("—"));
+    } else if (m_perf.coresUsed <= 1.05) {
+        m_perfResVal[3]->setText(tr("%1% (单核)").arg(QString::number(m_perf.cpuPercent, 'f', 1)));
+    } else {
+        m_perfResVal[3]->setText(tr("%1% (%2 核)")
+                                     .arg(QString::number(m_perf.cpuPercent, 'f', 1),
+                                          QString::number(m_perf.coresUsed, 'f', 1)));
+    }
+
+    if (sampled) {
+        double sum = 0.0;
+        for (int i = 0; i < 4; ++i) {
+            sum += qMax(0.0, link[i]);
+        }
+        const double wait = qMax(0.0, m_perf.totalMs - sum);
+        m_perfBar->setValues(link[0], link[2], link[3], link[4], wait);
+    } else {
+        m_perfBar->clearValues();
+    }
+
+    if (!on && sampled) {
+        m_perfStatus->setText(tr("性能检测已关闭（当前为单次测速数据）"));
+    } else if (!on) {
+        m_perfStatus->setText(tr("性能检测已关闭：耗时未采样"));
+    } else if (!m_perf.sampled) {
+        m_perfStatus->setText(tr("尚未采集：打开图片或点「重新测速」"));
+    } else {
+        m_perfStatus->setText(tr("主缓存 %1 / %2")
+                                  .arg(formatPerfBytes(qMax<qint64>(0, m_perf.cacheUsedBytes)),
+                                       formatPerfBytes(qMax<qint64>(0, m_perf.cacheLimitBytes))));
+    }
+
+    // 加载路径折行会改内容高度：只在本页可见时重排，并让宿主重定位浮层。
+    if (m_page == 1 && isVisible()) {
+        const int before = height();
+        updateHeights();
+        if (height() != before) {
+            emit heightChanged();
+        }
+    }
+}
+
+QString MetadataPanel::perfProbeText() const
+{
+    auto ms = [](double v) { return v < 0.0 ? QStringLiteral("-1") : QString::number(v, 'f', 1); };
+    // 未采样时不要落盘历史数值，探针口径与界面一致（界面显示「—」）。
+    auto sampledMs = [this, &ms](double v) {
+        return m_perf.sampled ? ms(v) : QStringLiteral("-1");
+    };
+    QStringList parts;
+    parts << QStringLiteral("page=%1").arg(m_page)
+          << QStringLiteral("sampling=%1").arg(m_perfOn ? 1 : 0)
+          << QStringLiteral("sampled=%1").arg(m_perf.sampled ? 1 : 0)
+          << QStringLiteral("total=%1").arg(sampledMs(m_perf.totalMs))
+          << QStringLiteral("info=%1").arg(sampledMs(m_perf.infoMs))
+          << QStringLiteral("preview=%1").arg(sampledMs(m_perf.previewMs))
+          << QStringLiteral("decode=%1").arg(sampledMs(m_perf.decodeMs))
+          << QStringLiteral("color=%1").arg(sampledMs(m_perf.colorMs))
+          << QStringLiteral("render=%1").arg(sampledMs(m_perf.renderMs))
+          << QStringLiteral("route=%1").arg(m_perfRouteVal
+                                                ? m_perfRouteVal->toolTip()
+                                                : QStringLiteral("-"))
+          << QStringLiteral("cache=%1").arg(m_perfCacheVal
+                                                ? m_perfCacheVal->toolTip()
+                                                : QStringLiteral("-"))
+          << QStringLiteral("pixelBytes=%1").arg(m_perf.pixelBytes)
+          << QStringLiteral("rssBytes=%1").arg(m_perf.rssBytes)
+          << QStringLiteral("peakRssBytes=%1").arg(m_perf.peakRssBytes)
+          << QStringLiteral("cpuPercent=%1").arg(ms(m_perf.cpuPercent))
+          << QStringLiteral("cacheUsed=%1").arg(m_perf.cacheUsedBytes)
+          << QStringLiteral("cacheLimit=%1").arg(m_perf.cacheLimitBytes)
+          << QStringLiteral("status=%1").arg(m_perfStatus ? m_perfStatus->text()
+                                                          : QStringLiteral("-"));
+    for (int i = 0; i < 2; ++i) {
+        const QRect geo = segmentGeometry(i);
+        parts << QStringLiteral("seg%1=%2,%3,%4,%5")
+                     .arg(i).arg(geo.x()).arg(geo.y()).arg(geo.width()).arg(geo.height());
+    }
+    return parts.join(QLatin1Char('\n')) + QLatin1Char('\n');
+}
+
 // 键值 grid 每次换图整个重建：QGridLayout 移除 item 后行数/行高不会缩回去，
 // 复用会踩到上一张图留下的空行与旧行高。
-void MetadataPanel::rebuildGrid()
-{
+void MetadataPanel::rebuildGrid(){
     if (m_gridHolder) {
         // 地图链接此前可能被 addWidget 复 parent 进旧 holder——不摘出来就会
         // 跟着旧 holder 一起被销毁，成员指针悬空。
@@ -397,7 +1091,7 @@ void MetadataPanel::rebuildGrid()
     m_grid->setColumnMinimumWidth(0, hud::KeyCol);  // 键列 76
     m_grid->setColumnStretch(0, 0);
     m_grid->setColumnStretch(1, 1);
-    m_bodyLayout->insertWidget(1, m_gridHolder);    // 标题栏之后
+    m_bodyLayout->insertWidget(2, m_gridHolder);    // 标题栏 + 分段控件之后
 }
 
 void MetadataPanel::clear()
@@ -685,6 +1379,7 @@ void MetadataPanel::refreshThemeStyle()
     if (!m_body)
         return;
     setStyleSheet(UiStyle::hudQss());
+    applyPerfTheme();
     if (m_backdrop) {
         m_backdrop->invalidate();
     }
@@ -722,6 +1417,7 @@ void MetadataPanel::finishLayout()
     }
     m_contentWidth = w;
     setFixedWidth(w);
+    syncPageVisibility();
     updateHeights();
 }
 
@@ -758,8 +1454,26 @@ void MetadataPanel::updateHeights()
     }
     m_gridHolder->setFixedSize(gridW, gridH);
     m_histToggle->setFixedHeight(24);
-    const int histH = (m_histBody && m_histBody->isVisibleTo(this)) ? 94 : 0;
-    const int total = hud::PadTop + hud::TitleH + gridH + hud::SepH + 24 + histH + hud::PadBottom;
+
+    // 性能页高度由自身布局给出；信息页仍按设计行框求和（不依赖布局缓存）。
+    if (m_page == 1 && m_perfPage) {
+        m_perfPage->setFixedWidth(gridW);
+        if (m_perfPage->layout()) {
+            m_perfPage->layout()->activate();
+        }
+        const int perfH = m_perfPage->sizeHint().height();
+        const int total = hud::PadTop + hud::TitleH + kSegRowH + kSegGap + perfH
+                          + hud::PadBottom;
+        setFixedHeight(total);
+        if (layout()) {
+            layout()->invalidate();
+        }
+        updateGeometry();
+        return;
+    }
+    const int histH = (m_histBody && m_histExpanded && m_page == 0) ? 94 : 0;
+    const int total = hud::PadTop + hud::TitleH + kSegRowH + kSegGap + gridH + hud::SepH
+                      + 24 + histH + hud::PadBottom;
     setFixedHeight(total);
     if (layout()) {
         layout()->invalidate();
@@ -863,7 +1577,7 @@ void MetadataPanel::hideNow()
 
 bool MetadataPanel::histFolded() const
 {
-    return m_histBody && !m_histBody->isVisibleTo(this);
+    return !m_histExpanded;
 }
 
 void MetadataPanel::showEvent(QShowEvent *event)

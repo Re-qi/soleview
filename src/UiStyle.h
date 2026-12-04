@@ -341,6 +341,20 @@ inline QColor tickText()    { return isLight() ? QColor(0x6b, 0x70, 0x75) : QCol
 inline QColor chartPlate()  { return isLight() ? QColor(0xff, 0xff, 0xff) : QColor(0x1a, 0x1b, 0x1d); }
 inline QColor chartLine()   { return isLight() ? QColor(0, 0, 0, 23) : QColor(255, 255, 255, 23); }
 inline QColor chartBar()    { return isLight() ? QColor(0xa0, 0xa0, 0xa0) : QColor(0xb0, 0xb0, 0xb0); }
+// 性能页分段耗时条（Issue #67）：只做链路分段着色，不承担语义状态。
+// 深色取中亮度彩色压在 #1a1b1d 图表底上；浅色同相压深，保证 3:1 以上边界可读。
+inline QColor perfInfo()    { return isLight() ? QColor(0x2f, 0x6f, 0xe0) : QColor(0x5b, 0x8d, 0xef); }
+inline QColor perfDecode()  { return isLight() ? QColor(0xb8, 0x72, 0x0d) : QColor(0xe0, 0xa0, 0x3c); }
+inline QColor perfColor()   { return isLight() ? QColor(0x0f, 0x8a, 0x7a) : QColor(0x35, 0xb6, 0xa5); }
+inline QColor perfRender()  { return isLight() ? QColor(0x2f, 0x8f, 0x3f) : QColor(0x5c, 0xc3, 0x6d); }
+inline QColor perfWait()    { return isLight() ? QColor(0xc9, 0xcc, 0xd1) : QColor(0x4a, 0x4d, 0x52); }
+// 信息/性能两段式分段控件（照 HdrPanel 的中性高亮，取同一组色阶）：
+// 轨道、悬停、选中底、浅色选中描边与开关关闭轨道。
+inline const char *segTrack()   { return pick("#26282c", "#eceef1"); }
+inline const char *segHover()   { return pick("#2e3237", "#e3e6ea"); }
+inline const char *segOn()      { return pick("#3c4046", "#ffffff"); }
+inline const char *segOnEdge()  { return pick("#3c4046", "#dfe1e5"); }
+inline const char *switchOffTrack() { return pick("#5a5e64", "#c9ccd1"); }
 inline QColor focusRing()   { return QColor(0x16, 0x88, 0xf8); }     // 键盘焦点环（蓝，深浅同色）
 inline QColor shadow()      { return isLight() ? QColor(0, 0, 0, 46) : QColor(0, 0, 0, 84); }
 inline constexpr int ShadowBlur = 18;
@@ -886,6 +900,11 @@ QPushButton#histToggle { background: transparent; border: 0; padding: 0;
 QPushButton#histToggle:hover { color: @hudLinkHover@; }
 QPushButton#histToggle[kbdFocus="true"] { border: 1px solid #1688f8; border-radius: 4px; }
 QFrame#hudSep { background: @hudSep@; border: 0; max-height: 1px; }
+/* 性能页（Issue #67）：键名/图例走次要文字，值/分组标题走主文字；
+   状态行用次要文字。颜色统一从 hud 令牌出，主题切换随 hudQss 重装。 */
+QLabel#perfKey, QLabel#perfLegend { color: @hudKey@; }
+QLabel#perfVal, QLabel#perfSection { color: @hudVal@; }
+QLabel#perfStatus { color: @hudKey@; }
 )"));
 }
 

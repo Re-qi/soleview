@@ -2076,6 +2076,14 @@
             <source>打印预览…</source>
             <translation>Предпросмотр печати…</translation>
         </message>
+        <message>
+            <source>测速中…</source>
+            <translation>Измерение…</translation>
+        </message>
+        <message>
+            <source>重新测速</source>
+            <translation>Замерить снова</translation>
+        </message>
 </context>
         <context>
         <name>MetadataPanel</name>
@@ -2267,7 +2275,179 @@
             <source>EXIF</source>
             <translation>EXIF</translation>
         </message>
-    </context>
+            <message>
+            <source>性能</source>
+            <translation>Производительность</translation>
+        </message>
+        <message>
+            <source>性能检测</source>
+            <translation>Замер производительности</translation>
+        </message>
+        <message>
+            <source>清理缓存</source>
+            <translation>Очистить кэш</translation>
+        </message>
+        <message>
+            <source>重新测速</source>
+            <translation>Замерить снова</translation>
+        </message>
+        <message>
+            <source>清空主帧缓存（当前画面保留，可重新解码恢复）</source>
+            <translation>Очистить основной кэш кадров (изображение остаётся; при необходимости декодируется заново)</translation>
+        </message>
+        <message>
+            <source>绕过缓存重新解码本图并刷新耗时明细</source>
+            <translation>Декодировать изображение заново в обход кэша и обновить тайминги</translation>
+        </message>
+        <message>
+            <source>概览</source>
+            <translation>Обзор</translation>
+        </message>
+        <message>
+            <source>总耗时</source>
+            <translation>Общее время</translation>
+        </message>
+        <message>
+            <source>加载路径</source>
+            <translation>Путь загрузки</translation>
+        </message>
+        <message>
+            <source>缓存状态</source>
+            <translation>Состояние кэша</translation>
+        </message>
+        <message>
+            <source>链路耗时</source>
+            <translation>Время по этапам</translation>
+        </message>
+        <message>
+            <source>信息探测</source>
+            <translation>Разбор информации</translation>
+        </message>
+        <message>
+            <source>首帧预览</source>
+            <translation>Первый предпросмотр</translation>
+        </message>
+        <message>
+            <source>图像解码</source>
+            <translation>Декодирование изображения</translation>
+        </message>
+        <message>
+            <source>色彩转换</source>
+            <translation>Преобразование цвета</translation>
+        </message>
+        <message>
+            <source>渲染上屏</source>
+            <translation>Вывод на экран</translation>
+        </message>
+        <message>
+            <source>资源占用</source>
+            <translation>Использование ресурсов</translation>
+        </message>
+        <message>
+            <source>像素缓冲</source>
+            <translation>Пиксельный буфер</translation>
+        </message>
+        <message>
+            <source>加载峰值</source>
+            <translation>Пик загрузки</translation>
+        </message>
+        <message>
+            <source>进程占用</source>
+            <translation>Память процесса</translation>
+        </message>
+        <message>
+            <source>CPU 占用</source>
+            <translation>Загрузка CPU</translation>
+        </message>
+        <message>
+            <source>主缓存命中</source>
+            <translation>Попадание в основной кэш</translation>
+        </message>
+        <message>
+            <source>常规解码</source>
+            <translation>Обычное декодирование</translation>
+        </message>
+        <message>
+            <source>RAW 解码</source>
+            <translation>Декодирование RAW</translation>
+        </message>
+        <message>
+            <source>HEIF 解码</source>
+            <translation>Декодирование HEIF</translation>
+        </message>
+        <message>
+            <source>PSD 合成预览</source>
+            <translation>Композитный предпросмотр PSD</translation>
+        </message>
+        <message>
+            <source>SVG 栅格化</source>
+            <translation>Растеризация SVG</translation>
+        </message>
+        <message>
+            <source>压缩包解码</source>
+            <translation>Декодирование из архива</translation>
+        </message>
+        <message>
+            <source>扩展格式解码</source>
+            <translation>Декодирование расширенного формата</translation>
+        </message>
+        <message>
+            <source>启动预解码复用</source>
+            <translation>Повторное использование преддекодирования</translation>
+        </message>
+        <message>
+            <source>大图总览降采样</source>
+            <translation>Понижение обзора (большое изображение)</translation>
+        </message>
+        <message>
+            <source>TIFF 快帧</source>
+            <translation>Быстрый кадр TIFF</translation>
+        </message>
+        <message>
+            <source>快帧预览 → %1</source>
+            <translation>Быстрый предпросмотр → %1</translation>
+        </message>
+        <message>
+            <source>已清理（主缓存 %1）</source>
+            <translation>Очищено (основной кэш %1)</translation>
+        </message>
+        <message>
+            <source>命中（主缓存）</source>
+            <translation>Попадание (основной кэш)</translation>
+        </message>
+        <message>
+            <source>未命中（本次解码）</source>
+            <translation>Промах (декодировано сейчас)</translation>
+        </message>
+        <message>
+            <source>未采样</source>
+            <translation>Не измерено</translation>
+        </message>
+        <message>
+            <source>%1% (单核)</source>
+            <translation>%1% (одно ядро)</translation>
+        </message>
+        <message>
+            <source>%1% (%2 核)</source>
+            <translation>%1% (%2 ядер)</translation>
+        </message>
+        <message>
+            <source>性能检测已关闭：耗时未采样</source>
+            <translation>Замер производительности выключен: тайминги не собираются</translation>
+        </message>
+        <message>
+            <source>尚未采集：打开图片或点「重新测速」</source>
+            <translation>Данных пока нет: откройте изображение или нажмите «Замерить снова»</translation>
+        </message>
+        <message>
+            <source>主缓存 %1 / %2</source>
+            <translation>Основной кэш %1 / %2</translation>
+        </message>
+        <message>
+            <source>性能检测已关闭（当前为单次测速数据）</source>
+            <translation>Замер выключен (показан разовый замер)</translation>
+        </message>
+</context>
         <context>
         <name>PsdLoader</name>
         <message>

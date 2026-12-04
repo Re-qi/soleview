@@ -7,6 +7,7 @@
 #include "DockLayout.h"
 #include "DialogShell.h"
 #include "FlipProbe.h"
+#include "ImagePerf.h"
 #include "LanguageRuntime.h"
 #include "PerfProbe.h"
 #include "PhotoFolderPanel.h"
@@ -19,6 +20,7 @@
 #include <QAction>
 #include <QActionGroup>
 #include <QApplication>
+#include <QCheckBox>
 #include <QClipboard>
 #include <QCloseEvent>
 #include <QColor>
@@ -153,6 +155,32 @@
 namespace {
 inline short xFromLparam(long v) { return static_cast<short>(LOWORD(v)); }
 inline short yFromLparam(long v) { return static_cast<short>(HIWORD(v)); }
+// #67 性能页资源占用：进程工作集与 CPU 时间（100ns）。读失败返回 -1，界面显示「—」。
+inline qint64 processRssBytes()
+{
+    PROCESS_MEMORY_COUNTERS pmc{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+        return static_cast<qint64>(pmc.WorkingSetSize);
+    }
+    return -1;
+}
+inline qint64 processCpuTime100ns()
+{
+    FILETIME created{}, exited{}, kernel{}, user{};
+    if (GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) {
+        const auto ft = [](const FILETIME &f) {
+            return (static_cast<qint64>(f.dwHighDateTime) << 32)
+                   | static_cast<qint64>(f.dwLowDateTime);
+        };
+        return ft(kernel) + ft(user);
+    }
+    return -1;
+}
+}
+#else
+namespace {
+inline qint64 processRssBytes() { return -1; }
+inline qint64 processCpuTime100ns() { return -1; }
 }
 #endif
 
@@ -429,6 +457,25 @@ MainWindow::MainWindow(QWidget *parent, bool gpuCanvas)
     // HUD 背板磨砂采样源 = 画布视口（磨砂关时背板走 #242424 实底，不采样）
     m_metadata->setBackdropSource(m_canvas->viewport());
 
+    // Issue #67 性能页：采样默认开；RSS 只在一次加载窗口内 60ms 采样，结束即停。
+    ImagePerf::setLiveEnabled(m_perfSampling);
+    connect(m_metadata, &MetadataPanel::perfSamplingChanged,
+            this, &MainWindow::onPerfSamplingToggled);
+    connect(m_metadata, &MetadataPanel::clearCacheRequested,
+            this, &MainWindow::onPerfClearCache);
+    connect(m_metadata, &MetadataPanel::retestRequested, this, &MainWindow::onPerfRetest);
+    m_perfRssTimer = new QTimer(this);
+    m_perfRssTimer->setInterval(60);
+    connect(m_perfRssTimer, &QTimer::timeout, this, [this]() {
+        if (!m_perfLoadActive) {
+            return;
+        }
+        const qint64 rss = processRssBytes();
+        if (rss > m_perfPeakRss) {
+            m_perfPeakRss = rss;
+        }
+    });
+
     m_browser = new ThumbnailBrowser(m_cache, this);
     m_browser->hide();
     connect(m_browser, &ThumbnailBrowser::activateImage, this, &MainWindow::onActivateImage);
@@ -492,6 +539,16 @@ MainWindow::MainWindow(QWidget *parent, bool gpuCanvas)
                 onFullReady(path, image, true);
             });
     connect(m_cache, &ImageCache::loadFailed, this, &MainWindow::onLoadFailed);
+    // #67：重新测速解完（不上屏）→ 重新取本次真实阶段耗时刷新性能页。
+    connect(m_cache, &ImageCache::perfRetestFinished, this, [this](const QString &path) {
+        if (path != m_currentPath || !m_perfLoadActive) {
+            return;
+        }
+        if (m_perfSeq >= 0) {
+            PerfProbe::mark(m_perfSeq, "show-done", "retest");
+        }
+        perfFinishLoad();
+    });
 
     // —— 铬件：38px 单行顶栏 + 44px 底部控制岛 ——
     m_topBar = new Chrome::TopBar(this);
@@ -4622,6 +4679,8 @@ void MainWindow::loadAsync(const QString &path, bool preempt)
     m_pyramidProbePath.clear();
     m_hdrRefreshPath.clear();
     m_currentPath = path;
+    // #67：每次显式跳转/翻页开一条新的性能时间线（open 时刻 = 请求时刻）。
+    perfBeginLoad(path);
     m_frames->clear();
     // 冷开首绘策略：只信 JPEG/PNG/WebP 这类 ScaledSize 稳定可用的格式；
     // TIFF 等虽可能报支持，实际常退回整图解码（预览空帧），若也暂停重绘
@@ -5342,6 +5401,10 @@ void MainWindow::onLoadFailed(const QString &path, const QString &error,
     if (m_cache->isFullPending(path)) {
         return;
     }
+    // #67：真失败也结束本次性能窗口（停止 RSS 采样，耗时留空，不伪造数值）。
+    if (m_perfLoadActive && path == m_perfPath) {
+        perfFinishLoad();
+    }
     m_canvas->setTileRequestsEnabled(true);
     // 例如 ZIP 压缩 PSD 解码失败：收起上一次 PSD 残留的入口与面板
     if (!m_psdPath.isEmpty()) {
@@ -5583,6 +5646,7 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
         }
         PerfProbe::markImageShown();
         PerfProbe::mark(PerfProbe::currentSeq(), "show-preview", "");
+        perfNotePreview();
         // fitAllowUpscale=true：快帧只是全图的临时替身，按视口铺满上屏。否则
         // RAW 内嵌缩略图等比视口小时会被「拉伸小图像」的 100% 上限钳住，先显示
         // 小一圈、全图到达再弹大（全屏/大窗口下必现）。
@@ -5782,6 +5846,8 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
     syncViewModeActions();
     // #73：记下这次上屏的位图像素尺寸，供「全览→全分辨率」替换时换算缩放。
     m_lastShownPixelSize = display.size();
+    // #67：装图 + 适配缩放完成即「渲染上屏」终点；后面的元数据/铬件重排不计入。
+    PerfProbe::mark(PerfProbe::currentSeq(), "show-done", "");
     updateShowModeIcon();
     m_firstImage = false;
     updateCanvasLogo();
@@ -5820,6 +5886,8 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
     fitWindowToImage();
     // 装图全链路（含按图调窗引发的 resize→fit）结束，恢复写盘
     m_zoomSaveGuard = false;
+    // #67：本图阶段耗时 + 资源占用落到性能页（HUD 关着也只存快照，不额外画）。
+    perfFinishLoad();
 }
 
 // 360° 全景识别（派单 2026-11-20「识别结果与入口」）：只扫 JPEG 头部 XMP，
@@ -8956,6 +9024,46 @@ void MainWindow::runSmokeCommand(const QString &cmd)
             actToggleMeta->setChecked(!actToggleMeta->isChecked());
         }
     }
+    // #67 验真探针：切到性能页 / 点真实按钮 / 写当前读数（只走产品同一条链路）。
+    else if (c.startsWith(QLatin1String("hudpage:"))) {
+        if (m_metadata) {
+            m_metadata->setPage(c.endsWith(QLatin1String("perf")) ? 1 : 0);
+        }
+    }
+    else if (c.startsWith(QLatin1String("hudsegclick:"))) {
+        if (m_metadata) {
+            m_metadata->clickSegment(c.mid(12).toInt());
+        }
+    }
+    else if (c == QLatin1String("perfclear")) {
+        if (m_metadata && m_metadata->m_perfClearBtn) {
+            m_metadata->m_perfClearBtn->click();
+        }
+    }
+    else if (c == QLatin1String("perfretest")) {
+        if (m_metadata && m_metadata->m_perfRetestBtn) {
+            m_metadata->m_perfRetestBtn->setEnabled(true);
+            m_metadata->m_perfRetestBtn->click();
+        }
+    }
+    else if (c == QLatin1String("perftoggle")) {
+        if (m_metadata && m_metadata->m_perfSwitch) {
+            m_metadata->m_perfSwitch->click();
+        }
+    }
+    else if (c.startsWith(QLatin1String("perfreport"))) {
+        QString out = QStringLiteral("Temp/perf-report.txt");
+        if (c.startsWith(QLatin1String("perfreport:"))) {
+            out = c.mid(11).trimmed();
+        }
+        if (m_metadata) {
+            QFile f(out);
+            if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+                QTextStream ts(&f);
+                ts << m_metadata->perfProbeText();
+            }
+        }
+    }
     // 验收探针：合成 Esc 键（与真实按键同一条 keyPressEvent 链路），
     // 验证「HUD 可见时第一次 Esc 只关 HUD」的优先级
     else if (c == QLatin1String("esc")) {
@@ -8966,6 +9074,54 @@ void MainWindow::runSmokeCommand(const QString &cmd)
     // 验证失焦隐藏 HUD 且菜单勾选被清理
     else if (c == QLatin1String("deactivate")) {
         onActivationChanged(false);
+    }
+    // #68 验收探针：关闭当前可见设置窗（含 --smoke settings 创建的未登记实例），
+    // 便于随后 settingshudcheck 观察 HUD 是否保留。仅 --smoke 路径可达。
+    else if (c == QLatin1String("settingsclose")) {
+        SettingsDialog *dlg = qobject_cast<SettingsDialog *>(m_settingsDlg.data());
+        if (!dlg || !dlg->isVisible()) {
+            const QWidgetList tops = QApplication::topLevelWidgets();
+            for (QWidget *top : tops) {
+                if (auto *candidate = qobject_cast<SettingsDialog *>(top)) {
+                    if (candidate->isVisible()) {
+                        dlg = candidate;
+                        break;
+                    }
+                }
+            }
+        }
+        if (dlg) {
+            dlg->close();
+        }
+    }
+    // #68 验收探针：在设置窗激活后调用真实 onActivationChanged(false)，
+    // 落盘「是否识别为应用内顶层窗 + HUD/菜单勾选态」。只读观察，不改产品行为。
+    else if (c.startsWith(QLatin1String("settingshudcheck"))) {
+        const QString prefix = QStringLiteral("settingshudcheck:");
+        const QString out = c.startsWith(prefix) ? c.mid(prefix.size()).trimmed()
+                                                 : QStringLiteral("Temp/settings-hud-probe.txt");
+        const bool inApp = appInternalWindowActive();
+        // 只在设置窗确实激活时合成一次 ActivationChange(false)；关闭设置后
+        // 主窗是真的 active，强行合成会人为制造失活（探针自身污染验收）。
+        if (inApp) {
+            onActivationChanged(false);
+        }
+        QFile f(out);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            QTextStream ts(&f);
+            QWidget *aw = QApplication::activeWindow();
+            ts << "inAppTopLevel=" << (inApp ? 1 : 0)
+               << " hud=" << (m_metadata && m_metadata->isVisible()
+                              && !m_metadata->isClosing() ? 1 : 0)
+               << " menuhud=" << (actToggleMeta && actToggleMeta->isChecked() ? 1 : 0)
+               << " activeWindow=" << (aw ? QString::fromLatin1(aw->metaObject()->className())
+                                          : QStringLiteral("null"))
+               << " settingsVisible=" << (m_settingsDlg && m_settingsDlg->isVisible() ? 1 : 0)
+               << " popup=" << (QApplication::activePopupWidget() ? 1 : 0)
+               << " hudpage=" << (m_metadata ? m_metadata->page() : -1)
+               << " sampling=" << (m_metadata && m_metadata->perfSampling() ? 1 : 0)
+               << '\n';
+        }
     }
     // 验收探针：真实 Tab 语义（PSD→图层面板路由 / 普通图→HUD 开关）
     else if (c == QLatin1String("tab")) {
@@ -9641,6 +9797,7 @@ void MainWindow::runSmokeCommand(const QString &cmd)
                << " hud=" << (m_metadata && m_metadata->isVisible() && !m_metadata->isClosing() ? 1 : 0)
                << " menuhud=" << (actToggleMeta && actToggleMeta->isChecked() ? 1 : 0)
                << " hudfold=" << (m_metadata && m_metadata->histFolded() ? 1 : 0)
+               << " hudpage=" << (m_metadata ? m_metadata->page() : -1)
                << " hudgeo=" << (m_metadata && m_metadata->isVisible()
                                      ? QStringLiteral("%1,%2,%3,%4").arg(m_metadata->x())
                                            .arg(m_metadata->y())
@@ -13591,12 +13748,196 @@ void MainWindow::onTabPressed()
     }
 }
 
+// #68：判断失活是否由「本应用内另一个顶层窗」造成。
+// Qt/Windows 下非模态无边框 Dialog 激活时 activeWindow() 可能短暂为 null，
+// 故三重识别：① activeWindow() 非空且不是本窗（且没有弹层菜单）；
+// ② m_settingsDlg 可见且激活（onSettings 正常路径）；
+// ③ 扫描 topLevelWidgets 找激活的 SettingsDialog（--smoke settings 路径不写 m_settingsDlg）。
+// 切到别的程序时 activeWindow() 为 null、上述兜底也都不成立 → false。
+bool MainWindow::appInternalWindowActive() const
+{
+    if (QWidget *aw = QApplication::activeWindow()) {
+        if (aw != this && !QApplication::activePopupWidget()) {
+            return true;
+        }
+    }
+    if (m_settingsDlg && m_settingsDlg->isVisible() && m_settingsDlg->isActiveWindow()) {
+        return true;
+    }
+    const QWidgetList tops = QApplication::topLevelWidgets();
+    for (QWidget *top : tops) {
+        if (top != this && top->isVisible() && top->isActiveWindow()
+            && qobject_cast<const SettingsDialog *>(top)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // 应用激活状态变化：失活时立即收起信息 HUD 并清理可见状态（菜单勾选同步、
 // 无动画）；回到前台不自动恢复，必须由用户再次按 Tab 打开。
+// #68：应用内对话框（设置窗）激活时直接返回，HUD 保持可见（被设置窗遮挡正常），
+// 关闭设置后仍在原位；真正失活（切到别的程序）仍走原 hideNow 路径。
 void MainWindow::onActivationChanged(bool active)
 {
-    if (!active && m_metadata && m_metadata->isVisible() && !m_metadata->isClosing()) {
-        m_metadata->hideNow();
+    if (!active) {
+        if (appInternalWindowActive()) {
+            return;
+        }
+        if (m_metadata && m_metadata->isVisible() && !m_metadata->isClosing()) {
+            m_metadata->hideNow();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Issue #67：图片信息 HUD「性能」页采样。
+// 只读 PerfProbe 已有阶段时间戳 + 进程工作集/CPU 时间；不新增解码、不读盘。
+// ---------------------------------------------------------------------------
+
+void MainWindow::perfBeginLoad(const QString &path, bool force)
+{
+    // 上一张的测速若因换图被代次丢弃，按钮也要复位（不能卡在「测速中…」）。
+    if (m_metadata && m_metadata->m_perfRetestBtn) {
+        m_metadata->m_perfRetestBtn->setEnabled(true);
+        m_metadata->m_perfRetestBtn->setText(tr("重新测速"));
+    }
+    m_perfLoadActive = true;
+    m_perfPath = path;
+    m_perfClock.start();
+    m_perfCpuStart = processCpuTime100ns();
+    m_perfRssStart = processRssBytes();
+    m_perfPeakRss = m_perfRssStart;
+    // 新图开始就把上一张的耗时清掉（资源占用稍后由本次加载填），避免性能页
+    // 在「预览已出、全量未到」的空窗里挂着上一张的数据。
+    m_perfSnapshot = ImagePerf::Snapshot();
+    m_perfSnapshot.path = path;
+    if (m_metadata) {
+        m_metadata->setPerformance(m_perfSnapshot);
+    }
+    if (m_perfRssTimer) {
+        m_perfRssTimer->start();
+    }
+    m_perfOneShot = force && !m_perfSampling;
+    if (m_perfSampling || force) {
+        if (m_perfOneShot) {
+            ImagePerf::setLiveEnabled(true);   // 单次测速：本窗口临时采集
+        }
+        const QByteArray detail = QFileInfo(path).fileName().toUtf8();
+        m_perfSeq = PerfProbe::begin("nav", detail.constData());
+    } else {
+        // 采样关闭：只开时间线之外的东西，耗时保持空快照（上面已清）。
+        m_perfSeq = -1;
+    }
+}
+
+void MainWindow::perfNotePreview()
+{
+    if (!m_perfLoadActive) {
+        return;
+    }
+    const qint64 rss = processRssBytes();
+    if (rss > m_perfPeakRss) {
+        m_perfPeakRss = rss;
+    }
+}
+
+void MainWindow::perfFinishLoad()
+{
+    if (m_perfRssTimer) {
+        m_perfRssTimer->stop();
+    }
+    if (!m_perfLoadActive) {
+        return;
+    }
+    const qint64 rss = processRssBytes();
+    if (rss > m_perfPeakRss) {
+        m_perfPeakRss = rss;
+    }
+    const qint64 cpuEnd = processCpuTime100ns();
+    const qint64 elapsedMs = m_perfClock.isValid() ? m_perfClock.elapsed() : -1;
+
+    ImagePerf::Snapshot snapshot;
+    if (m_perfSeq >= 0) {
+        snapshot = ImagePerf::summarize(ImagePerf::timelineFor(m_perfSeq), m_perfPath);
+    } else {
+        snapshot.path = m_perfPath;
+    }
+    snapshot.pixelBytes = m_currentImage.isNull()
+                              ? (m_sourceImage.isNull() ? -1 : m_sourceImage.sizeInBytes())
+                              : m_currentImage.sizeInBytes();
+    snapshot.rssBytes = rss;
+    snapshot.peakRssBytes = m_perfPeakRss;
+    if (cpuEnd >= 0 && m_perfCpuStart >= 0 && elapsedMs > 0) {
+        const double cpuMs = double(cpuEnd - m_perfCpuStart) / 10000.0;
+        snapshot.cpuPercent = qBound(0.0, cpuMs / elapsedMs * 100.0, 100.0 * 32.0);
+        snapshot.coresUsed = snapshot.cpuPercent / 100.0;
+    }
+    snapshot.cacheUsedBytes = m_cache ? m_cache->fullCacheBytes() : -1;
+    snapshot.cacheLimitBytes = m_cache ? qint64(m_cache->fullCacheLimitMb()) * 1024 * 1024 : -1;
+    m_perfSnapshot = snapshot;
+    m_perfLoadActive = false;
+    if (m_perfOneShot) {
+        m_perfOneShot = false;
+        ImagePerf::setLiveEnabled(m_perfSampling);
+    }
+    if (m_metadata) {
+        m_metadata->setPerformance(m_perfSnapshot);
+        if (m_metadata->m_perfRetestBtn) {
+            m_metadata->m_perfRetestBtn->setEnabled(true);
+            m_metadata->m_perfRetestBtn->setText(tr("重新测速"));
+        }
+    }
+}
+
+void MainWindow::perfRefreshPanel()
+{
+    if (!m_metadata) {
+        return;
+    }
+    m_perfSnapshot.cacheUsedBytes = m_cache ? m_cache->fullCacheBytes() : -1;
+    m_perfSnapshot.cacheLimitBytes = m_cache ? qint64(m_cache->fullCacheLimitMb()) * 1024 * 1024
+                                             : -1;
+    m_metadata->setPerformance(m_perfSnapshot);
+}
+
+void MainWindow::onPerfClearCache()
+{
+    if (!m_cache) {
+        return;
+    }
+    // 真清理：ImageCache 同步回填内存账本；屏上 QImage 由 MainWindow 持有，画面不消失。
+    m_cache->clearFull();
+    m_perfSnapshot.cacheCleared = true;
+    m_perfSnapshot.cacheUsedBytes = m_cache->fullCacheBytes();
+    m_perfSnapshot.cacheLimitBytes = qint64(m_cache->fullCacheLimitMb()) * 1024 * 1024;
+    perfRefreshPanel();
+}
+
+void MainWindow::onPerfRetest()
+{
+    if (!m_cache || m_currentPath.isEmpty()) {
+        return;
+    }
+    // 真绕过缓存：ImageCache::requestRetest 先移除条目再走 Heavy 解码，且不上屏。
+    perfBeginLoad(m_currentPath, /*force=*/true);
+    if (m_metadata && m_metadata->m_perfRetestBtn) {
+        m_metadata->m_perfRetestBtn->setEnabled(false);
+        m_metadata->m_perfRetestBtn->setText(tr("测速中…"));
+    }
+    m_cache->requestRetest(m_currentPath, m_lastPreviewSize);
+}
+
+void MainWindow::onPerfSamplingToggled(bool on)
+{
+    m_perfSampling = on;
+    ImagePerf::setLiveEnabled(on);
+    if (!on) {
+        // 关闭即停：丢弃进行中的时间线，当前图耗时显示「—」；资源占用仍读实时值。
+        m_perfSeq = -1;
+        m_perfSnapshot.sampled = false;
+        m_perfSnapshot.path = m_currentPath;
+        perfRefreshPanel();
     }
 }
 

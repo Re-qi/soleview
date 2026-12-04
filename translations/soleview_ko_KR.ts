@@ -2076,6 +2076,14 @@
             <source>打印预览…</source>
             <translation>인쇄 미리보기…</translation>
         </message>
+        <message>
+            <source>测速中…</source>
+            <translation>측정 중…</translation>
+        </message>
+        <message>
+            <source>重新测速</source>
+            <translation>다시 측정</translation>
+        </message>
 </context>
         <context>
         <name>MetadataPanel</name>
@@ -2267,7 +2275,179 @@
             <source>EXIF</source>
             <translation>EXIF</translation>
         </message>
-    </context>
+            <message>
+            <source>性能</source>
+            <translation>성능</translation>
+        </message>
+        <message>
+            <source>性能检测</source>
+            <translation>성능 측정</translation>
+        </message>
+        <message>
+            <source>清理缓存</source>
+            <translation>캐시 지우기</translation>
+        </message>
+        <message>
+            <source>重新测速</source>
+            <translation>다시 측정</translation>
+        </message>
+        <message>
+            <source>清空主帧缓存（当前画面保留，可重新解码恢复）</source>
+            <translation>기본 프레임 캐시를 비웁니다(화면 유지, 필요 시 다시 디코딩)</translation>
+        </message>
+        <message>
+            <source>绕过缓存重新解码本图并刷新耗时明细</source>
+            <translation>캐시를 우회해 다시 디코딩하고 소요 시간을 갱신합니다</translation>
+        </message>
+        <message>
+            <source>概览</source>
+            <translation>개요</translation>
+        </message>
+        <message>
+            <source>总耗时</source>
+            <translation>총 소요 시간</translation>
+        </message>
+        <message>
+            <source>加载路径</source>
+            <translation>로드 경로</translation>
+        </message>
+        <message>
+            <source>缓存状态</source>
+            <translation>캐시 상태</translation>
+        </message>
+        <message>
+            <source>链路耗时</source>
+            <translation>단계별 소요 시간</translation>
+        </message>
+        <message>
+            <source>信息探测</source>
+            <translation>정보 탐색</translation>
+        </message>
+        <message>
+            <source>首帧预览</source>
+            <translation>첫 미리보기</translation>
+        </message>
+        <message>
+            <source>图像解码</source>
+            <translation>이미지 디코딩</translation>
+        </message>
+        <message>
+            <source>色彩转换</source>
+            <translation>색 변환</translation>
+        </message>
+        <message>
+            <source>渲染上屏</source>
+            <translation>화면 렌더링</translation>
+        </message>
+        <message>
+            <source>资源占用</source>
+            <translation>리소스 사용량</translation>
+        </message>
+        <message>
+            <source>像素缓冲</source>
+            <translation>픽셀 버퍼</translation>
+        </message>
+        <message>
+            <source>加载峰值</source>
+            <translation>로드 최대치</translation>
+        </message>
+        <message>
+            <source>进程占用</source>
+            <translation>프로세스 메모리</translation>
+        </message>
+        <message>
+            <source>CPU 占用</source>
+            <translation>CPU 사용량</translation>
+        </message>
+        <message>
+            <source>主缓存命中</source>
+            <translation>기본 캐시 적중</translation>
+        </message>
+        <message>
+            <source>常规解码</source>
+            <translation>일반 디코딩</translation>
+        </message>
+        <message>
+            <source>RAW 解码</source>
+            <translation>RAW 디코딩</translation>
+        </message>
+        <message>
+            <source>HEIF 解码</source>
+            <translation>HEIF 디코딩</translation>
+        </message>
+        <message>
+            <source>PSD 合成预览</source>
+            <translation>PSD 합성 미리보기</translation>
+        </message>
+        <message>
+            <source>SVG 栅格化</source>
+            <translation>SVG 래스터화</translation>
+        </message>
+        <message>
+            <source>压缩包解码</source>
+            <translation>압축 파일 디코딩</translation>
+        </message>
+        <message>
+            <source>扩展格式解码</source>
+            <translation>확장 형식 디코딩</translation>
+        </message>
+        <message>
+            <source>启动预解码复用</source>
+            <translation>시작 사전 디코딩 재사용</translation>
+        </message>
+        <message>
+            <source>大图总览降采样</source>
+            <translation>전체 보기 다운샘플(대형 이미지)</translation>
+        </message>
+        <message>
+            <source>TIFF 快帧</source>
+            <translation>TIFF 빠른 프레임</translation>
+        </message>
+        <message>
+            <source>快帧预览 → %1</source>
+            <translation>빠른 미리보기 → %1</translation>
+        </message>
+        <message>
+            <source>已清理（主缓存 %1）</source>
+            <translation>지움(기본 캐시 %1)</translation>
+        </message>
+        <message>
+            <source>命中（主缓存）</source>
+            <translation>적중(기본 캐시)</translation>
+        </message>
+        <message>
+            <source>未命中（本次解码）</source>
+            <translation>미적중(이번에 디코딩)</translation>
+        </message>
+        <message>
+            <source>未采样</source>
+            <translation>측정 안 됨</translation>
+        </message>
+        <message>
+            <source>%1% (单核)</source>
+            <translation>%1% (단일 코어)</translation>
+        </message>
+        <message>
+            <source>%1% (%2 核)</source>
+            <translation>%1% (%2 코어)</translation>
+        </message>
+        <message>
+            <source>性能检测已关闭：耗时未采样</source>
+            <translation>성능 측정이 꺼져 있습니다: 시간이 측정되지 않음</translation>
+        </message>
+        <message>
+            <source>尚未采集：打开图片或点「重新测速」</source>
+            <translation>아직 데이터 없음: 이미지를 열거나 '다시 측정'을 누르세요</translation>
+        </message>
+        <message>
+            <source>主缓存 %1 / %2</source>
+            <translation>기본 캐시 %1 / %2</translation>
+        </message>
+        <message>
+            <source>性能检测已关闭（当前为单次测速数据）</source>
+            <translation>성능 측정이 꺼져 있습니다(단발 측정값 표시)</translation>
+        </message>
+</context>
         <context>
         <name>PsdLoader</name>
         <message>

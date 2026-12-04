@@ -10,7 +10,9 @@
 #include <QWidget>
 
 #include "UiStyle.h"   // hud:: 材质令牌用于成员默认值
+#include "ImagePerf.h"
 
+class QCheckBox;
 class QGridLayout;
 class QLabel;
 class QPushButton;
@@ -21,12 +23,16 @@ class HistogramView;
 class HudBackdrop;
 class HudEffect;
 class WrappingLabel;
+class PageSegments;
+class PerfBar;
 
 // 图片信息 HUD（左上覆盖层，Tab-HUD 设计定稿 2026-11-13）。
-// 结构：30px 标题栏（「图片信息」+ 右侧 28×28 复制/关闭）→ 键值 grid
-//       （键列 76、列间 8、行框 18、行间 2；组间 4+1px 细分隔+4；有值才显示，
-//       长值 WrapAnywhere 换行读全，Tooltip/复制保留全文）→ GPS 行下「在地图中
-//       查看」中性文字链接 → 底部可折叠直方图（默认展开，折叠态跨切图保持）。
+// 结构：30px 标题栏（「图片信息」+ 右侧 28×28 复制/关闭）→ 28px 两段式分段控件
+//       （信息｜性能，#67）→ 信息页键值 grid（键列 76、列间 8、行框 18、行间 2；
+//       组间 4+1px 细分隔+4；有值才显示，长值 WrapAnywhere 换行读全，Tooltip/复制
+//       保留全文）→ GPS 行下「在地图中查看」中性文字链接 → 底部可折叠直方图。
+//       「性能」页展示真实加载链路耗时（PerfProbe 阶段时间戳）与进程资源占用，
+//       不改变信息页任何内容与顺序；切换只改可见性。
 // 材质：固定深色（亮暗主题同套）。磨砂材质开（config/ui/blur_material）时背板
 //       实时采样画布做 ~20px 模糊 + #212121@91% 染色；关/不可用时回退 #242424
 //       实底。外圆角 12、1px 白 16% 边界，阴影经 HudEffect（下 5 / 模糊 18 / 强度随主题）。
@@ -87,10 +93,31 @@ public:
     // 验收探针：复制参数按钮（smoke 命令 hudcopy 触发 click，验证真实剪贴板动作）
     QPushButton *m_copyBtn = nullptr;
 
+    // —— 性能页（Issue #67）——
+    // 0 = 信息页（原布局原样），1 = 性能页。切换只改可见性，不重建信息页内容。
+    int page() const { return m_page; }
+    void setPage(int index);
+    // 段位命中区（面板坐标）：与 HdrPanel 同口径，冒烟探针按它发真实点击。
+    QRect segmentGeometry(int index) const;
+    // 验收探针：按 segmentGeometry 命中区发真实按下/松开（与鼠标点击同一链路）。
+    void clickSegment(int index);
+    // 性能数据（MainWindow 在装图完成/重测完成后下发；真实埋点，不估算）。
+    void setPerformance(const ImagePerf::Snapshot &snapshot);
+    bool perfSampling() const { return m_perfOn; }
+    // 验收探针：把当前页、分段几何、各项文本与状态写盘（格式 key=value）。
+    QString perfProbeText() const;
+    QPushButton *m_perfClearBtn = nullptr;
+    QPushButton *m_perfRetestBtn = nullptr;
+    QCheckBox *m_perfSwitch = nullptr;
+
 signals:
     void closed();
     void copied();   // 复制参数成功（MainWindow 负责 toast 反馈）
     void heightChanged();   // 直方图折叠/展开改了内容高度（MainWindow 重排浮层几何）
+    // 性能页真实动作：清理主帧缓存 / 绕过缓存重新解码 / 采集开关变化。
+    void clearCacheRequested();
+    void retestRequested();
+    void perfSamplingChanged(bool on);
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
@@ -99,6 +126,11 @@ protected:
 
 private:
     void buildUi();
+    void buildPerfPage();
+    void applyPerfTheme();
+    void syncPageVisibility();
+    void renderPerformance();
+    QString routeText(ImagePerf::Route route) const;
     void ensureContent();
     void clear();
     void rebuildGrid();
@@ -126,6 +158,24 @@ private:
     QWidget *m_histBody = nullptr;
     HistogramView *m_histogram = nullptr;
     QFrame *m_histSep = nullptr;
+    QWidget *m_histSepHolder = nullptr;
+    // 直方图展开态独立于当前页：切到性能页再切回不改变用户此前的折叠选择。
+    bool m_histExpanded = true;
+
+    // —— 性能页（Issue #67）——
+    PageSegments *m_segments = nullptr;
+    QWidget *m_perfPage = nullptr;
+    PerfBar *m_perfBar = nullptr;
+    QLabel *m_perfStatus = nullptr;
+    QLabel *m_perfTotalVal = nullptr;
+    QLabel *m_perfRouteVal = nullptr;
+    QLabel *m_perfCacheVal = nullptr;
+    QLabel *m_perfLinkVal[5] = {};
+    QLabel *m_perfResVal[4] = {};
+    QList<QLabel *> m_perfDots;
+    int m_page = 0;
+    bool m_perfOn = true;                 // 性能检测默认开（轻量时间戳采样）
+    ImagePerf::Snapshot m_perf;
 
     QPointer<QWidget> m_backdropSource;
     HudBackdrop *m_backdrop = nullptr;

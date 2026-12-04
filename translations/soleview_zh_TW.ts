@@ -2076,6 +2076,14 @@
             <source>打印预览…</source>
             <translation>列印預覽…</translation>
         </message>
+        <message>
+            <source>测速中…</source>
+            <translation>測速中…</translation>
+        </message>
+        <message>
+            <source>重新测速</source>
+            <translation>重新測速</translation>
+        </message>
 </context>
         <context>
         <name>MetadataPanel</name>
@@ -2267,7 +2275,179 @@
             <source>EXIF</source>
             <translation>EXIF</translation>
         </message>
-    </context>
+            <message>
+            <source>性能</source>
+            <translation>效能</translation>
+        </message>
+        <message>
+            <source>性能检测</source>
+            <translation>效能偵測</translation>
+        </message>
+        <message>
+            <source>清理缓存</source>
+            <translation>清理快取</translation>
+        </message>
+        <message>
+            <source>重新测速</source>
+            <translation>重新測速</translation>
+        </message>
+        <message>
+            <source>清空主帧缓存（当前画面保留，可重新解码恢复）</source>
+            <translation>清除主幀快取（目前畫面保留，需要時重新解碼）</translation>
+        </message>
+        <message>
+            <source>绕过缓存重新解码本图并刷新耗时明细</source>
+            <translation>繞過快取重新解碼本圖並更新耗時明細</translation>
+        </message>
+        <message>
+            <source>概览</source>
+            <translation>概覽</translation>
+        </message>
+        <message>
+            <source>总耗时</source>
+            <translation>總耗時</translation>
+        </message>
+        <message>
+            <source>加载路径</source>
+            <translation>載入路徑</translation>
+        </message>
+        <message>
+            <source>缓存状态</source>
+            <translation>快取狀態</translation>
+        </message>
+        <message>
+            <source>链路耗时</source>
+            <translation>鏈路耗時</translation>
+        </message>
+        <message>
+            <source>信息探测</source>
+            <translation>資訊探測</translation>
+        </message>
+        <message>
+            <source>首帧预览</source>
+            <translation>首幀預覽</translation>
+        </message>
+        <message>
+            <source>图像解码</source>
+            <translation>圖像解碼</translation>
+        </message>
+        <message>
+            <source>色彩转换</source>
+            <translation>色彩轉換</translation>
+        </message>
+        <message>
+            <source>渲染上屏</source>
+            <translation>渲染上屏</translation>
+        </message>
+        <message>
+            <source>资源占用</source>
+            <translation>資源佔用</translation>
+        </message>
+        <message>
+            <source>像素缓冲</source>
+            <translation>像素緩衝</translation>
+        </message>
+        <message>
+            <source>加载峰值</source>
+            <translation>載入峰值</translation>
+        </message>
+        <message>
+            <source>进程占用</source>
+            <translation>程序佔用</translation>
+        </message>
+        <message>
+            <source>CPU 占用</source>
+            <translation>CPU 佔用</translation>
+        </message>
+        <message>
+            <source>主缓存命中</source>
+            <translation>主快取命中</translation>
+        </message>
+        <message>
+            <source>常规解码</source>
+            <translation>一般解碼</translation>
+        </message>
+        <message>
+            <source>RAW 解码</source>
+            <translation>RAW 解碼</translation>
+        </message>
+        <message>
+            <source>HEIF 解码</source>
+            <translation>HEIF 解碼</translation>
+        </message>
+        <message>
+            <source>PSD 合成预览</source>
+            <translation>PSD 合成預覽</translation>
+        </message>
+        <message>
+            <source>SVG 栅格化</source>
+            <translation>SVG 點陣化</translation>
+        </message>
+        <message>
+            <source>压缩包解码</source>
+            <translation>壓縮檔解碼</translation>
+        </message>
+        <message>
+            <source>扩展格式解码</source>
+            <translation>擴充格式解碼</translation>
+        </message>
+        <message>
+            <source>启动预解码复用</source>
+            <translation>啟動預解碼重用</translation>
+        </message>
+        <message>
+            <source>大图总览降采样</source>
+            <translation>大圖總覽降採樣</translation>
+        </message>
+        <message>
+            <source>TIFF 快帧</source>
+            <translation>TIFF 快幀</translation>
+        </message>
+        <message>
+            <source>快帧预览 → %1</source>
+            <translation>快幀預覽 → %1</translation>
+        </message>
+        <message>
+            <source>已清理（主缓存 %1）</source>
+            <translation>已清理（主快取 %1）</translation>
+        </message>
+        <message>
+            <source>命中（主缓存）</source>
+            <translation>命中（主快取）</translation>
+        </message>
+        <message>
+            <source>未命中（本次解码）</source>
+            <translation>未命中（本次解碼）</translation>
+        </message>
+        <message>
+            <source>未采样</source>
+            <translation>未取樣</translation>
+        </message>
+        <message>
+            <source>%1% (单核)</source>
+            <translation>%1% (單核)</translation>
+        </message>
+        <message>
+            <source>%1% (%2 核)</source>
+            <translation>%1% (%2 核)</translation>
+        </message>
+        <message>
+            <source>性能检测已关闭：耗时未采样</source>
+            <translation>效能偵測已關閉：耗時未取樣</translation>
+        </message>
+        <message>
+            <source>尚未采集：打开图片或点「重新测速」</source>
+            <translation>尚未收集：開啟圖片或按「重新測速」</translation>
+        </message>
+        <message>
+            <source>主缓存 %1 / %2</source>
+            <translation>主快取 %1 / %2</translation>
+        </message>
+        <message>
+            <source>性能检测已关闭（当前为单次测速数据）</source>
+            <translation>效能偵測已關閉（目前為單次測速資料）</translation>
+        </message>
+</context>
         <context>
         <name>PsdLoader</name>
         <message>
