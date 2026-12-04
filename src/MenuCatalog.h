@@ -123,6 +123,7 @@ inline const Node kNodes[] = {
     {"parent_openwith","open-with",    Parent, true,  "group_file"},
     {"open_editor",    "pencil",       Leaf,   true,  "parent_openwith"},
     {"print",          "printer",      Fixed,  true,  "group_file"},
+    {"print_preview",  "printer",      Fixed,  true,  "group_file"},
     // —— 危险操作（唯一可配置入口继承父开关）——
     {"group_danger",   "trash",        Section,true,  ""},
     {"delete_file",    "trash",        Single,   true,  "group_danger"},
@@ -289,6 +290,7 @@ inline const char *labelSource(const QString &id)
     if (id == QLatin1String("parent_copymore"))   return QT_TRANSLATE_NOOP("AppMenu", "复制更多");
     if (id == QLatin1String("parent_openwith"))   return QT_TRANSLATE_NOOP("AppMenu", "打开方式");
     if (id == QLatin1String("print"))             return QT_TRANSLATE_NOOP("AppMenu", "打印…");
+    if (id == QLatin1String("print_preview"))     return QT_TRANSLATE_NOOP("AppMenu", "打印预览…");
     if (id == QLatin1String("delete_file"))       return QT_TRANSLATE_NOOP("AppMenu", "删除");
     if (id == QLatin1String("settings"))          return QT_TRANSLATE_NOOP("AppMenu", "设置…");
     if (id == QLatin1String("about"))             return QT_TRANSLATE_NOOP("AppMenu", "关于 SoleView");

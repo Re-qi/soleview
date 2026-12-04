@@ -334,7 +334,11 @@
             <source>打开…</source>
             <translation>開啟…</translation>
         </message>
-    </context>
+            <message>
+            <source>打印预览…</source>
+            <translation>列印預覽…</translation>
+        </message>
+</context>
         <context>
         <name>BatchConvertDialog</name>
         <message>
@@ -2068,7 +2072,11 @@
             <source>设置</source>
             <translation>設定</translation>
         </message>
-    </context>
+            <message>
+            <source>打印预览…</source>
+            <translation>列印預覽…</translation>
+        </message>
+</context>
         <context>
         <name>MetadataPanel</name>
         <message>
@@ -5135,6 +5143,89 @@ https://github.com/xdsT2/soleview</translation>
         <message>
             <source>图片超出可解码尺寸</source>
             <translation>圖片超出可解碼尺寸</translation>
+        </message>
+    </context>
+    <context>
+        <name>PrintPreviewDialog</name>
+        <message>
+            <source>打印预览</source>
+            <translation>列印預覽</translation>
+        </message>
+        <message>
+            <source>自动（按图像）</source>
+            <translation>自動（依影像）</translation>
+        </message>
+        <message>
+            <source>纵向</source>
+            <translation>縱向</translation>
+        </message>
+        <message>
+            <source>横向</source>
+            <translation>橫向</translation>
+        </message>
+        <message>
+            <source>适应页面</source>
+            <translation>適合頁面</translation>
+        </message>
+        <message>
+            <source>1:1 实际尺寸</source>
+            <translation>1:1 實際尺寸</translation>
+        </message>
+        <message>
+            <source>纸张方向</source>
+            <translation>紙張方向</translation>
+        </message>
+        <message>
+            <source>打印模式</source>
+            <translation>列印模式</translation>
+        </message>
+        <message>
+            <source>页边距</source>
+            <translation>邊界</translation>
+        </message>
+        <message>
+            <source>左</source>
+            <translation>左</translation>
+        </message>
+        <message>
+            <source>上</source>
+            <translation>上</translation>
+        </message>
+        <message>
+            <source>右</source>
+            <translation>右</translation>
+        </message>
+        <message>
+            <source>下</source>
+            <translation>下</translation>
+        </message>
+        <message>
+            <source>图像 %1 × %2 像素 · 实际尺寸 %3 × %4 mm · %5 dpi</source>
+            <translation>影像 %1 × %2 像素 · 實際尺寸 %3 × %4 mm · %5 dpi</translation>
+        </message>
+        <message>
+            <source>未找到 EXIF DPI，按 96 dpi 估算（@96）</source>
+            <translation>找不到 EXIF DPI，以 96 dpi 估算（@96）</translation>
+        </message>
+        <message>
+            <source>DPI 来自 EXIF</source>
+            <translation>DPI 來自 EXIF</translation>
+        </message>
+        <message>
+            <source>页边距已按打印机硬边距下限钳制</source>
+            <translation>邊界已依印表機硬體下限調整</translation>
+        </message>
+        <message>
+            <source>1:1 超出可打印区，已按页边距裁切（未缩小）</source>
+            <translation>1:1 超出可列印範圍，已依邊界裁切（未縮小）</translation>
+        </message>
+        <message>
+            <source>打印…</source>
+            <translation>列印…</translation>
+        </message>
+        <message>
+            <source>关闭</source>
+            <translation>關閉</translation>
         </message>
     </context>
 </TS>

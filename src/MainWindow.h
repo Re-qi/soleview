@@ -176,6 +176,7 @@ private slots:
     void onOpen(OpenSource source = OpenSource::None);
     void onSaveAs();
     void onPrint();
+    void onPrintPreview();          // X-1 / #13：独立打印预览入口（Ctrl+Shift+P）
     void onBatchConvert();
     void onSettings();
     // 「深色模式」勾选态跟随实际生效的主题（跟随系统时显示系统解析出的实际模式）。
@@ -491,6 +492,7 @@ private:
     QAction *actOpenFolder = nullptr;
     QAction *actSaveAs = nullptr;
     QAction *actPrint = nullptr;
+    QAction *actPrintPreview = nullptr;
     QAction *actBatchConvert = nullptr;
     // 设置对话框改为非模态打开（2026-11-09）：模态时 Qt 会把主窗口在 Win32 层
     // disabled，鼠标消息到不了主窗口，标题栏拖动随之失效（需求池「设置打开时主窗口

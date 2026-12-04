@@ -334,7 +334,11 @@
             <source>打开…</source>
             <translation>열기…</translation>
         </message>
-    </context>
+            <message>
+            <source>打印预览…</source>
+            <translation>인쇄 미리보기…</translation>
+        </message>
+</context>
         <context>
         <name>BatchConvertDialog</name>
         <message>
@@ -2068,7 +2072,11 @@
             <source>设置</source>
             <translation>설정</translation>
         </message>
-    </context>
+            <message>
+            <source>打印预览…</source>
+            <translation>인쇄 미리보기…</translation>
+        </message>
+</context>
         <context>
         <name>MetadataPanel</name>
         <message>
@@ -5135,6 +5143,89 @@ https://github.com/xdsT2/soleview</translation>
         <message>
             <source>图片超出可解码尺寸</source>
             <translation>이미지가 디코딩 가능한 크기를 초과했습니다</translation>
+        </message>
+    </context>
+    <context>
+        <name>PrintPreviewDialog</name>
+        <message>
+            <source>打印预览</source>
+            <translation>인쇄 미리보기</translation>
+        </message>
+        <message>
+            <source>自动（按图像）</source>
+            <translation>자동 (이미지 기준)</translation>
+        </message>
+        <message>
+            <source>纵向</source>
+            <translation>세로</translation>
+        </message>
+        <message>
+            <source>横向</source>
+            <translation>가로</translation>
+        </message>
+        <message>
+            <source>适应页面</source>
+            <translation>페이지에 맞추기</translation>
+        </message>
+        <message>
+            <source>1:1 实际尺寸</source>
+            <translation>1:1 실제 크기</translation>
+        </message>
+        <message>
+            <source>纸张方向</source>
+            <translation>용지 방향</translation>
+        </message>
+        <message>
+            <source>打印模式</source>
+            <translation>인쇄 모드</translation>
+        </message>
+        <message>
+            <source>页边距</source>
+            <translation>여백</translation>
+        </message>
+        <message>
+            <source>左</source>
+            <translation>왼쪽</translation>
+        </message>
+        <message>
+            <source>上</source>
+            <translation>위</translation>
+        </message>
+        <message>
+            <source>右</source>
+            <translation>오른쪽</translation>
+        </message>
+        <message>
+            <source>下</source>
+            <translation>아래</translation>
+        </message>
+        <message>
+            <source>图像 %1 × %2 像素 · 实际尺寸 %3 × %4 mm · %5 dpi</source>
+            <translation>이미지 %1 × %2 픽셀 · 실제 크기 %3 × %4 mm · %5 dpi</translation>
+        </message>
+        <message>
+            <source>未找到 EXIF DPI，按 96 dpi 估算（@96）</source>
+            <translation>EXIF DPI가 없어 96 dpi로 추정합니다 (@96)</translation>
+        </message>
+        <message>
+            <source>DPI 来自 EXIF</source>
+            <translation>EXIF의 DPI</translation>
+        </message>
+        <message>
+            <source>页边距已按打印机硬边距下限钳制</source>
+            <translation>여백이 프린터 하드 여백 하한으로 조정됨</translation>
+        </message>
+        <message>
+            <source>1:1 超出可打印区，已按页边距裁切（未缩小）</source>
+            <translation>1:1이 인쇄 가능 영역을 초과하여 여백대로 잘랐습니다 (축소하지 않음)</translation>
+        </message>
+        <message>
+            <source>打印…</source>
+            <translation>인쇄…</translation>
+        </message>
+        <message>
+            <source>关闭</source>
+            <translation>닫기</translation>
         </message>
     </context>
 </TS>

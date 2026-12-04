@@ -54,8 +54,14 @@
 #include <QPainter>
 #include <QSettings>
 #include <QPixmap>
+#include <QComboBox>
+#include <QDoubleSpinBox>
 #include <QPrintDialog>
 #include <QPrinter>
+#include "PrintLayout.h"
+#include "PrintRender.h"
+#include "PrintPreviewDialog.h"
+#include "ExifParser.h"
 #include <QProcess>
 #include <QStandardPaths>
 #include <QPropertyAnimation>
@@ -2245,6 +2251,9 @@ void MainWindow::createActions()
     m_actions.insert(QStringLiteral("openfolder"), actOpenFolder);
     actSaveAs = mk(tr("另存为…(&S)"), QKeySequence::SaveAs, &MainWindow::onSaveAs);
     actPrint = mk(tr("打印"), QKeySequence::Print, &MainWindow::onPrint);          // Ctrl+P
+    // X-1 / #13：打印预览是独立入口，Ctrl+P 原生 QPrintDialog 语义不变。
+    actPrintPreview = mk(tr("打印预览…"), QKeySequence(QStringLiteral("Ctrl+Shift+P")),
+                         &MainWindow::onPrintPreview);
     actBatchConvert = mk(tr("批量转换(&B)"), QKeySequence(QStringLiteral("Ctrl+T")), &MainWindow::onBatchConvert);
     // Honeyview：F5 = 设置。F9 保留为副键（旧标签与文档一直写 F9）
     actSettings = mk(tr("设置(&C)"), QKeySequence(QStringLiteral("F5")), &MainWindow::onSettings);
@@ -2553,6 +2562,7 @@ void MainWindow::registerCommands()
         { Cmd::FileOpenFolder, actOpenFolder },
         { Cmd::FileSaveAs, actSaveAs },
         { Cmd::FilePrint, actPrint },
+        { Cmd::FilePrintPreview, actPrintPreview },
         { Cmd::FileBatchConvert, actBatchConvert },
         { Cmd::FileClose, actClose },
         { Cmd::FileQuit, actQuit },
@@ -3120,6 +3130,7 @@ QMenu *MainWindow::buildEditMenu()
         ->setIcon(menuActionIcon("imageproc"));
     add(actWallpaper, "monitor");
     add(actPrint, "printer");
+    add(actPrintPreview, "printer");
     add(actOpenWithEditor, "pencil");
     UiStyle::polishMenu(menu);
     return menu;
@@ -3280,6 +3291,7 @@ QMenu *MainWindow::buildHamburgerMenu()
     addHamburgerAction(menu, actSaveAs, "save-edit");
     addHamburgerAction(menu, actRename, "pencil");
     addHamburgerAction(menu, actPrint, "printer", "print");
+    addHamburgerAction(menu, actPrintPreview, "printer", "print_preview");
     menu->addSeparator();
 
     // —— 幻灯片播放 › ——
@@ -3934,6 +3946,10 @@ QMenu *MainWindow::buildContextMenu()
         decorate(actPrint, "printer", AppMenu::label(QLatin1String("print")),
                  QString(), false, false);
         actPrint->setProperty(CtxMenu::kIdProp, QLatin1String("print"));
+        file->addAction(actPrintPreview);
+        decorate(actPrintPreview, "printer", AppMenu::label(QLatin1String("print_preview")),
+                 QString(), false, false);
+        actPrintPreview->setProperty(CtxMenu::kIdProp, QLatin1String("print_preview"));
         attachDirect(file, "group_file");
     }
     pendingSep = true;
@@ -7235,6 +7251,83 @@ void MainWindow::runSmokeCommand(const QString &cmd)
             printAction->trigger();
         }
         root->deleteLater();
+    }
+    // previewkeyprobe —— 注入真实 Ctrl+Shift+P，证明独立快捷键能弹出预览窗。
+    else if (c == QLatin1String("previewkeyprobe")) {
+        const QString cfgPath = qEnvironmentVariable("SOLEVIEW_CONFIG_PATH");
+        const QString outDir = cfgPath.isEmpty()
+                               ? QDir::current().absoluteFilePath(QStringLiteral("Temp"))
+                               : QFileInfo(cfgPath).absolutePath() + QStringLiteral("/Temp");
+        QDir().mkpath(outDir);
+        QTimer::singleShot(900, this, [outDir]() {
+            QWidget *top = QApplication::activeModalWidget();
+            if (!top) {
+                for (QWidget *w : QApplication::topLevelWidgets()) {
+                    if (w->isVisible() && QString::fromLatin1(w->metaObject()->className())
+                                              == QLatin1String("PrintPreviewDialog")) {
+                        top = w;
+                        break;
+                    }
+                }
+            }
+            const QString cls = top ? QString::fromLatin1(top->metaObject()->className())
+                                    : QStringLiteral("none");
+            const bool ok = cls == QLatin1String("PrintPreviewDialog");
+            QFile f(outDir + QStringLiteral("/print-preview-key-probe.txt"));
+            if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+                QTextStream ts(&f);
+                ts.setEncoding(QStringConverter::Utf8);
+                ts << "dialog=" << (ok ? 1 : 0) << " class=" << cls << '\n';
+            }
+            if (top && ok) {
+                QMetaObject::invokeMethod(top, "reject");
+            }
+        });
+        QKeyEvent ev(QEvent::KeyPress, Qt::Key_P,
+                     Qt::ControlModifier | Qt::ShiftModifier);
+        QCoreApplication::sendEvent(this, &ev);
+    }
+    // previewprobe:<方向idx>;<模式idx>;<左>;<上>;<右>;<下>（mm）
+    // 分隔符用 ';'：--smoke 本身按 ',' 拆命令。
+    // 打开真实预览窗，注入控件变更并落布局摘要，证明方向/模式/页边距即时生效。
+    else if (c.startsWith(QLatin1String("previewprobe:"))) {
+        const QStringList p = c.mid(13).split(QLatin1Char(';'));
+        if (m_currentImage.isNull() || p.size() < 6) {
+            return;
+        }
+        const ExifParser::Dpi dpi = ExifParser::dpi(m_currentPath);
+        auto *dlg = new PrintPreviewDialog(m_currentImage, dpi.x, dpi.y, this);
+        const QString cfgPath = qEnvironmentVariable("SOLEVIEW_CONFIG_PATH");
+        const QString outDir = cfgPath.isEmpty()
+                               ? QDir::current().absoluteFilePath(QStringLiteral("Temp"))
+                               : QFileInfo(cfgPath).absolutePath() + QStringLiteral("/Temp");
+        QDir().mkpath(outDir);
+        QTimer::singleShot(900, dlg, [dlg, p, outDir]() {
+            if (auto *cb = dlg->findChild<QComboBox *>(QStringLiteral("previewOrientation"))) {
+                cb->setCurrentIndex(p[0].toInt());
+            }
+            if (auto *cb = dlg->findChild<QComboBox *>(QStringLiteral("previewMode"))) {
+                cb->setCurrentIndex(p[1].toInt());
+            }
+            const struct { const char *name; int idx; } spins[] = {
+                { "previewLeft", 2 }, { "previewTop", 3 },
+                { "previewRight", 4 }, { "previewBottom", 5 }
+            };
+            for (const auto &s : spins) {
+                if (auto *sb = dlg->findChild<QDoubleSpinBox *>(QLatin1String(s.name))) {
+                    sb->setValue(p[s.idx].toDouble());
+                }
+            }
+            QFile f(outDir + QStringLiteral("/print-preview-probe.txt"));
+            if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+                QTextStream ts(&f);
+                ts.setEncoding(QStringConverter::Utf8);
+                ts << dlg->stateReport() << '\n';
+            }
+            // 留窗 2.5s，便于 --screenshot-ui 抓到切换后的真实状态。
+            QTimer::singleShot(2500, dlg, &QDialog::accept);
+        });
+        dlg->show();
     }
     else if (c.startsWith(QLatin1String("tophover:"))) {
         if (m_topBar) m_topBar->probeHover(c.mid(9).toInt());
@@ -12439,16 +12532,26 @@ void MainWindow::onPrint()
     if (dlg.exec() != QDialog::Accepted) {
         return;
     }
-    QPainter painter(&printer);
-    const QRect page = painter.viewport();
-    const QSize size = image.size();
-    const QSize fit = size.scaled(page.size(), Qt::KeepAspectRatio);
-    const int x = page.x() + (page.width() - fit.width()) / 2;
-    const int y = page.y() + (page.height() - fit.height()) / 2;
-    painter.setViewport(x, y, fit.width(), fit.height());
-    painter.setWindow(image.rect());
-    painter.drawImage(0, 0, image);
-    painter.end();
+    // Ctrl+P 仍是原生 QPrintDialog + 既有「适应页面」语义，入口与交互不变；
+    // 绘制改走与打印预览完全相同的 PrintLayout → paintPrintPage 管线。
+    const ExifParser::Dpi dpi = ExifParser::dpi(m_currentPath);
+    PrintRender::renderPage(printer, image, dpi.x, dpi.y,
+                            PrintLayout::MarginsMm{}, PrintLayout::Mode::FitPage);
+}
+
+void MainWindow::onPrintPreview()
+{
+    if (m_currentImage.isNull()) {
+        return;
+    }
+    if (m_displayedPyramid) {
+        // 与 Ctrl+P 同口径：瓦片模式 m_currentImage 是低清总览，不能当原图打印。
+        m_toast->showMessage(tr("巨图瓦片浏览模式暂不支持原图打印"), Chrome::Toast::Tone::Error);
+        return;
+    }
+    const ExifParser::Dpi dpi = ExifParser::dpi(m_currentPath);
+    PrintPreviewDialog dlg(m_currentImage, dpi.x, dpi.y, this);
+    dlg.exec();
 }
 
 void MainWindow::onToggleFavorite()

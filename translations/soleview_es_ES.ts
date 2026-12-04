@@ -334,7 +334,11 @@
             <source>打开…</source>
             <translation>Abrir…</translation>
         </message>
-    </context>
+            <message>
+            <source>打印预览…</source>
+            <translation>Vista previa de impresión…</translation>
+        </message>
+</context>
         <context>
         <name>BatchConvertDialog</name>
         <message>
@@ -2068,7 +2072,11 @@
             <source>设置</source>
             <translation>Ajustes</translation>
         </message>
-    </context>
+            <message>
+            <source>打印预览…</source>
+            <translation>Vista previa de impresión…</translation>
+        </message>
+</context>
         <context>
         <name>MetadataPanel</name>
         <message>
@@ -5135,6 +5143,89 @@ Valor original restaurado; nada se escribió en la configuración.</translation>
         <message>
             <source>图片超出可解码尺寸</source>
             <translation>La imagen supera el tamaño decodificable</translation>
+        </message>
+    </context>
+    <context>
+        <name>PrintPreviewDialog</name>
+        <message>
+            <source>打印预览</source>
+            <translation>Vista previa de impresión</translation>
+        </message>
+        <message>
+            <source>自动（按图像）</source>
+            <translation>Automático (según imagen)</translation>
+        </message>
+        <message>
+            <source>纵向</source>
+            <translation>Vertical</translation>
+        </message>
+        <message>
+            <source>横向</source>
+            <translation>Horizontal</translation>
+        </message>
+        <message>
+            <source>适应页面</source>
+            <translation>Ajustar a página</translation>
+        </message>
+        <message>
+            <source>1:1 实际尺寸</source>
+            <translation>1:1 tamaño real</translation>
+        </message>
+        <message>
+            <source>纸张方向</source>
+            <translation>Orientación del papel</translation>
+        </message>
+        <message>
+            <source>打印模式</source>
+            <translation>Modo de impresión</translation>
+        </message>
+        <message>
+            <source>页边距</source>
+            <translation>Márgenes</translation>
+        </message>
+        <message>
+            <source>左</source>
+            <translation>Izquierda</translation>
+        </message>
+        <message>
+            <source>上</source>
+            <translation>Arriba</translation>
+        </message>
+        <message>
+            <source>右</source>
+            <translation>Derecha</translation>
+        </message>
+        <message>
+            <source>下</source>
+            <translation>Abajo</translation>
+        </message>
+        <message>
+            <source>图像 %1 × %2 像素 · 实际尺寸 %3 × %4 mm · %5 dpi</source>
+            <translation>Imagen %1 × %2 px · tamaño real %3 × %4 mm · %5 dpi</translation>
+        </message>
+        <message>
+            <source>未找到 EXIF DPI，按 96 dpi 估算（@96）</source>
+            <translation>No se encontró DPI en EXIF, estimado a 96 dpi (@96)</translation>
+        </message>
+        <message>
+            <source>DPI 来自 EXIF</source>
+            <translation>DPI de EXIF</translation>
+        </message>
+        <message>
+            <source>页边距已按打印机硬边距下限钳制</source>
+            <translation>Márgenes limitados por los márgenes físicos de la impresora</translation>
+        </message>
+        <message>
+            <source>1:1 超出可打印区，已按页边距裁切（未缩小）</source>
+            <translation>1:1 supera el área imprimible, recortado según márgenes (sin reducir)</translation>
+        </message>
+        <message>
+            <source>打印…</source>
+            <translation>Imprimir…</translation>
+        </message>
+        <message>
+            <source>关闭</source>
+            <translation>Cerrar</translation>
         </message>
     </context>
 </TS>

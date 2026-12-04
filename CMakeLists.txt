@@ -206,6 +206,13 @@ add_executable(soleview WIN32
     src/FrameNavigator.h
     src/Theme.h
     src/UiStyle.h
+    # X-1 / #13：打印布局与统一渲染（纯计算 + PrintSupport），预览与直接打印共用
+    src/PrintLayout.h
+    src/PrintLayout.cpp
+    src/PrintRender.h
+    src/PrintRender.cpp
+    src/PrintPreviewDialog.h
+    src/PrintPreviewDialog.cpp
     src/MainWindow.cpp
     src/MainWindow.h
     src/UpdateChecker.cpp
@@ -517,6 +524,26 @@ if(BUILD_TESTING)
     target_link_libraries(soleview-minimap-test PRIVATE Qt6::Core)
     add_test(NAME minimap.pure COMMAND soleview-minimap-test)
     soleview_reset_integrity_label(soleview-minimap-test)
+
+    # X-1 / #13：打印布局纯计算（横竖方向 / 1:1 物理尺寸 / DPI 回落 / 超边裁切 /
+    # 页边距与硬边距 / PDF 零边距）。不建窗口，不接打印机。
+    add_executable(soleview-printlayout-test
+        tests/unit/print_layout_test.cpp
+        src/PrintLayout.cpp)
+    target_include_directories(soleview-printlayout-test PRIVATE src)
+    target_link_libraries(soleview-printlayout-test PRIVATE Qt6::Core)
+    add_test(NAME print-layout.pure COMMAND soleview-printlayout-test)
+    soleview_reset_integrity_label(soleview-printlayout-test)
+
+    # PDF 几何耗材生成器（手工验收用；不注册为 ctest，避免每次跑测试落盘）。
+    add_executable(soleview-print-pdf-probe
+        tests/tools/print_pdf_probe.cpp
+        src/PrintLayout.cpp
+        src/PrintRender.cpp)
+    target_include_directories(soleview-print-pdf-probe PRIVATE src)
+    target_link_libraries(soleview-print-pdf-probe PRIVATE
+        Qt6::Core Qt6::Gui Qt6::PrintSupport)
+    soleview_reset_integrity_label(soleview-print-pdf-probe)
 
     # BUG-20261127-02：全量解码门限纯逻辑（DecodeLimits，header-only，只需 QSize）。
     add_executable(soleview-decodelimits-test tests/unit/decode_limits_test.cpp)
