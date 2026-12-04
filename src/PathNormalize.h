@@ -21,4 +21,9 @@ QString pathKey(const QString &path);
 // 两个路径是否指向同一位置（长路径 + 大小写不敏感）。
 bool samePath(const QString &a, const QString &b);
 
+// #53：是不是网络（UNC）路径。Qt 内部统一用 '/'，UNC 落成 "//server/share"；
+// 也接受原生 "\\\\server\\share" 写法。纯字符串判断，不做任何 I/O —— 调用方
+// 用它决定「要不要在 GUI 线程碰文件系统」，判断本身绝不能自己去问网络。
+bool isUncPath(const QString &path);
+
 }   // namespace PathNormalize

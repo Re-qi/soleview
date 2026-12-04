@@ -12,6 +12,8 @@
 #include <QTextStream>
 #include <QFontMetrics>
 #include <QFrame>
+#include <QFutureWatcher>
+#include <QtConcurrent/QtConcurrentRun>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -33,6 +35,8 @@
 #include <functional>
 
 #include "AppIcon.h"
+#include "NetworkIo.h"
+#include "PathNormalize.h"
 #include "ExifParser.h"
 #include "HudShell.h"
 #include "UiStyle.h"
@@ -1188,6 +1192,9 @@ void MetadataPanel::showImage(const QString &path, const QImage &image,
     m_lastKnownBytes = knownBytes;
     m_lastKnownModified = knownModified;
     m_contentPending = true;
+    // #53：每次换图都是新的内容代次——同路径被外部替换后再次显示必须重取，
+    // 旧代次的在飞结果回来也一律丢弃。
+    m_metaGen->fetch_add(1, std::memory_order_acq_rel);
     if (isVisible() && !m_closing)
         ensureContent();
 }
@@ -1218,20 +1225,39 @@ void MetadataPanel::ensureContent()
     const QDateTime &knownModified = m_lastKnownModified;
     const QFileInfo info(path);
 
+    // #53：网络路径的大小/时间/DPI/EXIF 一律不在 GUI 线程取（掉线时每次读都会卡
+    // SMB 超时）。首次构建先用「未知」占位并投递后台读取，结果回来再重建；
+    // 本地路径仍同步读，字段与顺序与原来逐字一致。
+    FileMeta meta;
+    if (PathNormalize::isUncPath(path)) {
+        // 只有「同路径 + 同代次」的缓存才可用；代次一变（换图/目录事件）就重取。
+        if (m_metaPath == path && m_meta.valid
+            && m_metaGenAtFetch == m_metaGen->load(std::memory_order_acquire)) {
+            meta = m_meta;
+        } else {
+            requestFileMeta(path);
+        }
+    } else {
+        meta = FileMetaProbe::read(path);
+    }
+
     // —— 组 1：文件（文件名 / 图片大小 / 修改日期 / 图片信息 / 位深）——
     QList<MetadataPanel::Row> fileRows;
     fileRows.append({ tr("文件名"), info.fileName(), true });   // 文件名 600 字重
-    const qint64 bytes = knownBytes >= 0 ? knownBytes : info.size();
-    if (bytes >= 1024 * 1024) {
+    const qint64 bytes = knownBytes >= 0 ? knownBytes : meta.bytes;
+    if (bytes < 0) {
+        fileRows.append({ tr("图片大小"), QStringLiteral("—") });   // UNC 首帧：后台还没回
+    } else if (bytes >= 1024 * 1024) {
         fileRows.append({ tr("图片大小"), tr("%1 MB").arg(QString::number(bytes / 1048576.0, 'f', 1)) });
     } else if (bytes >= 1024) {
         fileRows.append({ tr("图片大小"), tr("%1 KB").arg(QString::number(bytes / 1024.0, 'f', 0)) });
     } else {
         fileRows.append({ tr("图片大小"), tr("%1 B").arg(bytes) });
     }
+    const QDateTime modified = knownModified.isValid() ? knownModified : meta.modified;
     fileRows.append({ tr("修改日期"),
-                      (knownModified.isValid() ? knownModified : info.lastModified())
-                          .toString(QStringLiteral("yyyy/MM/dd HH:mm:ss")) });
+                      modified.isValid() ? modified.toString(QStringLiteral("yyyy/MM/dd HH:mm:ss"))
+                                         : QStringLiteral("—") });
 
     const QColorSpace space = image.colorSpace();
     QString colorSpaceText;
@@ -1266,8 +1292,8 @@ void MetadataPanel::ensureContent()
     // DPI 取 EXIF 的 XResolution/YResolution（ResolutionUnit=3 已在解析层折算）；
     // 无分辨率记录时按 96 dpi 假设，并在值尾标 @96 明示这是估算值 —— 不新增设置项。
     // 单位固定 cm：超大图换算成米或给 in 备选属后续议题，本单不做。
-    if (!image.isNull()) {
-        const ExifParser::Dpi dpi = ExifParser::dpi(path);
+    if (!image.isNull() && meta.valid) {
+        const ExifParser::Dpi dpi = meta.dpi;
         const bool assumed = dpi.x <= 0.0 || dpi.y <= 0.0;
         const double dpiX = assumed ? 96.0 : dpi.x;
         const double dpiY = assumed ? 96.0 : (dpi.y > 0.0 ? dpi.y : dpiX);
@@ -1283,7 +1309,7 @@ void MetadataPanel::ensureContent()
 
     // —— 组 2 起：EXIF（按相机/拍摄参数归类，组间细分隔）——
     addGroupGap();
-    const ExifParser::Result exif = ExifParser::parse(path);
+    const ExifParser::Result exif = meta.exif;
     if (exif.hasGps) {
         // 对照 Honeyview：Google Maps 模板（真实地图入口不变）
         m_mapUrl = QStringLiteral("https://maps.google.com/maps?q=%1,%2&z=15")
@@ -1358,6 +1384,70 @@ void MetadataPanel::ensureContent()
     renderHistogram(image);
 
     finishLayout();
+}
+
+// #53：面板要的四个文件字段一次读齐——本地同步路径与 UNC 后台路径共用同一口径，
+// 避免两处分别 stat/解析导致显示漂移。
+void MetadataPanel::requestFileMeta(const QString &path)
+{
+    if (path.isEmpty()) {
+        return;
+    }
+    if (m_metaFetchPath == path
+        && m_metaFetchGen == m_metaGen->load(std::memory_order_acquire)) {
+        return;   // 同路径、同代次已在飞：不重复投递
+    }
+    m_metaFetchPath = path;
+    const quint64 token = m_metaGen->fetch_add(1, std::memory_order_acq_rel) + 1;
+    m_metaFetchGen = token;
+    auto *watcher = new QFutureWatcher<FileMeta>(this);
+    connect(watcher, &QFutureWatcher<FileMeta>::finished, this,
+            [this, watcher, token, path]() {
+        const FileMeta meta = watcher->result();
+        watcher->deleteLater();
+        // #53：关窗后到达的回投直接丢弃（watcher 是 this 的子对象，正常也收不到，
+        // 这里再兜一层，保证绝不碰已进入销毁流程的面板）。
+        if (m_closing || token != m_metaGen->load(std::memory_order_acquire)) {
+            return;   // 代次已变：这一份属于旧图/旧内容，丢弃
+        }
+        m_metaFetchPath.clear();
+        applyFileMeta(path, token, meta);
+    });
+    // 独立网络池：不与本地开图/翻页抢前台解码名额；排队任务开头先比代次。
+    watcher->setFuture(QtConcurrent::run(NetworkIo::pool(),
+        [gen = m_metaGen, token, path]() -> FileMeta {
+        if (gen->load(std::memory_order_acquire) != token) {
+            return FileMeta{};   // 已过期：不碰网络
+        }
+        return FileMetaProbe::read(path);
+    }));
+}
+
+void MetadataPanel::applyFileMeta(const QString &path, quint64 gen, const FileMeta &meta)
+{
+    if (path != m_lastPath || gen != m_metaGen->load(std::memory_order_acquire)) {
+        return;   // 面板已经换图或内容代次已变：旧结果不覆盖当前内容
+    }
+    m_metaPath = path;
+    m_meta = meta;
+    m_metaGenAtFetch = gen;
+    m_contentPending = true;
+    if (isVisible() && !m_closing) {
+        ensureContent();   // 用真实大小/日期/EXIF 重建一次
+    }
+}
+
+void MetadataPanel::invalidateFileMeta()
+{
+    // #53：目录里发生了外部变化（覆盖/改写/新增），浮层缓存的元数据不再可信。
+    // 推进代次即可：可见就立刻按新代次重建（后台重取），在飞旧结果回来被丢弃。
+    m_metaGen->fetch_add(1, std::memory_order_acq_rel);
+    m_meta = FileMeta{};
+    m_metaPath.clear();
+    m_contentPending = true;
+    if (isVisible() && !m_closing) {
+        ensureContent();
+    }
 }
 
 void MetadataPanel::setSmallFont(bool small)

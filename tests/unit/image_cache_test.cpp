@@ -397,6 +397,34 @@ int main(int argc, char **argv)
         CHECK(!cache.cachedFull(a2).isNull());
     }
 
+    // —— 用例 5.5（#53）：invalidateDirectory 只作废缓存，绝不取消在飞解码 ——
+    // 目录监视事件用它：无关文件变化不能把当前图在飞的解码掐掉（清单未变时重扫
+    // 会早退，掐掉就再也没人补请求，画面永远停住）。
+    {
+        ImageCache cache;
+        Collector col;
+        col.attach(cache);
+
+        const QString d53 = QDir(tmp.path()).filePath(QStringLiteral("dir53"));
+        CHECK(QDir().mkpath(d53));
+        const QString big53 = QDir(d53).filePath(QStringLiteral("big53.png"));
+        {
+            QImage img(1600, 1600, QImage::Format_RGB32);
+            img.fill(Qt::darkCyan);
+            CHECK(img.save(big53, "PNG"));
+        }
+        cache.requestFull(big53, QSize(), false);
+        CHECK_MSG(cache.isFullPending(big53), "requestFull 后应处于待解/在飞");
+        // 只清缓存：在飞任务必须照常完成并上屏（evictDirectory 会把它取消）。
+        cache.invalidateDirectory(d53);
+        CHECK_MSG(waitUntil(cache, [&]() { return col.fullPaths.contains(big53); }),
+                  "invalidateDirectory 不应取消在飞解码");
+        CHECK(!cache.cachedFull(big53).isNull());
+        // 缓存已就绪后再作废：条目被清掉，下次请求重新解码。
+        cache.invalidateDirectory(d53);
+        CHECK(cache.cachedFull(big53).isNull());
+    }
+
     // —— 用例 6：clearFull 只清全图，缩略图缓存保留 ——
     {
         ImageCache cache;

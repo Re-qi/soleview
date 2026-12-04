@@ -1,6 +1,11 @@
 #pragma once
 
 #include <QMetaType>
+#include <QString>
+
+#include <functional>
+
+#include "PathNormalize.h"
 
 // 解码失败类别（派单《格式兼容诊断提示》2026-11-18）。
 //
@@ -15,3 +20,25 @@ enum class LoadErrorCategory {
 };
 
 Q_DECLARE_METATYPE(LoadErrorCategory)
+
+namespace LoadError {
+
+// 解码失败但 loader 没给类别时的兜底（#53）。
+//
+// probe 是「读文件头按魔数补判」的本地探测（ImageCache::classifyByMagic），它要
+// open 文件。调用点在 GUI 线程（解码结果 QueuedConnection 回投），所以：
+//   * 本地路径：照旧调 probe，行为不变；
+//   * UNC 路径：保持当前类别（通常是 None = 通用解码错误）。网络路径本身不能当作
+//     「共享不可达」的证据——路径是网络盘不等于共享此刻断了；而要补出更准的文案
+//     就得再 open/stat 一次，等于在 GUI 线程多一个 SMB 往返，掉线时正好卡在这里。
+// probe 只在本地路径被调用，调用方据此保证网络路径不产生额外 I/O。
+inline LoadErrorCategory classifyUnknown(const QString &path, LoadErrorCategory current,
+                                         const std::function<LoadErrorCategory()> &probe)
+{
+    if (current != LoadErrorCategory::None || PathNormalize::isUncPath(path)) {
+        return current;
+    }
+    return probe();
+}
+
+}   // namespace LoadError

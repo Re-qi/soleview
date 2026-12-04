@@ -130,7 +130,21 @@ int main(int argc, char **argv)
                                        QStringLiteral("C:/b.png")));
     }
 
-    // 3. 真目录：长名目录 + 长名图片，用 8.3 短路径建索引必须落在同一页位。
+    // 3. #53：UNC 判定必须是纯字符串，且不能把设备前缀/畸形串当网络路径。
+    {
+        CHECK(PathNormalize::isUncPath(QStringLiteral("//server/share/x.png")));
+        CHECK(PathNormalize::isUncPath(QStringLiteral("\\\\server\\share\\x.png")));
+        CHECK(PathNormalize::isUncPath(QStringLiteral("//127.0.0.1/E$/a.png")));
+        CHECK(!PathNormalize::isUncPath(QStringLiteral("C:/a.png")));
+        CHECK(!PathNormalize::isUncPath(QStringLiteral("C:\\a.png")));
+        CHECK(!PathNormalize::isUncPath(QStringLiteral("/a.png")));
+        CHECK(!PathNormalize::isUncPath(QString()));
+        CHECK(!PathNormalize::isUncPath(QStringLiteral("//")));
+        CHECK(!PathNormalize::isUncPath(QStringLiteral("///x")));
+        CHECK(!PathNormalize::isUncPath(QStringLiteral("//?/C:/a.png")));
+    }
+
+    // 4. 真目录：长名目录 + 长名图片，用 8.3 短路径建索引必须落在同一页位。
     // 8.3 短名按卷开关（E: 常见为关闭、C: 默认开启），所以工作目录优先用
     // C:\Users\Public；%TEMP% 在受限进程里可能不可写，仅作后备。结束整目录删除。
     const QString workRoot = makeWorkRoot();
@@ -153,6 +167,13 @@ int main(int argc, char **argv)
             DirectoryLoader::buildIndex(longAnchor, 0, false, false);
         CHECK(byLong.files.size() == names.size());
         CHECK(byLong.anchor == 1);
+        // #53：目录可达要如实带回来，GUI 才能不自己再 QDir::exists（网络盘上会卡）。
+        CHECK(byLong.dirExists);
+        // 不存在的目录：dirExists=false 且清单为空——「空目录」与「不可达」靠这个字段区分。
+        const DirectoryLoader::Index missingDir = DirectoryLoader::buildIndexDir(
+            workRoot + QStringLiteral("/no-such-dir-53"), longAnchor, 0, false, false);
+        CHECK(!missingDir.dirExists);
+        CHECK(missingDir.files.isEmpty());
 
         QString shortDir = shortPathOf(dirPath);
         QString shortAnchor = shortPathOf(longAnchor);

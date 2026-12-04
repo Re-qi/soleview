@@ -3,6 +3,7 @@
 #include <QPointer>
 
 #include "BootPreloader.h"
+#include "PathNormalize.h"
 #include "PerfProbe.h"
 #include "RegionProvider.h"
 #include <QCoreApplication>
@@ -544,6 +545,12 @@ bool ImageCache::cacheFresh(const QString &path) const
     // 由 forgetPath / evictArchive 管）。普通文件比对最后修改时间与字节数，同路径被
     // 外部覆盖后旧帧立即作废。
     if (!ArchiveStore::isEntryPath(path)) {
+        // #53：网络路径的 exists/lastModified/size 在 GUI 线程要跑三个 SMB 往返，
+        // 掉线时每个都可能卡几十秒；而翻页/删除后前进每次都命中缓存，等于每张都卡。
+        // 这里只信缓存里的元数据，文件被删/被换由 forgetPath / evictDirectory 兜底。
+        if (PathNormalize::isUncPath(path)) {
+            return true;
+        }
         const QFileInfo fi(path);
         if (!fi.exists() || fi.lastModified().toSecsSinceEpoch() != meta.mtimeSec
             || fi.size() != meta.sizeBytes) {
@@ -725,9 +732,14 @@ void ImageCache::insertFull(const QString &path, const QImage &img)
     meta.imageIcc = Config::instance().imageIcc();
     meta.hdrTonemap = Config::instance().hdrTonemap();
     if (!ArchiveStore::isEntryPath(path)) {
-        const QFileInfo fi(path);
-        meta.mtimeSec = fi.lastModified().toSecsSinceEpoch();
-        meta.sizeBytes = fi.size();
+        // #53：UNC 路径的 lastModified/size 是两次 SMB 往返，掉线时会把 GUI 线程
+        // 按在超时里。UNC 帧不记录图源新鲜度（cacheFresh 对 UNC 同样不比对），
+        // 文件被删/被换由 forgetPath / evictDirectory 兜底。
+        if (!PathNormalize::isUncPath(path)) {
+            const QFileInfo fi(path);
+            meta.mtimeSec = fi.lastModified().toSecsSinceEpoch();
+            meta.sizeBytes = fi.size();
+        }
     }
     m_fullMeta.insert(path, meta);
     // S2.5 内存账本：主帧缓存实际占用回填账本（供 overBudget / 淘汰决策）。
@@ -1097,6 +1109,11 @@ bool ImageCache::startPreviewDecode(const QString &path, const QSize &previewSiz
     // 预览车道再解一遍只会互相抢 CPU（实测同一张 152 MB PNG 并行解，两条路各慢到
     // 6.2 s）。这里直接放弃预览，把这张图完全交给全量车道。
     if (RegionProvider::supportsOverview(path)) {
+        // #53：UNC 上这次头探测是 GUI 线程的 SMB 读（QImageReader::size 会 open）。
+        // 网络 PNG 直接放弃预览车道：大图预览会再读一遍网络，双读比省下的首帧更亏。
+        if (PathNormalize::isUncPath(path)) {
+            return false;
+        }
         QImageReader probe(path);
         if (RegionProvider::wantsOverview(probe.size(), previewSize)) {
             return false;
@@ -1808,7 +1825,11 @@ void ImageCache::finishFullDecode(const QString &path, const QImage &img,
             // loader 没给类别（QImageReader / RAW 路径）时，在这里按魔数白名单补判：
             // 认得出格式头 = 损坏，认不出 = 不支持。UI 层不再做任何字符串匹配。
             if (category == LoadErrorCategory::None) {
-                category = classifyByMagic(path);
+                // #53：本地才补魔数分类；UNC 保持通用解码错误——路径是网络盘不能
+                // 证明共享此刻不可达，而补文案要再 open 一次，正好卡在 GUI 线程。
+                // 判定规则收在 LoadError::classifyUnknown，单测直接覆盖。
+                category = LoadError::classifyUnknown(
+                    path, category, [&path]() { return classifyByMagic(path); });
             }
             emit loadFailed(path, error.isEmpty()
                                        ? QCoreApplication::translate("ImageCache", "无法解码")
@@ -2195,6 +2216,23 @@ void ImageCache::evictDirectory(const QString &dirPath)
         return;
     }
     evictPrefix(QFileInfo(dirPath).absoluteFilePath() + QLatin1Char('/'));
+}
+
+// #53：只作废缓存，不动排队/在飞/代次。目录监视事件必须用这个而不是 evictDirectory：
+// evictDirectory 会把当前图在飞的解码一并取消，若随后的重扫发现清单没变就早退，
+// 就没有任何请求把当前图补回来——画面永远停在空/旧帧。
+void ImageCache::invalidateDirectory(const QString &dirPath)
+{
+    if (dirPath.isEmpty()) {
+        return;
+    }
+    const QString prefix = QFileInfo(dirPath).absoluteFilePath() + QLatin1Char('/');
+    const QList<QString> keys = m_fullCache.keys();
+    for (const QString &key : keys) {
+        if (key.startsWith(prefix, Qt::CaseInsensitive)) {
+            removeFullEntry(key);   // 一并清 m_fullMeta
+        }
+    }
 }
 
 // D1-4 补：包内条目路径 = 包文件绝对路径 + '/' + 条目名，不属于任何磁盘目录，

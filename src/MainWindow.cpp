@@ -4,16 +4,19 @@
 #include "CommandCatalog.h"
 #include "DecodeLimits.h"
 #include "DecodeService.h"
+#include "DirWatchPolicy.h"
 #include "DockLayout.h"
 #include "DialogShell.h"
 #include "FlipProbe.h"
 #include "ImagePerf.h"
 #include "LanguageRuntime.h"
+#include "NetworkIo.h"
 #include "PerfProbe.h"
 #include "PhotoFolderPanel.h"
 #include "RenameDialog.h"
 #include "ThemeProbe.h"
 #include "UiFont.h"
+#include "UncDirectoryWatcher.h"
 
 #include <QFutureWatcher>
 #include <QtConcurrent/QtConcurrentRun>
@@ -463,6 +466,19 @@ MainWindow::MainWindow(QWidget *parent, bool gpuCanvas)
     m_cache->setHdrExposureEv(Config::instance().hdrExposureEv());
     m_dir = new DirectoryLoader(this);
     connect(m_dir, &DirectoryLoader::directoryChangedDebounced, this,
+            &MainWindow::onWatchedDirectoryChanged);
+    // #53：网络目录的监视走独立线程——QFileSystemWatcher::addPath 在掉线的 SMB
+    // 路径上会阻塞几十秒，绝不能在 GUI 线程调用。信号回来只做轻量判断。
+    m_uncWatch = UncDirectoryWatcher::shared();
+    connect(m_uncWatch, &UncDirectoryWatcher::watchFinished, this,
+            &MainWindow::onUncWatchFinished);
+    connect(m_uncWatch, &UncDirectoryWatcher::directoryChanged, this,
+            &MainWindow::onUncDirectoryEvent);
+    // 网络事件与本地同口径防抖（800ms）；DirectoryLoader 的防抖只管本地那一路。
+    m_uncWatchDebounce = new QTimer(this);
+    m_uncWatchDebounce->setSingleShot(true);
+    m_uncWatchDebounce->setInterval(DirectoryLoader::kWatchDebounceMs);
+    connect(m_uncWatchDebounce, &QTimer::timeout, this,
             &MainWindow::onWatchedDirectoryChanged);
     // 启动就套用「循环」设置：此前只在菜单里切换时才生效，保存过的值重启后等于没读
     m_dir->setEdgeAction(Config::instance().edgeAction());
@@ -4345,7 +4361,12 @@ void MainWindow::toggleAlwaysOnTop()
 
 bool MainWindow::isSupportedImagePath(const QString &path)
 {
-    if (path.isEmpty() || !QFileInfo::exists(path)) {
+    if (path.isEmpty()) {
+        return false;
+    }
+    // #53：UNC 的 exists() 会卡 SMB 超时，这里不做；文件到底在不在交给打开入口的
+    // 异步探测（拖放/粘贴进来的网络路径仍会被接住，失败时给网络专属文案）。
+    if (!PathNormalize::isUncPath(path) && !QFileInfo::exists(path)) {
         return false;
     }
     // 压缩包（ZIP/CBZ）：只要存在就接受，合法性交给 ZipArchive 打开时判定。
@@ -4365,13 +4386,40 @@ bool MainWindow::isSupportedImagePath(const QString &path)
                                                        Qt::CaseInsensitive);
 }
 
+void MainWindow::invalidatePendingOpen()
+{
+    m_netOpenSeq->fetch_add(1, std::memory_order_acq_rel);
+    m_netOpenPath.clear();
+}
+
 void MainWindow::openFile(const QString &path, bool transient)
 {
     PerfProbe::begin("file", path.toUtf8().constData());
 
+    // #53：打开意图先统一失效。压缩包分支也必须走到——否则「慢 UNC A 在飞 → 打开
+    // 本地 ZIP B」时 A 的探测回来仍算当前意图，会把 B 盖掉并写最近记录。
+    invalidatePendingOpen();
+
+    // #53：要打开的目录换了，先撤销旧的网络监视。否则旧目录的迟到事件会在新图
+    // 打开期间驱动一次无关重扫，把新目录的列表冲掉。同一目录内打开保留监视。
+    // 比较用纯字符串键（同 DirWatchPolicy）：不能在这里走 GetLongPathNameW，
+    // 掉线的网络盘上那一次调用同样会阻塞 GUI 线程。
+    const QString targetDir = QFileInfo(path).absolutePath();
+    if (m_uncWatchDir.isEmpty() || !DirWatchPolicy::sameWatchDir(targetDir, m_uncWatchDir)) {
+        stopUncDirectoryWatch();
+    }
+
     // 压缩包走虚拟目录分支：包内条目不是磁盘文件，不能进目录扫描/监视那条链路
     if (ArchiveStore::isArchiveFile(path)) {
         openArchive(path, transient);
+        return;
+    }
+
+    // #53：UNC 路径的 exists()/GetLongPathNameW 在掉线、NAS 休眠或 SMB 不可达时
+    // 会把 GUI 线程按住几十秒（冷开时窗口都出不来）。这里整体挪到后台探测，
+    // 本地路径保持原来的同步判断，行为与耗时不变。
+    if (PathNormalize::isUncPath(path)) {
+        startNetworkOpen(path, transient);
         return;
     }
 
@@ -4383,8 +4431,87 @@ void MainWindow::openFile(const QString &path, bool transient)
     }
     // #48：入口统一还原 8.3 短路径。目录索引、页码/缩略图选中比对、书签与最近
     // 记录全部按长名走，短路径打开才不会「图对了，列表和翻页全错」。失败回退原串。
-    const QString canonical = PathNormalize::toLongPath(fi.absoluteFilePath());
+    continueOpenFile(PathNormalize::toLongPath(fi.absoluteFilePath()), transient);
+}
 
+// #53：网络路径的打开前半段。只做后台探测，GUI 线程立刻返回（冷开时窗口先出来）。
+void MainWindow::startNetworkOpen(const QString &path, bool transient)
+{
+    const quint64 token = m_netOpenSeq->fetch_add(1, std::memory_order_acq_rel) + 1;
+    m_netOpenPath = path;
+    m_loadFailed = false;
+    if (m_currentImage.isNull() && m_emptyState) {
+        m_emptyState->show();
+        m_emptyState->raise();
+        m_emptyState->setStatus(tr("正在打开 %1 …").arg(QFileInfo(path).fileName()), false);
+        m_emptyState->update();
+    }
+
+    struct NetworkProbe
+    {
+        bool exists = false;         // 文件本身可达
+        bool dirReachable = false;   // 仅 exists=false 时有效：父目录能不能访问
+        QString canonical;           // 长名归一后的路径（exists=true 时有效）
+    };
+    auto *watcher = new QFutureWatcher<NetworkProbe>(this);
+    connect(watcher, &QFutureWatcher<NetworkProbe>::finished, this,
+            [this, watcher, token, path, transient]() {
+        const NetworkProbe probe = watcher->result();
+        watcher->deleteLater();
+        // 旧结果：用户已经打开了别的图/目录/压缩包，静默丢弃——不弹错、不动画面、
+        // 不写最近记录。与目录索引同款「路径 + 代次」双判据。
+        if (token != m_netOpenSeq->load(std::memory_order_acquire) || path != m_netOpenPath) {
+            return;
+        }
+        m_netOpenPath.clear();
+        if (!probe.exists) {
+            const QString text = probe.dirReachable
+                ? tr("无法读取文件：") + path
+                : tr("网络路径不可达：%1（共享已断开或 NAS 休眠）").arg(path);
+            m_toast->showMessage(text, Chrome::Toast::Tone::Error);
+            m_loadFailed = true;
+            m_lastFailureText = text;
+            if (m_currentImage.isNull() && m_emptyState) {
+                m_emptyState->show();
+                m_emptyState->raise();
+                m_emptyState->setStatus(text, true);
+                m_emptyState->update();
+            }
+            return;
+        }
+        continueOpenFile(probe.canonical, transient);
+    });
+    // 网络探测走独立的两线程池（NetworkIo）：两个慢 UNC 也占不到 DecodeService 的
+    // 前台解码名额，本地开图/翻页照常；排队任务在 worker 开头先比代次，过期即返回。
+    watcher->setFuture(QtConcurrent::run(NetworkIo::pool(),
+        [seq = m_netOpenSeq, token, path]() -> NetworkProbe {
+        if (seq->load(std::memory_order_acquire) != token) {
+            return NetworkProbe{};   // 打开意图已换：不碰网络
+        }
+        // 受控延迟注入（验收用）：只在探测线程里睡，GUI 线程照常响应；不设这个
+        // env 时零开销，产品路径永不进入这里以外的分支。
+        const int delay = qBound(0, qEnvironmentVariableIntValue("SOLEVIEW_IO_TEST_DELAY_MS"),
+                                 60000);
+        if (delay > 0) {
+            QThread::msleep(static_cast<unsigned long>(delay));
+        }
+        NetworkProbe probe;
+        probe.exists = QFileInfo::exists(path);
+        if (probe.exists) {
+            probe.canonical = PathNormalize::toLongPath(QDir::cleanPath(path));
+        } else {
+            // 区分「共享可达但文件不在」与「共享整个不可达」：多这一次目录 stat
+            // 也在后台线程里，代价不进 GUI。
+            probe.dirReachable = QDir(QFileInfo(path).absolutePath()).exists();
+        }
+        return probe;
+    }));
+}
+
+// #53：打开主体的后半段（本地路径直接调；网络路径由探测回调调）。
+// 到这里 path 已经是可用的绝对长名，不再做任何存在性检查。
+void MainWindow::continueOpenFile(const QString &canonical, bool transient)
+{
     // 冷开去阻塞：首图加载期间不画空状态。EmptyState 的首帧 paint 实测 164 ms，
     // 且发生在 QWidget::show() 内部，会把 decode 回调与首帧一起推后。
     if (m_currentImage.isNull() && m_emptyState) {
@@ -4403,7 +4530,7 @@ void MainWindow::openFile(const QString &path, bool transient)
     if (!previousPath.isEmpty()) {
         if (ArchiveStore::isEntryPath(previousPath)) {
             const QString oldArchive = ArchiveStore::archivePathOf(previousPath);
-            const QString newPath = fi.absoluteFilePath();
+            const QString newPath = canonical;
             const bool staying = newPath.compare(oldArchive, Qt::CaseInsensitive) == 0
                                  || newPath.startsWith(oldArchive + QLatin1Char('/'),
                                                        Qt::CaseInsensitive);
@@ -4422,7 +4549,17 @@ void MainWindow::openFile(const QString &path, bool transient)
 
     // 目录监视（外部增删/重命名自动刷新）：当前图所在目录是唯一监视目标。
     // 目录不可达/网络盘断开时 watchDirectory 内部静默降级，不影响打开流程。
-    m_dir->watchDirectory(openDir);
+    // #53：网络目录不在这里挂——addPath 本身也是 GUI 线程的 SMB 调用，掉线时同样
+    // 会卡；改到后台索引回来、确认目录可达之后再挂（见下方索引回调）。
+    // #53 复审 P1：切到网络目录时必须显式撤销旧的本地监视。watchDirectory 内部的
+    // stopWatching 只有走本地分支才会执行；网络分支跳过它，旧本地目录就会一直
+    // 遮蔽 UNC 监视（activeWatchedDirectory 本地优先），事件重扫取错目录。
+    if (DirWatchPolicy::localWatchForOpen(canonical)
+        == DirWatchPolicy::LocalWatchAction::Revoke) {
+        m_dir->stopWatching();
+    } else {
+        m_dir->watchDirectory(openDir);
+    }
     m_displayedFileMissing = false;
     // 会话恢复单：成功打开的绝对路径无条件记入会话键——不挂 rememberBrowsedFolders
     // 开关（会话默认开启、无设置项），与「最近打开」同一处时机、不额外增加写盘点。
@@ -4463,12 +4600,25 @@ void MainWindow::openFile(const QString &path, bool transient)
     const bool showRaw = Config::instance().groupShowRaw();
     auto *watcher = new QFutureWatcher<DirectoryLoader::Index>(this);
     connect(watcher, &QFutureWatcher<DirectoryLoader::Index>::finished, this,
-            [this, watcher, gen, canonical]() {
+            [this, watcher, gen, canonical, openDir]() {
         const DirectoryLoader::Index idx = watcher->result();
         watcher->deleteLater();
         // 旧任务：索引已完成但用户又打开了别的图/目录，直接丢弃。
         if (gen != m_openGeneration) {
             return;
+        }
+        // #53：目录监视的首次挂载推迟到这里——后台扫描刚确认过目录可达，本地盘
+        // 直接挂（行为不变）；网络盘投到独立监视线程，GUI 线程不执行 addPath
+        // （掉线时会卡 SMB 超时，这正是本单的根因）。不可达则不挂，静默降级。
+        switch (DirWatchPolicy::initialWatch(openDir, idx.dirExists)) {
+        case DirWatchPolicy::InitialWatch::LocalDirect:
+            m_dir->watchDirectory(openDir);
+            break;
+        case DirWatchPolicy::InitialWatch::UncAsync:
+            startUncDirectoryWatch(openDir);
+            break;
+        case DirWatchPolicy::InitialWatch::Skip:
+            break;
         }
         // 冷开拆解：本回调被 GUI 事件队列排到什么时候，决定 open→decode-start
         // 的等待归谁（window.show / 前一个回调）。
@@ -4502,6 +4652,10 @@ void MainWindow::openFile(const QString &path, bool transient)
                 }
             }
             preloadNeighbors();
+        } else if (PathNormalize::isUncPath(canonical) && !idx.dirExists) {
+            // #53：网络目录整个不可达时给专属文案，而不是笼统的「无法读取文件」。
+            m_toast->showMessage(tr("网络路径不可达：%1（共享已断开或 NAS 休眠）").arg(canonical),
+                                 Chrome::Toast::Tone::Error);
         } else {
             m_toast->showMessage(tr("无法读取文件：") + canonical, Chrome::Toast::Tone::Error);
         }
@@ -4527,6 +4681,12 @@ void MainWindow::restoreSession()
 {
     const QString last = Config::instance().sessionLastFile();
     if (last.isEmpty()) {
+        return;
+    }
+    // #53：网络路径不做启动期同步 stat（掉线时会拖住启动），交给 openFile 的
+    // 异步探测；不可达就在窗口出来后给网络文案。
+    if (PathNormalize::isUncPath(last)) {
+        openFile(last);
         return;
     }
     const QFileInfo fi(last);
@@ -4613,8 +4773,16 @@ void MainWindow::openArchive(const QString &archivePath, bool transient)
 {
     PerfProbe::begin("archive", archivePath.toUtf8().constData());
 
+    // #53：直接调 openArchive 也是一次新的打开意图（openFile 已调过一次，重复自增
+    // 无害）：慢 UNC 探测不得在压缩包打开之后回来覆盖画面或写最近记录。
+    invalidatePendingOpen();
+    // #53：压缩包是虚拟目录，不监视磁盘目录；旧的网络监视一并撤销。
+    stopUncDirectoryWatch();
+
     const QFileInfo fi(archivePath);
-    if (!fi.exists()) {
+    // #53：UNC 包不做同步 exists——掉线时会卡 SMB 超时；包能不能打开由后台索引
+    // 结果（archiveError）回答，GUI 线程不等网络。
+    if (!PathNormalize::isUncPath(archivePath) && !fi.exists()) {
         m_toast->showMessage(tr("无法读取文件：") + archivePath);
         return;
     }
@@ -4768,7 +4936,9 @@ void MainWindow::loadAsync(const QString &path, bool preempt)
                             || startupSuffix == QLatin1String("webp");
     // 这次探测只服务 main.cpp 冷开 show() 前的首绘延迟决策；窗口已可见后的每次
     // 翻页不应再同步打开文件（UNC/OneDrive 上会卡 GUI），故只在首显前跑。
-    if (!isVisible() && fastSuffix && !ArchiveStore::isEntryPath(path)
+    // #53：UNC 连这一次也不做——冷开时它会把窗口出现也拖住；网络图不享受首绘
+    // 暂停（m_startupFastPreview 保持 false，只是多等一帧，不影响正确性）。
+    if (!isVisible() && fastSuffix && !PathNormalize::isUncPath(path) && !ArchiveStore::isEntryPath(path)
         && !ArchiveStore::isArchiveFile(path)
         && !isRawFilePath(path) && !ExtraImageLoader::isExtraPath(path)
         && !PsdLoader::isPsdPath(path) && !SvgLoader::isSvgPath(path)
@@ -4814,7 +4984,13 @@ void MainWindow::loadAsync(const QString &path, bool preempt)
     const bool deferFull = !preempt && Config::instance().decodeViewportScaled();
     // K3 T4 分派点（§6.1）：PNG 白名单 + 尺寸阈值，全部用现成 API。
     // 任一条件不满足 → 落到 requestFull，与 dae7c95 逐字节一致。
-    const RegionProvider::PngFacts facts = RegionProvider::probeFacts(path);
+    // #53：probeFacts 会 open 文件读 33 字节 PNG 头——网络路径上这就是一次 GUI
+    // 线程的 SMB 读，掉线时正好卡在这里。UNC 直接跳过瓦片分派，落普通解码车道
+    // （解码在后台线程），与 startPreviewDecode 的 UNC 取舍同源。
+    RegionProvider::PngFacts facts;
+    if (!PathNormalize::isUncPath(path)) {
+        facts = RegionProvider::probeFacts(path);
+    }
     const QSize factsSize(facts.w, facts.h);
     if (!ArchiveStore::isEntryPath(path)
         && Config::instance().tileStore()
@@ -5515,12 +5691,30 @@ void MainWindow::preloadNeighborsNow()
 // 防抖已在 DirectoryLoader 内完成（800ms 合并），这里不再重复计时。
 void MainWindow::onWatchedDirectoryChanged()
 {
-    if (m_dir->watchedDirectory().isEmpty()) {
+    // 事件已经落地：清掉还在等待的防抖计时器（本地与网络两路共用本入口）。
+    if (m_uncWatchDebounce) {
+        m_uncWatchDebounce->stop();
+    }
+    const QString watched = activeWatchedDirectory();
+    if (watched.isEmpty()) {
         return;
     }
+    // #53：UNC 的 cacheFresh 不再逐张 stat（那是 GUI 线程上的 SMB 往返），缓存
+    // 新鲜度改由监视事件兜底——目录里任何变化都作废该目录的**已缓存**全图，下次
+    // 请求重新解码。只作废、不取消在飞任务（invalidateDirectory）：事件常常来自
+    // 无关文件，若把当前图在飞的解码取消掉，而重扫又因清单未变早退，当前图就永远
+    // 补不回来。信息浮层同源的元数据缓存也一起作废。
+    if (PathNormalize::isUncPath(watched)) {
+        m_cache->invalidateDirectory(watched);
+        if (m_metadata) {
+            m_metadata->invalidateFileMeta();
+        }
+    }
     // 目录整体消失（拔 U 盘/网络盘断开/目录被删）：静默停止监视，列表与画面不动。
-    if (!QDir(m_dir->watchedDirectory()).exists()) {
-        m_dir->stopWatching();
+    // #53：网络目录的这个 exists() 在掉线时会卡 SMB 超时，交给后台重扫结果判断
+    // （Index::dirExists，在 applyDirectoryRefresh 里处理）。
+    if (!PathNormalize::isUncPath(watched) && !QDir(watched).exists()) {
+        stopDirectoryWatching();
         return;
     }
     if (m_dirRefreshInFlight) {
@@ -5530,10 +5724,75 @@ void MainWindow::onWatchedDirectoryChanged()
     startDirectoryRefresh();
 }
 
+// #53：当前生效的监视目录。本地走 DirectoryLoader 的 GUI 线程 watcher，
+// 网络走 UncDirectoryWatcher 的独立线程；同一时刻只有一个非空。
+QString MainWindow::activeWatchedDirectory() const
+{
+    // #53：本地优先、网络兜底。两侧不会同时非空——打开入口负责配对撤销
+    // （网络目标撤本地见 continueOpenFile，本地目标撤网络见 openFile 的目录比对）。
+    const QString local = m_dir ? m_dir->watchedDirectory() : QString();
+    return DirWatchPolicy::effectiveWatchDir(local, m_uncWatchDir);
+}
+
+void MainWindow::startUncDirectoryWatch(const QString &dirPath)
+{
+    if (!m_uncWatch || dirPath.isEmpty()) {
+        return;
+    }
+    // 先清当前目录：结果回来之前不声称挂着任何目录，旧目录的迟到事件会被准入丢弃。
+    m_uncWatchDir.clear();
+    m_uncWatchToken = m_uncWatch->watch(dirPath);
+}
+
+void MainWindow::stopUncDirectoryWatch()
+{
+    if (m_uncWatchDebounce) {
+        m_uncWatchDebounce->stop();
+    }
+    m_uncWatchDir.clear();
+    if (!m_uncWatch) {
+        return;
+    }
+    // 代次自增：监视线程里排队的旧挂载与随后迟到的结果全部作废。
+    m_uncWatchToken = m_uncWatch->stop();
+}
+
+void MainWindow::stopDirectoryWatching()
+{
+    if (m_dir) {
+        m_dir->stopWatching();
+    }
+    stopUncDirectoryWatch();
+}
+
+void MainWindow::onUncWatchFinished(const QString &dirPath, quint64 token, bool ok)
+{
+    // 关窗 / 切目录 / 撤销之后到达的挂载结果：静默丢弃，不动当前状态。
+    if (m_closing || !DirWatchPolicy::acceptResult(token, m_uncWatchToken)) {
+        return;
+    }
+    // addPath 失败（目录不可达）：静默降级为不监视，与本地 watchDirectory 同语义。
+    m_uncWatchDir = ok ? dirPath : QString();
+}
+
+void MainWindow::onUncDirectoryEvent(const QString &dirPath)
+{
+    // 事件目录必须就是当前挂着的网络目录；切走后的旧事件、关窗后的事件一律丢弃。
+    if (!DirWatchPolicy::acceptChangeEvent(dirPath, m_uncWatchDir, m_closing)) {
+        return;
+    }
+    if (!m_uncWatchDebounce) {
+        return;
+    }
+    // 与本地同口径 800ms 防抖：批量复制/导出只触发一次重扫。
+    m_uncWatchDebounce->start();
+}
+
 // 重扫只做「枚举 + 排序 + 过滤」，与打开目录同一条纯函数，绝不在这里解码图片。
 void MainWindow::startDirectoryRefresh(bool skipRawKnown, bool skipRawValue)
 {
-    const QString dirPath = m_dir->watchedDirectory();
+    // #53：本地/网络两路监视统一取当前生效目录（网络走异步监视线程）。
+    const QString dirPath = activeWatchedDirectory();
     const QString anchor = !m_displayedPath.isEmpty() ? m_displayedPath : m_currentPath;
     if (dirPath.isEmpty() || anchor.isEmpty() || m_dirRefreshInFlight) {
         return;
@@ -5576,8 +5835,10 @@ void MainWindow::applyDirectoryRefresh(const DirectoryLoader::Index &idx,
                                        const QString &anchor, qint64 startedMs)
 {
     // 目录在这期间又不可达：放弃本次结果，静默降级。
-    if (!QDir(m_dir->watchedDirectory()).exists()) {
-        m_dir->stopWatching();
+    // #53：用后台扫描带回的 dirExists 判断，避免在 GUI 线程再 QDir::exists 一次
+    // （网络盘掉线时这次 stat 会卡几十秒）。
+    if (!idx.dirExists) {
+        stopDirectoryWatching();
         return;
     }
     ++m_dirRefreshCount;
@@ -5631,8 +5892,9 @@ void MainWindow::applyDirectoryRefresh(const DirectoryLoader::Index &idx,
         return;
     }
 
-    if (QFileInfo::exists(anchor)) {
+    if (idx.found) {
         // 文件还在但没进清单（被过滤规则排除等）：只按老页位 clamp，不提示删除。
+        // #53：用后台扫描带回的 found 判断，不在 GUI 线程对 UNC 再 QFileInfo::exists。
         if (files.isEmpty()) {
             m_dir->applyEntries(idx.entries, -1);
             m_browser->setFiles(files, -1);
@@ -5714,7 +5976,9 @@ void MainWindow::onToggleGroupShowRaw(bool on)
 void MainWindow::rebuildDirectoryForGrouping()
 {
     const QString anchor = !m_displayedPath.isEmpty() ? m_displayedPath : m_currentPath;
-    if (anchor.isEmpty() || !QFileInfo::exists(anchor)) {
+    // #53：UNC 锚点不做 GUI stat；后台 buildIndex 自己会给出 found/清单。
+    if (anchor.isEmpty()
+        || (!PathNormalize::isUncPath(anchor) && !QFileInfo::exists(anchor))) {
         return;
     }
     const int sortMode = m_dir->sort();
@@ -5774,9 +6038,12 @@ void MainWindow::writeWatchReport(const QString &path) const
         return;
     }
     QTextStream ts(&f);
+    // #53：本地与网络两路监视合报一个「生效目录」；uncwatch 标出它走的是独立线程。
+    const QString watchedDir = activeWatchedDirectory();
     ts << "ts=" << QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss.zzz")) << "\n"
-       << "dir=" << m_dir->watchedDirectory() << "\n"
-       << "watching=" << (m_dir->isWatching() ? 1 : 0) << "\n"
+       << "dir=" << watchedDir << "\n"
+       << "watching=" << (!watchedDir.isEmpty() ? 1 : 0) << "\n"
+       << "uncwatch=" << (PathNormalize::isUncPath(watchedDir) ? 1 : 0) << "\n"
        << "count=" << m_dir->count() << "\n"
        << "index=" << m_dir->index() << "\n"
        << "displayed=" << m_displayedPath << "\n"
@@ -6777,7 +7044,12 @@ void MainWindow::updateInfoOverlay()
     parts << QStringLiteral("%1 × %2").arg(logicalSize.width()).arg(logicalSize.height());
     // 字节数：磁盘文件读 QFileInfo；包内条目取中央目录里的未压缩大小
     // （虚拟路径在磁盘上不存在，fi.size() 恒为 0，直接显示会误导）
-    qint64 bytes = fi.exists() ? fi.size() : ArchiveStore::entryBytes(m_currentPath);
+    // #53：UNC 不做磁盘 stat（GUI 线程 SMB 往返，掉线时卡几十秒）——网络文件
+    // 这里不显示大小段；包内条目仍走中央目录。
+    const qint64 bytes = PathNormalize::isUncPath(m_currentPath)
+                             ? ArchiveStore::entryBytes(m_currentPath)
+                             : (fi.exists() ? fi.size()
+                                            : ArchiveStore::entryBytes(m_currentPath));
     if (bytes >= 0) {
         if (bytes >= 1024 * 1024) {
             parts << QStringLiteral("%1 MB").arg(bytes / 1024.0 / 1024.0, 0, 'f', 1);
@@ -10432,6 +10704,18 @@ void MainWindow::runSmokeCommand(const QString &cmd)
                << "\n";
         }
     }
+    // metareport[:out] —— #53 信息浮层内容转储：把面板当前键值行原样落盘，
+    // 供 offscreen 验收读「大小/修改日期/EXIF」是否随内容代次更新。
+    else if (c.startsWith(QLatin1String("metareport"))) {
+        QString out = QStringLiteral("Temp/meta-report.txt");
+        if (c.startsWith(QLatin1String("metareport:")))
+            out = c.mid(11).trimmed();
+        QFile f(out);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            QTextStream ts(&f);
+            ts << m_metadata->copyText() << "\n";
+        }
+    }
     // watchreport[:Temp/xxx.txt] —— 目录监视取证：监视目录/页位/重建次数/耗时。
     // 防抖验收读 rebuilds（100 文件批量写入应只 +1）；大目录读 lastScanMs/lastRefreshMs。
     else if (c.startsWith(QLatin1String("watchreport"))) {
@@ -13896,7 +14180,7 @@ bool MainWindow::applyLiveSetting(const QString &key, const QVariant &value, QSt
         const bool on = value.toBool();
         if (etcProbeEnabled())
             probeAppend(QStringLiteral("LIVE etc/skip_raw_when_jpg=%1").arg(on ? 1 : 0));
-        if (m_dir->watchedDirectory().isEmpty()) {
+        if (activeWatchedDirectory().isEmpty()) {
             if (m_toast)
                 m_toast->showMessage(tr("已保存同名 RAW 过滤设置：当前没有打开的文件夹，下次打开时生效"),
                                      Chrome::Toast::Tone::Success);
@@ -14249,7 +14533,7 @@ QVariant MainWindow::liveSettingValue(const QString &key) const
 
 QString MainWindow::batch21RuntimeDump() const
 {
-    const QString dir = m_dir ? m_dir->watchedDirectory() : QString();
+    const QString dir = activeWatchedDirectory();
     const QStringList files = m_dir ? m_dir->files() : QStringList();
     QStringList names;
     for (const QString &f : files)
@@ -14374,6 +14658,9 @@ void MainWindow::closeEvent(QCloseEvent *event)
     PerfProbe::mark(PerfProbe::currentSeq(), "png-close-cancel",
                     m_pngBuilding ? "building=1" : "building=0");
     cancelBackgroundBuild();
+    // #53：停止两路目录监视。网络那路的 removePaths 在监视线程里做，退出流程
+    // 不会因为共享已断而卡在 SMB 超时上（m_closing 已置位，迟到事件全部丢弃）。
+    stopDirectoryWatching();
     // 关闭时落盘窗口几何（窗口几何持久化单）：最大化态记 true，但 x/y/w/h
     // 一律取 normalGeometry() 的还原态，恢复时才能「先摆普通态再最大化」。
     // 设置窗仍可见而本次关闭被作废时上面已 return，不会误记。
