@@ -5012,7 +5012,10 @@ void MainWindow::openPngTiled(const QString &path, const QSize &previewSize,
     key.sizeBytes = fi.size();
     key.mtimeSec = fi.lastModified().toSecsSinceEpoch();
     TileStore::Manifest manifest;
+    QElapsedTimer tileLoadClock;
+    tileLoadClock.start();
     const bool hit = TileStore::load(key, &manifest) && manifest.complete;
+    const qint64 hitLoadMs = tileLoadClock.elapsed();
     const int seq = PerfProbe::currentSeq();
     PerfProbe::mark(seq, "tile-open",
                     QStringLiteral("%1x%2 hit=%3").arg(facts.w).arg(facts.h)
@@ -5020,9 +5023,12 @@ void MainWindow::openPngTiled(const QString &path, const QSize &previewSize,
 
     if (hit) {
         // ② 二次打开：Heavy 读 overview.png（target ≤30ms），GUI 回投装源。
+        QElapsedTimer ovClock;
+        ovClock.start();
         auto *watcher = new QFutureWatcher<QImage>(this);
         connect(watcher, &QFutureWatcher<QImage>::finished, this,
-                [this, watcher, token, path, key, manifest, seq]() {
+                [this, watcher, token, path, key, manifest, seq,
+                 hitLoadMs, ovClock]() {
             watcher->deleteLater();
             if (token != m_pyramidProbeToken || path != m_currentPath) {
                 return;   // 已切到别的图
@@ -5035,6 +5041,13 @@ void MainWindow::openPngTiled(const QString &path, const QSize &previewSize,
                 m_cache->requestFull(path, m_lastPreviewSize, true, false);
                 return;
             }
+            // A9：命中分支在 showImage 前打点；warm 尚未回投，按口径填 -1。
+            PerfProbe::mark(seq, "tile-store-hit",
+                            QStringLiteral("levels=%1 l0=%2 load_ms=%3 ov_ms=%4 warm_ms=-1")
+                                .arg(manifest.levels.size())
+                                .arg(manifest.l0Complete ? 1 : 0)
+                                .arg(hitLoadMs).arg(ovClock.elapsed())
+                                .toUtf8().constData());
             installPngTile(path, key, manifest, seq, /*warm=*/true);
         });
         watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::Heavy,
@@ -5164,8 +5177,19 @@ void MainWindow::installPngTile(const QString &path, const TileStore::Key &key,
         const PyramidLevel &lv = src->info().levels.at(level);
         const PyramidMath::TileSpan span =
             PyramidMath::visibleTileSpan(lv, exposed, sourceSize);
+        // A9：只在 warm 超过 250ms 时打点（纯观测，不改上屏/兜底判定）。
+        auto warmClock = std::make_shared<QElapsedTimer>();
+        warmClock->start();
         DecodeService::instance().submit(DecodeService::Lane::Heavy,
-            [src, level, span]() { src->warmViewport(level, span, src); });
+            [src, level, span, seq, warmClock]() {
+                src->warmViewport(level, span, src);
+                const qint64 warmMs = warmClock->elapsed();
+                if (warmMs > 250) {
+                    PerfProbe::mark(seq, "tile-warm-timeout",
+                                    QStringLiteral("warm_ms=%1").arg(warmMs)
+                                        .toUtf8().constData());
+                }
+            });
     }
     updateInfoOverlay();
 }
