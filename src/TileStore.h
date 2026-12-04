@@ -23,6 +23,10 @@ namespace TileStore {
 constexpr int kTileSize = 256;
 constexpr int kMaxLevels = 6;   // L0 + 5 级 2×2 降采样（最小边缩到 ~350px 停）
 
+// A6′② / A11：磁盘瓦片总量上限 2 GiB。只在延迟/后台路径用它 pruneTo()，
+// 绝不在打开路径或读块路径上遍历目录。
+constexpr qint64 kTileStoreCapBytes = qint64(2) << 30;
+
 struct Key
 {
     QString canonicalPath;

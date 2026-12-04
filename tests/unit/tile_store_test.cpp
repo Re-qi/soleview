@@ -64,6 +64,8 @@ int main()
         const double mb = bytes / 1e6;   // 口径文档用十进制 MB（43.7 MB）
         CHECK(mb > 42.0 && mb < 45.0);   // 设计值 43.7 MB
         CHECK(TileStore::buildReserveBytes(QSize()) == 0);
+        // A6′② / A11：总量上限集中一处，必须是 2 GiB（延迟 prune 用）。
+        CHECK(TileStore::kTileStoreCapBytes == (qint64(2) << 30));
     }
 
     // 3. 键隔离：内容变（mtime/size 任一变化）→ 目录不同，天然不命中旧块。

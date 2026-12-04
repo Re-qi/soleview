@@ -633,6 +633,9 @@ private:
     // 命中 manifest / 首建完成后统一装源：读 overview、切源保视口、视口预热。
     void installPngTile(const QString &path, const TileStore::Key &key,
                         const TileStore::Manifest &manifest, int seq, bool warm);
+    // A11：打开完成 / 建层完成后 2s、每 10 分钟，统一延迟到后台做 pruneTo。
+    // 多次触发由同一个 singleShot 合并；目录遍历绝不进打开路径/读块路径。
+    void scheduleTileStoreMaintenance();
     void startPyramidProbe(const QString &path, const QSize &previewSize, bool preempt,
                            bool deferFull, quint64 token);
     void startPyramidLoad(const QString &path, const std::shared_ptr<PyramidEngine> &engine);
@@ -802,6 +805,9 @@ private:
     bool m_perfSampling = true;   // 与 HUD 开关一致；关闭时 perfBeginLoad 不取时
     bool m_perfOneShot = false;   // 关闭采样时的「重新测速」一次性采集
     ImagePerf::Snapshot m_perfSnapshot;
+    // 瓦片库维护：2s 单次防抖 + 10 分钟周期，均只在后台车道 pruneTo。
+    QTimer *m_tilePruneTimer = nullptr;
+    QTimer *m_tilePeriodicPruneTimer = nullptr;
     QLabel *m_loadStatus = nullptr;      // 浮动状态标签（页码旁 / 空状态共用文案）
     QImage m_sourceImage;      // 文件原始像素，不做任何旋转/翻转/效果（「不旋转」的基准）
     QImage m_currentImage;

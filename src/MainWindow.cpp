@@ -911,6 +911,13 @@ MainWindow::MainWindow(QWidget *parent, bool gpuCanvas)
                 }
             });
         }
+        // K5/A6′④：旧版本目录（tiles/v0|v2）在首帧之后延迟 1.5s 清一次，
+        // 后台车道执行；绝不放进 openImage 同步路径。
+        QTimer::singleShot(1500, this, []() {
+            DecodeService::instance().submit(DecodeService::Lane::Background, []() {
+                TileStore::sweepOldVersions();
+            });
+        });
     });
 }
 
@@ -5136,6 +5143,7 @@ void MainWindow::installPngTile(const QString &path, const TileStore::Key &key,
         m_cache->requestFull(path, m_lastPreviewSize, true, false);
         return;
     }
+    scheduleTileStoreMaintenance();   // A11：二次打开命中 / 首建完成后 2s 延迟 prune
     const QSize sourceSize = manifest.source;
     auto src = std::make_shared<TileStoreSource>(key, manifest, overview, seq);
     m_pyramid = src;
@@ -5160,6 +5168,30 @@ void MainWindow::installPngTile(const QString &path, const TileStore::Key &key,
             [src, level, span]() { src->warmViewport(level, span, src); });
     }
     updateInfoOverlay();
+}
+
+void MainWindow::scheduleTileStoreMaintenance()
+{
+    // A11：遍历 rootDir 的 pruneTo 只在后台车道做，绝不阻塞打开/读块路径。
+    // Boxed lambda 让「打开完成 2s」与「建层完成 2s」共用同一个防抖定时器，
+    // 2s 内的多次触发只合并成一次 prune；周期定时器保证空闲期也会回收。
+    const auto pruneInBackground = []() {
+        DecodeService::instance().submit(DecodeService::Lane::Background, []() {
+            TileStore::pruneTo(TileStore::kTileStoreCapBytes);
+        });
+    };
+    if (!m_tilePruneTimer) {
+        m_tilePruneTimer = new QTimer(this);
+        m_tilePruneTimer->setSingleShot(true);
+        connect(m_tilePruneTimer, &QTimer::timeout, this, pruneInBackground);
+    }
+    m_tilePruneTimer->start(2000);   // 重复 start 即重置计时，天然合并
+
+    if (!m_tilePeriodicPruneTimer) {
+        m_tilePeriodicPruneTimer = new QTimer(this);
+        connect(m_tilePeriodicPruneTimer, &QTimer::timeout, this, pruneInBackground);
+        m_tilePeriodicPruneTimer->start(10 * 60 * 1000);
+    }
 }
 
 void MainWindow::preloadNeighbors()
@@ -5585,6 +5617,9 @@ void MainWindow::onFullReady(const QString &path, const QImage &image, bool prev
                             && m_lastShownPixelSize != image.size();
     showImage(image, path, preview);
     m_pendingPixelUpgrade = false;
+    if (!preview) {
+        scheduleTileStoreMaintenance();   // A11：打开完成后 2s 延迟 prune
+    }
 }
 
 // 拖动滑杆的跟手预览：只换画布、标题、缩放基准，让「经过的每一张」都有一帧；
