@@ -43,8 +43,8 @@ public:
 
     // —— 顶部快捷区（解冻增量 2026-11-14；#70 2026-12-04 放大到 6 格）——
     // 快捷区使用独立 QAction（不与正文共用实例），按钮带 20px 线性图标 + 12px
-    // 短标签，横向等分铺满菜单宽度；同时给顶层 item 设 min-width，让正文行宽
-    // 与快捷区一致，消除右侧箭头列留下的死边。非空时在本菜单顶部保留 64px
+    // 短标签（长语种自动降到 9px），横向等分铺满菜单宽度；同时给顶层 item
+    // 设 min-width，让正文行宽与快捷区一致，消除右侧箭头列留下的死边。非空时在本菜单顶部保留 64px
     // 布局空间（按钮区 59px + 1px 分隔 + 4px 间距），并自管悬停/按下/键盘焦点/
     // 触发/Tooltip；全部隐藏时不调用本函数，整行与下方分隔一并省略。
     void setQuickActions(const QList<QAction *> &acts);
@@ -71,6 +71,7 @@ public:
 protected:
     void paintEvent(QPaintEvent *event) override;
     void showEvent(QShowEvent *event) override;
+    void leaveEvent(QEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;

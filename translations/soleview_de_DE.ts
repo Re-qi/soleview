@@ -330,6 +330,10 @@
             <source>以 360° 查看</source>
             <translation>Als 360° ansehen</translation>
         </message>
+        <message>
+            <source>打开…</source>
+            <translation>Öffnen…</translation>
+        </message>
     </context>
         <context>
         <name>BatchConvertDialog</name>
@@ -2052,6 +2056,18 @@
             <translation>Das Bild ist zu groß: Es überschreitet die dekodierbare Größe (max. 30000 Pixel je Seite, insgesamt 100 Millionen Pixel). Bitte zuerst mit einem anderen Werkzeug verkleinern.</translation>
         </message>
     <message><source>当前格式不支持无损旋转保存，仅保留预览</source><translation>Dieses Format unterstützt das verlustfreie Drehen/Speichern nicht; nur Vorschau</translation></message><message><source>已无损保存回原文件</source><translation>Verlustfrei in die Originaldatei zurückgespeichert</translation></message><message><source>无损保存失败：%1</source><translation>Verlustfreies Speichern fehlgeschlagen: %1</translation></message>
+        <message>
+            <source>复制</source>
+            <translation>Kopieren</translation>
+        </message>
+        <message>
+            <source>信息</source>
+            <translation>Info</translation>
+        </message>
+        <message>
+            <source>设置</source>
+            <translation>Optionen</translation>
+        </message>
     </context>
         <context>
         <name>MetadataPanel</name>

@@ -330,6 +330,10 @@
             <source>以 360° 查看</source>
             <translation>360°로 보기</translation>
         </message>
+        <message>
+            <source>打开…</source>
+            <translation>열기…</translation>
+        </message>
     </context>
         <context>
         <name>BatchConvertDialog</name>
@@ -2052,6 +2056,18 @@
             <translation>이미지가 너무 큽니다. 디코딩 가능한 크기(한 변 30000픽셀, 총 1억 픽셀)를 초과했습니다. 다른 도구로 축소한 뒤 다시 열어 주세요.</translation>
         </message>
     <message><source>当前格式不支持无损旋转保存，仅保留预览</source><translation>이 형식은 무손실 회전 저장을 지원하지 않습니다. 미리보기만 유지됩니다</translation></message><message><source>已无损保存回原文件</source><translation>원본 파일에 무손실로 저장했습니다</translation></message><message><source>无损保存失败：%1</source><translation>무손실 저장 실패: %1</translation></message>
+        <message>
+            <source>复制</source>
+            <translation>복사</translation>
+        </message>
+        <message>
+            <source>信息</source>
+            <translation>정보</translation>
+        </message>
+        <message>
+            <source>设置</source>
+            <translation>설정</translation>
+        </message>
     </context>
         <context>
         <name>MetadataPanel</name>

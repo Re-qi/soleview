@@ -8062,6 +8062,19 @@ void MainWindow::runSmokeCommand(const QString &cmd)
             }
         });
     }
+    // ctxquickleave —— 验收 leaveEvent 清理：对当前已弹出的快捷菜单先强制悬停
+    // 第 2 格，再发送 QEvent::Leave，截图应看不到悬停底与 Tooltip。
+    else if (c == QLatin1String("ctxquickleave")) {
+        if (auto *menu = qobject_cast<CtxMenu *>(QApplication::activePopupWidget())) {
+            menu->setQuickHover(2);
+            // 真实场景鼠标已移出菜单；探针也把光标挪到菜单左侧再发 Leave，
+            // 否则 paint 的“光标兜底悬停”会把高亮重新算回来。
+            const QRect g = menu->geometry();
+            QCursor::setPos(QPoint(g.left() - 40, g.center().y()));
+            QEvent leave(QEvent::Leave);
+            QApplication::sendEvent(menu, &leave);
+        }
+    }
     // ctxquickdel —— 快捷区删除悬停（按 id 定位，不再依赖“删除在最后”的旧顺序）。
     else if (c == QLatin1String("ctxquickdel")) {
         auto *menu = qobject_cast<CtxMenu *>(buildContextMenu());
@@ -9046,7 +9059,9 @@ void MainWindow::runSmokeCommand(const QString &cmd)
                        << "\tchecked=" << (qa->isCheckable() && qa->isChecked() ? 1 : 0)
                        << "\tgeom=" << gr.x() << ',' << gr.y() << ','
                        << gr.width() << ',' << gr.height()
-                       << "\tid=" << qa->property(CtxMenu::kIdProp).toString() << '\n';
+                       << "\tid=" << qa->property(CtxMenu::kIdProp).toString()
+                       << "\tshort=" << qa->property(CtxMenu::kQuickLabelProp).toString()
+                       << '\n';
                 }
             } else {
                 ts << "quick=0\n";

@@ -37,7 +37,7 @@ constexpr int kQuickGap       = 2;   // 格间隔
 constexpr int kQuickTopPad    = 4;   // 区域顶部余量
 constexpr int kQuickBottomPad = 5;   // 区域底部余量
 constexpr int kQuickInsetX    = 6;   // 区域左右内收
-constexpr int kQuickMinBtnW   = 42;  // 窄菜单下每格最小宽（保证点击区不小于原 32px 按钮）
+constexpr int kQuickMinBtnW   = 48;  // 窄菜单下每格最小宽（容纳 en Settings 等短词）
 constexpr int kQuickIcon      = 20;  // 图标边长
 constexpr int kQuickLabelH    = 15;  // 短标签行高
 constexpr int kQuickAreaH     = kQuickTopPad + kQuickBtnH + kQuickBottomPad;  // 59
@@ -46,14 +46,14 @@ constexpr int kQuickGapBelow  = 4;   // 分隔线距首个正文行
 constexpr int kQuickReserve   = kQuickAreaH + kQuickSepBelow + kQuickGapBelow; // 64
 constexpr int kQuickBtnRadius = 6;   // 反馈底圆角
 // 正文行宽补齐（第 1 轮返工）：带子菜单的 QMenu 会为右侧箭头列预留空间，
-// 菜单被快捷区撑到 284px 时正文行仍只有 248px，右侧留下约 30px 死边。
+// 菜单宽度由快捷区决定时，正文行仍按自身自然宽排布，右侧会留下死边。
 // 给顶层快捷菜单的 item 加 min-width，让正文行与快捷区同宽；87 是按当前
 // UiStyle QSS（菜单 padding 8 + item 左右 padding 44 + 右侧箭头列等）标定的
 // 装饰宽度，QSS 改动后需重跑 ctxmenu-report 复测。
 constexpr int kQuickRowMinW   = 2 * kQuickInsetX + 6 * kQuickMinBtnW
-                                + 5 * kQuickGap + 2;  // 正文行宽 276（菜单 284 − 8 padding）
+                                + 5 * kQuickGap + 2;  // 目标正文行宽 310（实测 312，菜单 320）
 constexpr int kQuickItemChromeW = 87;
-constexpr int kQuickItemMinW  = kQuickRowMinW - kQuickItemChromeW;  // 189
+constexpr int kQuickItemMinW  = kQuickRowMinW - kQuickItemChromeW;  // 223
 // 按下底：转发全局反馈套系 feedback::press()，不再本地维护色对。
 inline QColor quickPressedBg() { return UiStyle::feedback::press(); }
 
@@ -271,6 +271,16 @@ void CtxMenu::triggerQuick(int idx)
     // 同一动作对象：触发 = 正文点击/快捷键同一条路径（含删除确认）
     a->trigger();
     close();
+}
+
+void CtxMenu::leaveEvent(QEvent *event)
+{
+    // 鼠标从菜单顶部/左右边缘直接移出时不会经过 mouseMove 的“离开快捷区”分支，
+    // 这里统一清掉快捷区悬停与自管 Tooltip，避免高亮和提示残留。
+    m_quickHover = -1;
+    QToolTip::hideText();
+    update();
+    QMenu::leaveEvent(event);
 }
 
 void CtxMenu::mouseMoveEvent(QMouseEvent *event)
@@ -564,10 +574,8 @@ void CtxMenu::paintEvent(QPaintEvent *event)
     const QList<QAction *> acts = actions();
     const QFont fLabel = UiStyle::font(14);
     const QFont fShort = UiStyle::font(12);
-    const QFont fQuick = UiStyle::font(12);
     const QFontMetrics fmL(fLabel);
     const QFontMetrics fmS(fShort);
-    const QFontMetrics fmQ(fQuick);
     const bool shortcutCol = hasShortcutColumn(acts);
     const bool arrowCol = anySubmenu(acts);
     const QColor colText = UiStyle::hud::valText();
@@ -626,11 +634,22 @@ void CtxMenu::paintEvent(QPaintEvent *event)
                                            : colText;
                 MenuIcons::paint(p, iconId, iconRect, ic);
             }
-            p.setFont(fQuick);
+            // 短标签字号自适应：12px 起，遇到 en Settings / de Optionen /
+            // fr Réglages 等长词时逐级降到 9px，再超宽才省略，避免严重截断。
+            const QString labelText = displayQuickLabel(qa);
+            const QRect labelRect(r.left() + 1, r.bottom() - kQuickLabelH - 3,
+                                  r.width() - 2, kQuickLabelH);
+            QFont fQ = UiStyle::font(12);
+            for (int px = 12; px >= 9; --px) {
+                fQ.setPixelSize(px);
+                if (QFontMetrics(fQ).horizontalAdvance(labelText) <= labelRect.width()) {
+                    break;
+                }
+            }
+            const QFontMetrics fmQ(fQ);
+            p.setFont(fQ);
             p.setPen(enabled ? colText : colDisabled);
-            const QRect labelRect(r.left() + 2, r.bottom() - kQuickLabelH - 3,
-                                  r.width() - 4, kQuickLabelH);
-            const QString label = fmQ.elidedText(displayQuickLabel(qa), Qt::ElideRight,
+            const QString label = fmQ.elidedText(labelText, Qt::ElideRight,
                                                  labelRect.width());
             p.drawText(labelRect, Qt::AlignHCenter | Qt::AlignVCenter, label);
             // 勾选反映：可勾动作勾选中时图标右上角中性小圆点（与文字项勾选同步）
