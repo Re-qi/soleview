@@ -104,7 +104,7 @@ public:
     explicit TooltipHint(QWidget *host);
 
     // text 为空 = 取消；anchorGlobal 为指针的全局坐标。文本变化才重新计时。
-    void hover(const QString &text, const QPoint &anchorGlobal);
+    void hover(const QString &text, const QPoint &anchorGlobal, bool immediate = false);
     void hideNow();
     bool isShown() const { return m_shown; }
 
@@ -400,6 +400,8 @@ private:
     void moveFocus(int step);
     void applyPageFromX(int x);
     int sliderPageFromX(int x) const;
+    qreal sliderInset() const;
+    void showCapsulePageWhileDragging();
     QString tipText(Action action) const;
     QString keyTip(const QString &key) const;
     bool sliderEnabled() const { return m_pageCount >= 2; }
@@ -417,6 +419,7 @@ private:
     bool m_savePending = false;   // #6：有待无损写回的几何变更
     int m_page = 1;              // 1-based 当前页
     int m_pageCount = 0;         // 0 = 未打开；1 = 单张（滑杆禁用）
+    QPointF m_capsulePointer{-1, -1};
     int m_pressPage = 1;
     QString m_zoomText = QStringLiteral("100%");
     int m_zoomKind = 1;          // 0=自定义比例 1=原始 100% 2=适合窗口
