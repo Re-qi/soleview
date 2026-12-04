@@ -249,6 +249,17 @@ bool quarantineInvalid(const Key &key)
     return QDir().rename(dir, stale);   // 失败时保留墓碑，本次重建回落整图
 }
 
+bool quarantineStore(const Key &key)
+{
+    const QString dir = storeDir(key);
+    if (!QDir(dir).exists()) {
+        return true;
+    }
+    const QString stale = dir + QStringLiteral(".stale-build-%1")
+                                    .arg(QDateTime::currentMSecsSinceEpoch());
+    return QDir().rename(dir, stale);
+}
+
 bool load(const Key &key, Manifest *out)
 {
     if (!out || !key.valid() || hasInvalidMarker(key)) {
@@ -274,6 +285,7 @@ bool load(const Key &key, Manifest *out)
     }
     m.complete = o.value(QStringLiteral("complete")).toBool();
     m.l0Complete = o.value(QStringLiteral("l0Complete")).toBool();
+    m.alphaChecked = o.value(QStringLiteral("alphaChecked")).toBool();
     m.rowsDoneL0 = o.value(QStringLiteral("rowsDoneL0")).toInt();
     m.bytes = qint64(o.value(QStringLiteral("bytes")).toDouble());
     m.builtAt = qint64(o.value(QStringLiteral("builtAt")).toDouble());
@@ -307,6 +319,7 @@ bool writeManifest(const Key &key, const Manifest &m, QString *err)
     o.insert(QStringLiteral("levels"), levels);
     o.insert(QStringLiteral("complete"), m.complete);
     o.insert(QStringLiteral("l0Complete"), m.l0Complete);
+    o.insert(QStringLiteral("alphaChecked"), m.alphaChecked);
     o.insert(QStringLiteral("rowsDoneL0"), m.rowsDoneL0);
     o.insert(QStringLiteral("bytes"), double(m.bytes));
     o.insert(QStringLiteral("builtAt"), double(m.builtAt > 0 ? m.builtAt

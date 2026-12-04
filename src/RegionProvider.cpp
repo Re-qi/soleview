@@ -126,11 +126,11 @@ QImage readPngOverview(const QString &path, const QSize &maxSize,
     const int colorType = png_get_color_type(png, info);
     const int bitDepth = png_get_bit_depth(png, info);
 
-    // 带 alpha 的图（含 tRNS）：全览不需要透明通道，直接丢弃 alpha 取 RGB。
-    // 透明区会显示其原始 RGB 而非与底色混合的结果——超过阈值的大图几乎都是
-    // 拼图/长图类不透明素材，图标类透明小图不会触发全览路径，这个取舍可接受。
+    // 带 alpha 的图（含 tRNS）：供 #73 首屏的全览必须保留透明通道；
+    // 瓦片 sink 仍只消费 RGB，探测首遍只读 alpha 不写盘。
     const bool hasAlpha = (colorType & PNG_COLOR_MASK_ALPHA) != 0
                           || png_get_valid(png, info, PNG_INFO_tRNS) != 0;
+    const bool keepAlphaOutput = hasAlpha && !sink;
 
     if (bitDepth == 16) {
         png_set_strip_16(png);   // 全览只要 8 位
@@ -144,8 +144,8 @@ QImage readPngOverview(const QString &path, const QSize &maxSize,
     if (colorType == PNG_COLOR_TYPE_GRAY || colorType == PNG_COLOR_TYPE_GRAY_ALPHA) {
         png_set_gray_to_rgb(png);
     }
-    // 需要探测真实 alpha 时保留通道（首遍）；其余路径继续 strip，行为/内存不变。
-    if (hasAlpha && !hasAlphaOut) {
+    // 探测首遍与 #73 全览都保留 alpha；只有瓦片 sink 仍 strip（瓦片层只收 RGB）。
+    if (hasAlpha && !hasAlphaOut && sink) {
         png_set_strip_alpha(png);
     }
     png_read_update_info(png, info);
@@ -164,7 +164,7 @@ QImage readPngOverview(const QString &path, const QSize &maxSize,
     }
 
     const QSize target = clampTarget(QSize(int(width), int(height)), maxSize);
-    QImage out(target, QImage::Format_RGB32);
+    QImage out(target, keepAlphaOutput ? QImage::Format_ARGB32 : QImage::Format_RGB32);
     if (out.isNull()) {
         png_destroy_read_struct(&png, &info, nullptr);
         if (errOut) *errOut = QStringLiteral("alloc failed");
@@ -224,7 +224,12 @@ QImage readPngOverview(const QString &path, const QSize &maxSize,
             for (int x = 0; x < outW; ++x) {
                 const qint64 sx = qint64(x) * qint64(width) / qint64(outW);
                 const uchar *p = row.data() + size_t(sx) * size_t(channels);
-                line[x] = (channels >= 3) ? qRgb(p[0], p[1], p[2]) : qRgb(p[0], p[0], p[0]);
+                if (keepAlphaOutput && channels == 4) {
+                    line[x] = qRgba(p[0], p[1], p[2], p[3]);
+                } else {
+                    line[x] = (channels >= 3) ? qRgb(p[0], p[1], p[2])
+                                              : qRgb(p[0], p[0], p[0]);
+                }
             }
             ++outRow;
         }

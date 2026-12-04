@@ -5033,9 +5033,17 @@ void MainWindow::openPngTiled(const QString &path, const QSize &previewSize,
     TileStore::Manifest manifest;
     QElapsedTimer tileLoadClock;
     tileLoadClock.start();
-    const bool hit = TileStore::load(key, &manifest) && manifest.complete;
+    bool hit = TileStore::load(key, &manifest) && manifest.complete;
+    // 旧版本 RGB 瓦片缓存没有 alphaChecked：RGBA 图必须重验，绝不把不透明旧块当命中。
+    const bool staleAlphaHit = hit && facts.colorType == 6 && !manifest.alphaChecked;
+    if (staleAlphaHit) {
+        hit = false;
+    }
     const qint64 hitLoadMs = tileLoadClock.elapsed();
     const int seq = PerfProbe::currentSeq();
+    if (staleAlphaHit) {
+        PerfProbe::mark(seq, "tile-store-stale-alpha", "rebuild");
+    }
     PerfProbe::mark(seq, "tile-open",
                     QStringLiteral("%1x%2 hit=%3").arg(facts.w).arg(facts.h)
                         .arg(hit ? 1 : 0).toUtf8().constData());

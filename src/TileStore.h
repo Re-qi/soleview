@@ -58,6 +58,9 @@ struct Manifest
     QVector<LevelDesc> levels;   // levels[0] = L0
     bool complete = false;       // 全部层写完（A9 只认 complete=1）
     bool l0Complete = false;     // L0 是否全量落盘（超预算时可能 false）
+    // 建层时已确认源 PNG 无透明像素（alpha 全 255）。旧 manifest 无此字段=false，
+    // RGBA 图不得命中旧 RGB 缓存，必须重验。
+    bool alphaChecked = false;
     int rowsDoneL0 = 0;          // 首建被取消时已写完的 L0 行数
     qint64 bytes = 0;
     qint64 builtAt = 0;
@@ -85,6 +88,8 @@ bool clearInvalid(const Key &key);
 bool hasInvalidMarker(const Key &key);
 // 重建前把带墓碑的旧目录整体改名让位（原子）；无墓碑直接成功；改名失败返回 false。
 bool quarantineInvalid(const Key &key);
+// 旧代/RGBA 未验缓存重建前让位：目录存在则整体改名，避免旧 overview 冲突。
+bool quarantineStore(const Key &key);
 
 // 命中刷新 LRU：只更新 manifest.lastUsed，不动像素/字节/代次。后台调用。
 bool touch(const Key &key);

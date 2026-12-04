@@ -60,6 +60,29 @@ int main(int argc, char **argv)
         CHECK(RegionProvider::tileEligible(f));
     }
 
+    // 2b. 透明 RGBA 的全览必须保留 alpha（#73 首屏同链路），不透明对照不报 alpha。
+    {
+        QImage img(64, 48, QImage::Format_ARGB32);
+        img.fill(QColor(200, 100, 50, 0));
+        const QString p = tmp.path() + QStringLiteral("/transparent.png");
+        CHECK(img.save(p));
+        bool hasAlpha = false;
+        const QImage ov = RegionProvider::readOverview(p, QSize(64, 48), nullptr, nullptr,
+                                                       &hasAlpha);
+        CHECK(hasAlpha);
+        CHECK(!ov.isNull());
+        CHECK(ov.pixelColor(0, 0).alpha() == 0);   // 透明区不得被压成不透明
+
+        QImage opaque(64, 48, QImage::Format_ARGB32);
+        opaque.fill(QColor(200, 100, 50, 255));
+        const QString po = tmp.path() + QStringLiteral("/opaque-rgba.png");
+        CHECK(opaque.save(po));
+        bool opaqueAlpha = true;
+        CHECK(!RegionProvider::readOverview(po, QSize(64, 48), nullptr, nullptr,
+                                            &opaqueAlpha).isNull());
+        CHECK(!opaqueAlpha);
+    }
+
     // 3. 非 PNG：facts 无效，资格为假。
     {
         const QString p = tmp.path() + QStringLiteral("/junk.bin");

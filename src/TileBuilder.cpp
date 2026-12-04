@@ -45,10 +45,11 @@ qint64 dirBytesOf(const QString &path)
 }
 
 // manifest 完整即命中；命中时顺带刷新 lastUsed（与改造前 A9 热路径的 IO 完全一致）。
-bool tryManifestHit(const TileStore::Key &key)
+bool tryManifestHit(const TileStore::Key &key, bool requireAlphaChecked = false)
 {
     TileStore::Manifest m;
-    if (!TileStore::load(key, &m) || !m.complete) {
+    if (!TileStore::load(key, &m) || !m.complete
+        || (requireAlphaChecked && !m.alphaChecked)) {
         return false;
     }
     m.lastUsed = QDateTime::currentSecsSinceEpoch();
@@ -461,7 +462,7 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
 
     // ① 无锁命中快路径：manifest 完整直接跳过整个解码。
     //    绝不在命中前取锁，避免给 A9「跨进程重开 <300 ms」热路径新增锁文件 IO。
-    if (tryManifestHit(key)) {
+    if (tryManifestHit(key, facts.colorType == 6)) {
         return true;
     }
 
@@ -497,11 +498,12 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
     guard.setLock(&lock);
 
     // ④ 双重检查：取锁后再查一次 manifest，避免给已经建好的图重复解码。
-    if (tryManifestHit(key)) {
+    if (tryManifestHit(key, facts.colorType == 6)) {
         return true;
     }
-    // 带墓碑的旧目录先整体让位；否则旧 overview.png 会让这次重建的 rename 失败。
-    if (!TileStore::quarantineInvalid(key)) {
+    // 带墓碑/旧 RGBA 未验缓存先整体让位；否则旧 overview.png 会让这次重建的 rename 失败。
+    if (!TileStore::quarantineInvalid(key)
+        || (facts.colorType == 6 && !TileStore::quarantineStore(key))) {
         if (err) *err = QStringLiteral("invalid-quarantine");
         return false;
     }
@@ -604,6 +606,7 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
     }
     m.complete = true;
     m.l0Complete = true;
+    m.alphaChecked = true;   // 首遍已确认 alpha 全 255；旧无此字段的 RGBA 缓存须重验
     m.rowsDoneL0 = rowsL0;
     m.builtAt = QDateTime::currentSecsSinceEpoch();
     m.lastUsed = m.builtAt;

@@ -377,6 +377,26 @@ int main()
         CHECK(TileStore::dirBytes(other) == 0);
     }
 
+    // K5 alpha：manifest 记录建层时是否已验 alpha；旧 manifest 缺字段必须读回 false。
+    {
+        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/alphafield"));
+        const auto key = makeKey(QStringLiteral("D:/x/alpha.png"), 950, 96);
+        TileStore::Manifest m;
+        m.key = key;
+        m.source = QSize(300, 300);
+        m.complete = true;
+        m.builtAt = 500;
+        m.alphaChecked = false;
+        CHECK(TileStore::writeManifest(key, m));
+        TileStore::Manifest r;
+        CHECK(TileStore::load(key, &r));
+        CHECK(!r.alphaChecked);
+        m.alphaChecked = true;
+        CHECK(TileStore::writeManifest(key, m));
+        CHECK(TileStore::load(key, &r));
+        CHECK(r.alphaChecked);
+    }
+
     // K5 修复：prune 删除时持跨进程建层锁；锁占用只能跳过，释放后才回收。
     {
         TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/prunelock"));
