@@ -526,11 +526,13 @@ public:
     QStringList keys;
     std::function<void(const QStringList &)> onChanged;
     std::function<bool()> overPalette;   // 拖动结束时是否落在可用区（用于移除）
+    QScrollArea *scrollHost = nullptr;
 
     explicit DockPreviewBar(QWidget *parent = nullptr) : QWidget(parent)
     {
         setAcceptDrops(true);
         setMouseTracking(true);
+        setFocusPolicy(Qt::StrongFocus);
         setMinimumHeight(44);
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         setObjectName(QStringLiteral("dockPreviewBar"));
@@ -541,6 +543,8 @@ public:
     void setKeys(const QStringList &k)
     {
         keys = k;
+        focused = keys.isEmpty() ? -1 : qBound(0, focused, keys.size() - 1);
+        setMinimumWidth(sizeHint().width());
         updateGeometry();
         update();
     }
@@ -582,6 +586,11 @@ protected:
                 p.setBrush(UiStyle::feedback::hover());
                 p.drawRoundedRect(QRectF(cell), 7, 7);
             }
+            if (idx == focused && hasFocus()) {
+                p.setPen(QPen(UiStyle::hud::focusRing(), 2));
+                p.setBrush(Qt::NoBrush);
+                p.drawRoundedRect(QRectF(cell).adjusted(1, 1, -1, -1), 7, 7);
+            }
             if (key == QLatin1String(DockLayout::Key::Pager)) {
                 AppIcon::paint(p, QStringLiteral("chevron-left"),
                                QRectF(cell.left(), cell.top(), kDockBtn, kDockBtn), ink);
@@ -606,7 +615,40 @@ protected:
     void mousePressEvent(QMouseEvent *e) override
     {
         pressed = indexAt(e->position().toPoint());
+        if (pressed >= 0) {
+            focused = pressed;
+            update();
+        }
         pressPos = e->position().toPoint();
+    }
+
+    void keyPressEvent(QKeyEvent *event) override
+    {
+        if (!scrollHost || keys.isEmpty()) {
+            QWidget::keyPressEvent(event);
+            return;
+        }
+        switch (event->key()) {
+        case Qt::Key_Left: focused = qMax(0, focused - 1); break;
+        case Qt::Key_Right: focused = qMin(keys.size() - 1, focused + 1); break;
+        case Qt::Key_Home: focused = 0; break;
+        case Qt::Key_End: focused = keys.size() - 1; break;
+        default: QWidget::keyPressEvent(event); return;
+        }
+        int left = kDockPad;
+        for (int index = 0; index < focused; ++index) {
+            left += dockEntryWidth(keys.at(index)) + kDockGap;
+        }
+        auto *bar = scrollHost->horizontalScrollBar();
+        const int right = left + dockEntryWidth(keys.at(focused));
+        const int visibleWidth = scrollHost->viewport()->width();
+        if (left < bar->value()) {
+            bar->setValue(left);
+        } else if (right > bar->value() + visibleWidth) {
+            bar->setValue(right - visibleWidth);
+        }
+        update();
+        event->accept();
     }
 
     void mouseMoveEvent(QMouseEvent *e) override
@@ -732,6 +774,7 @@ private:
 
     int pressed = -1;
     int hovered = -1;
+    int focused = -1;
     QPoint pressPos;
 };
 
@@ -3905,8 +3948,25 @@ void SettingsDialog::buildAppearancePage(QWidget *page)
         toolHostLay->setContentsMargins(kGenRowPadX, 10, kGenRowPadX, 10);
         toolHostLay->setSpacing(8);
 
-        m_dockPreview = new DockPreviewBar(toolHost);
-        toolHostLay->addWidget(m_dockPreview);
+        auto *previewScroll = new QScrollArea(toolHost);
+        previewScroll->setFrameShape(QFrame::NoFrame);
+        previewScroll->setWidgetResizable(true);
+        previewScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        previewScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        previewScroll->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        previewScroll->setFocusPolicy(Qt::NoFocus);
+        auto *preview = new DockPreviewBar(previewScroll);
+        preview->scrollHost = previewScroll;
+        previewScroll->setWidget(preview);
+        previewScroll->setFixedHeight(preview->sizeHint().height());
+        auto *bar = previewScroll->horizontalScrollBar();
+        connect(bar, &QScrollBar::rangeChanged, previewScroll,
+                [previewScroll, preview, bar](int minimum, int maximum) {
+            previewScroll->setFixedHeight(preview->sizeHint().height()
+                + (maximum > minimum ? bar->sizeHint().height() : 0));
+        });
+        m_dockPreview = preview;
+        toolHostLay->addWidget(previewScroll);
 
         auto *hintRow = new QHBoxLayout;
         hintRow->setContentsMargins(0, 0, 0, 0);
