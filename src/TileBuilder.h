@@ -6,6 +6,8 @@
 // 具体 IO 错误）。已完整建好的图直接返回 true（命中），不重复解码。
 // 线程契约：在后台车道调用；内部会 reserveInFlight 并在所有出口释放。
 
+#include "TileStore.h"
+
 #include <QImage>
 #include <QSize>
 #include <QString>
@@ -31,6 +33,17 @@ int levelCountFor(const QSize &source);
 
 // 纯函数（单测用）：32000×9038 → 6 层，各层最小边 9038/4519/2260/1130/565/283。
 QSize levelSize(const QSize &source, int level);
+
+// 单图落盘上限 = min(3×源文件字节, 500 MiB)（Q2 拍板）。源文件字节不可知时返回 0 = 不设限。
+qint64 perImageCapBytes(qint64 sourceBytes);
+
+// 仅供测试：把单图上限强制压到指定值（0 = 恢复按源文件计算）。不进 UI/配置。
+void setTestPerImageCapBytes(qint64 capBytes);
+
+// 超限截断：按数值顺序从末尾丢 L0 行目录，更新 manifest 的 l0Complete / rowsDoneL0 / bytes。
+// build() 内部调用；单测用合成目录直接覆盖 >100 行的字典序陷阱。
+bool enforceImageCap(const TileStore::Key &key, qint64 capBytes,
+                     TileStore::Manifest *m, const QSize &source);
 
 // 仅供测试的确定性屏障钩子：在「已取跨进程锁 + 双重检查未命中」之后调用一次。
 // 传入空 std::function 即恢复默认（空实现、零开销）；不进 UI / 设置页，不走环境变量。

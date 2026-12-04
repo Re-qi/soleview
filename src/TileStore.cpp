@@ -6,15 +6,21 @@
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
+#include <QHash>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLockFile>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QSaveFile>
 #include <QStandardPaths>
+#include <QStorageInfo>
 
 #include <algorithm>
 #include <cstring>
+#include <functional>
 
 namespace TileStore {
 namespace {
@@ -23,6 +29,40 @@ constexpr char kMagic[4] = {'S', 'V', 'T', '1'};
 constexpr int kHeaderBytes = 4 + 2 * 5 + 1 * 2 + 4 + 4;   // 见 writeTile 顺序
 
 QString g_rootOverride;
+
+// 活跃源保护：key = storeDir 绝对路径，值 = 仍存活的源数量。
+QMutex g_protectMutex;
+QHash<QString, int> g_protectedDirs;
+QMutex g_pruneHookMutex;
+std::function<void()> g_pruneHook;
+
+QString normalizedDir(const QString &dir)
+{
+    // 跨线程/跨 API 的路径分隔符与盘符大小写可能不同，保护键必须同一口径。
+    return QDir::cleanPath(dir).toCaseFolded();
+}
+
+bool isProtectedDir(const QString &dir)
+{
+    QMutexLocker lock(&g_protectMutex);
+    return g_protectedDirs.value(normalizedDir(dir), 0) > 0;
+}
+
+// 与 TileBuilder 的 QLockFile 同源：锁被占用说明正在建层，清理必须跳过。
+bool buildLockHeld(const QString &dir)
+{
+    const QString lockPath = locksDir() + QLatin1Char('/')
+                           + QFileInfo(dir).fileName() + QStringLiteral(".lock");
+    if (!QFile::exists(lockPath)) {
+        return false;
+    }
+    QLockFile lock(lockPath);
+    if (lock.tryLock(0)) {
+        lock.unlock();
+        return false;
+    }
+    return true;
+}
 
 quint32 crc32Of(const uchar *data, int n)
 {
@@ -84,12 +124,53 @@ qint64 dirBytesRecursive(const QString &path)
     return sum;
 }
 
+// A10② 墓碑：与 manifest.json 同目录，原子创建；存在即代表这一代已作废，
+// 即使目录暂时删不掉也不会被跨进程重新命中。
+QString invalidMarkerPath(const Key &key)
+{
+    return storeDir(key) + QStringLiteral("/.invalid");
+}
+
+// 目录整体改名是原子的：失败时原目录与墓碑都完好，不会出现「删了一半、墓碑也丢了」。
+bool renameStoreAside(const Key &key, qint64 builtAt)
+{
+    const QString dir = storeDir(key);
+    const QString stale = dir + QStringLiteral(".stale-%1-%2")
+                                    .arg(builtAt)
+                                    .arg(QDateTime::currentMSecsSinceEpoch());
+    return QDir().rename(dir, stale);
+}
+
+qint64 invalidMarkerBuiltAt(const Key &key)
+{
+    QFile f(invalidMarkerPath(key));
+    if (!f.open(QIODevice::ReadOnly)) {
+        return 0;
+    }
+    return f.readAll().toLongLong();
+}
+
+qint64 manifestBuiltAtRaw(const Key &key)
+{
+    QFile f(storeDir(key) + QStringLiteral("/manifest.json"));
+    if (!f.open(QIODevice::ReadOnly)) {
+        return 0;
+    }
+    const QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
+    return qint64(o.value(QStringLiteral("builtAt")).toDouble());
+}
+
 } // namespace
 
 QString rootDir()
 {
     if (!g_rootOverride.isEmpty()) {
         return g_rootOverride;
+    }
+    // 进程级隔离钩子：验收/回归用独立缓存根，默认不设时仍落 A6′ 唯一真源。
+    // 只在进程启动时读一次环境变量，运行期不受影响。
+    if (const QByteArray envRoot = qgetenv("SOLEVIEW_TILE_ROOT"); !envRoot.isEmpty()) {
+        return QString::fromLocal8Bit(envRoot);
     }
     QString base = QStandardPaths::writableLocation(QStandardPaths::CacheLocation);
     if (base.isEmpty()) {
@@ -125,10 +206,53 @@ QString tilePath(const Key &key, int level, int tx, int ty)
                .arg(tx, 3, 10, QLatin1Char('0'));
 }
 
+bool hasInvalidMarker(const Key &key)
+{
+    return key.valid() && QFile::exists(invalidMarkerPath(key));
+}
+
+bool markInvalid(const Key &key, qint64 expectedBuiltAt, QString *err)
+{
+    if (!key.valid() || expectedBuiltAt <= 0
+        || manifestBuiltAtRaw(key) != expectedBuiltAt) {
+        if (err) {
+            *err = QStringLiteral("缓存代次已变化");
+        }
+        return false;   // 已换成新一代：绝不误伤
+    }
+    QSaveFile f(invalidMarkerPath(key));
+    if (!f.open(QIODevice::WriteOnly)
+        || f.write(QByteArray::number(expectedBuiltAt)) < 0
+        || !f.commit()) {
+        if (err) {
+            *err = QStringLiteral("无法写入失效标记: %1").arg(f.errorString());
+        }
+        return false;
+    }
+    return true;
+}
+
+bool clearInvalid(const Key &key)
+{
+    const QString path = invalidMarkerPath(key);
+    return !QFile::exists(path) || QFile::remove(path);
+}
+
+bool quarantineInvalid(const Key &key)
+{
+    if (!hasInvalidMarker(key)) {
+        return true;
+    }
+    const QString dir = storeDir(key);
+    const QString stale = dir + QStringLiteral(".stale-rebuild-%1")
+                                    .arg(QDateTime::currentMSecsSinceEpoch());
+    return QDir().rename(dir, stale);   // 失败时保留墓碑，本次重建回落整图
+}
+
 bool load(const Key &key, Manifest *out)
 {
-    if (!out || !key.valid()) {
-        return false;
+    if (!out || !key.valid() || hasInvalidMarker(key)) {
+        return false;   // 墓碑优先于 manifest，带毒代次绝不命中
     }
     QFile f(storeDir(key) + QStringLiteral("/manifest.json"));
     if (!f.open(QIODevice::ReadOnly)) {
@@ -205,6 +329,41 @@ bool writeManifest(const Key &key, const Manifest &m, QString *err)
         return false;
     }
     return true;
+}
+
+bool touch(const Key &key)
+{
+    Manifest m;
+    if (!load(key, &m)) {
+        return false;
+    }
+    m.lastUsed = QDateTime::currentSecsSinceEpoch();
+    return writeManifest(key, m);
+}
+
+void protect(const Key &key)
+{
+    if (!key.valid()) {
+        return;
+    }
+    QMutexLocker lock(&g_protectMutex);
+    ++g_protectedDirs[normalizedDir(storeDir(key))];
+}
+
+void unprotect(const Key &key)
+{
+    if (!key.valid()) {
+        return;
+    }
+    QMutexLocker lock(&g_protectMutex);
+    const QString dir = normalizedDir(storeDir(key));
+    auto it = g_protectedDirs.find(dir);
+    if (it == g_protectedDirs.end()) {
+        return;
+    }
+    if (--it.value() <= 0) {
+        g_protectedDirs.erase(it);
+    }
 }
 
 bool writeTile(const Key &key, int level, int tx, int ty, const QImage &rgb,
@@ -366,13 +525,77 @@ bool remove(const Key &key, QString *err)
     return false;
 }
 
+bool invalidateGeneration(const Key &key, qint64 expectedBuiltAt, QString *err)
+{
+    // ① 先落持久墓碑：这是失效的提交点，跨进程立即可见，且不受删目录失败影响。
+    //    代次不符直接跳过（已重建的新一代不受影响）。
+    if (hasInvalidMarker(key)) {
+        // 幂等重入：若磁盘已换成新一代，墓碑只是旧代遗留，绝不删除新缓存。
+        if (manifestBuiltAtRaw(key) != invalidMarkerBuiltAt(key)) {
+            return true;
+        }
+        if (isProtectedDir(storeDir(key))) {
+            return true;
+        }
+        // 与 TileBuilder 同一把跨进程锁：拿不到说明正在建层，墓碑已生效，等下一轮。
+        QDir().mkpath(locksDir());
+        QLockFile buildLock(locksDir() + QLatin1Char('/')
+                            + QFileInfo(storeDir(key)).fileName()
+                            + QStringLiteral(".lock"));
+        if (!buildLock.tryLock(0)) {
+            return true;
+        }
+        renameStoreAside(key, invalidMarkerBuiltAt(key));   // 失败则墓碑仍在，等 prune
+        buildLock.unlock();
+        return true;
+    }
+    QString markerErr;
+    if (!markInvalid(key, expectedBuiltAt, &markerErr)) {
+        if (err) {
+            *err = markerErr;
+        }
+        return false;
+    }
+    // ② 物理删除只是回收：锁占用/活跃源保护时保留墓碑，后续 prune 再删。
+    //    墓碑已生效，所以此处失败不需要上层重试，更不会继续命中带毒 manifest。
+    if (isProtectedDir(storeDir(key))) {
+        return true;
+    }
+    QDir().mkpath(locksDir());
+    QLockFile buildLock(locksDir() + QLatin1Char('/')
+                        + QFileInfo(storeDir(key)).fileName()
+                        + QStringLiteral(".lock"));
+    if (!buildLock.tryLock(0)) {
+        return true;   // 建层中：墓碑已提交，等锁释放后的下一轮
+    }
+    if (!renameStoreAside(key, expectedBuiltAt) && err) {
+        *err = QStringLiteral("目录改名被占用，墓碑已生效，待 prune 回收");
+    }
+    buildLock.unlock();
+    return true;
+}
+
 qint64 totalBytes()
 {
     return dirBytesRecursive(rootDir());
 }
 
-int wipeAll()
+qint64 effectiveCapBytes(qint64 availableBytes)
 {
+    constexpr qint64 kLowDiskBytes = qint64(10) << 30;
+    constexpr qint64 kMinLowDiskCap = qint64(200) << 20;
+    // 盘空间不可知时保持 2 GiB，不擅自收紧（隔离根/网络盘取不到 QStorageInfo 时）。
+    if (availableBytes <= 0 || availableBytes >= kLowDiskBytes) {
+        return kTileStoreCapBytes;
+    }
+    return qBound(kMinLowDiskCap, availableBytes / 20, kTileStoreCapBytes);
+}
+
+int wipeAll(int *failedDirs)
+{
+    if (failedDirs) {
+        *failedDirs = 0;
+    }
     const QDir root(rootDir());
     if (!root.exists()) {
         return 0;
@@ -380,16 +603,32 @@ int wipeAll()
     int removed = 0;
     const QFileInfoList subs = root.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
     for (const QFileInfo &fi : subs) {
-        // 锁目录不是单图缓存：保留，避免正在建层的跨进程锁失效（A11 只清瓦片）。
-        if (fi.fileName() == QLatin1String(".locks")) {
+        // 锁目录不是单图缓存；活跃源跳过，清缓存不打断当前画面。
+        if (fi.fileName() == QLatin1String(".locks")
+            || isProtectedDir(fi.absoluteFilePath())) {
             continue;
         }
-        // removeRecursively 失败只跳过，不抛异常；其余目录继续清。
+        // 删除期间持同一把跨进程建层锁：避免「检查时空闲、删除时正在建」。
+        QDir().mkpath(locksDir());
+        QLockFile buildLock(locksDir() + QLatin1Char('/') + fi.fileName()
+                            + QStringLiteral(".lock"));
+        if (!buildLock.tryLock(0)) {
+            continue;
+        }
         if (QDir(fi.absoluteFilePath()).removeRecursively()) {
             ++removed;
+        } else if (failedDirs) {
+            ++*failedDirs;
         }
+        buildLock.unlock();
     }
     return removed;
+}
+
+void setPruneTestHook(std::function<void()> hook)
+{
+    QMutexLocker lock(&g_pruneHookMutex);
+    g_pruneHook = std::move(hook);
 }
 
 void pruneTo(qint64 capBytes)
@@ -397,15 +636,28 @@ void pruneTo(qint64 capBytes)
     if (capBytes <= 0) {
         return;
     }
+    const QDir root(rootDir());
+    QStorageInfo storage(QFileInfo(root.absolutePath()).absolutePath());
+    const qint64 cap = qMin(capBytes, effectiveCapBytes(
+        storage.isValid() ? storage.bytesAvailable() : 0));
     struct Entry
     {
         QString dir;
         qint64 bytes = 0;
         qint64 lastUsed = 0;
+        bool evictable = true;
     };
     QVector<Entry> entries;
     qint64 total = 0;
-    const QDir root(rootDir());
+    const auto readLastUsed = [](const QString &dir, qint64 fallback) -> qint64 {
+        QFile mf(dir + QStringLiteral("/manifest.json"));
+        if (!mf.open(QIODevice::ReadOnly)) {
+            return fallback;
+        }
+        const qint64 lu = qint64(QJsonDocument::fromJson(mf.readAll())
+                                     .object().value(QStringLiteral("lastUsed")).toDouble());
+        return lu > 0 ? lu : fallback;
+    };
     const QFileInfoList subs = root.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
     for (const QFileInfo &fi : subs) {
         // 锁目录不是单图缓存：既不参与字节统计，也不参与 LRU 淘汰。
@@ -415,30 +667,66 @@ void pruneTo(qint64 capBytes)
         Entry e;
         e.dir = fi.absoluteFilePath();
         e.bytes = dirBytesRecursive(e.dir);
+        e.evictable = !isProtectedDir(e.dir) && !buildLockHeld(e.dir);
         total += e.bytes;
-        e.lastUsed = fi.lastModified().toSecsSinceEpoch();
-        QFile mf(e.dir + QStringLiteral("/manifest.json"));
-        if (mf.open(QIODevice::ReadOnly)) {
-            const QJsonObject o = QJsonDocument::fromJson(mf.readAll()).object();
-            const qint64 lu = qint64(o.value(QStringLiteral("lastUsed")).toDouble());
-            if (lu > 0) {
-                e.lastUsed = lu;
-            }
-        }
+        e.lastUsed = readLastUsed(e.dir, fi.lastModified().toSecsSinceEpoch());
         entries.append(e);
     }
-    if (total <= capBytes) {
+    if (total <= cap) {
         return;
     }
     std::sort(entries.begin(), entries.end(),
               [](const Entry &a, const Entry &b) { return a.lastUsed < b.lastUsed; });
+    std::function<void()> hook;
+    {
+        QMutexLocker lock(&g_pruneHookMutex);
+        hook = g_pruneHook;
+    }
+    if (hook) {
+        hook();   // 测试注入：枚举后、删除前改变 lastUsed/锁状态
+    }
     for (const Entry &e : entries) {
-        if (total <= capBytes) {
+        if (total <= cap) {
             break;
         }
-        QDir(e.dir).removeRecursively();
-        total -= e.bytes;
+        if (!e.evictable) {
+            continue;   // 活跃/在建目录只能等下一次，不误删
+        }
+        // 枚举快照 → 真实删除之间状态可能变：被 touch 成最近使用或重新被锁住的目录跳过。
+        if (isProtectedDir(e.dir)) {
+            continue;
+        }
+        QDir().mkpath(locksDir());
+        QLockFile buildLock(locksDir() + QLatin1Char('/')
+                            + QFileInfo(e.dir).fileName()
+                            + QStringLiteral(".lock"));
+        if (!buildLock.tryLock(0)) {
+            continue;
+        }
+        const qint64 nowLastUsed = readLastUsed(e.dir, e.lastUsed);
+        if (nowLastUsed > e.lastUsed) {
+            buildLock.unlock();
+            continue;
+        }
+        // 按删除瞬间的真实字节扣账，不用枚举时的旧值。
+        const qint64 freed = dirBytesRecursive(e.dir);
+        // 删除失败不扣账：账面必须始终反映真实占用，否则下一轮仍会漏清理。
+        if (QDir(e.dir).removeRecursively()) {
+            total -= freed;
+        }
+        buildLock.unlock();
     }
+}
+
+int sweepLegacyOverview()
+{
+    const QString tilesDir = QFileInfo(rootDir()).absolutePath();
+    const QString baseDir = QFileInfo(tilesDir).absolutePath();
+    const QString legacy = baseDir + QStringLiteral("/overview");
+    if (QDir(legacy).exists() && QDir(legacy).removeRecursively()) {
+        return 1;
+    }
+    return 0;
 }
 
 int sweepOldVersions()

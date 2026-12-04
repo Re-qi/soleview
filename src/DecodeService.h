@@ -53,6 +53,10 @@ public:
     explicit DecodeService(QObject *parent = nullptr);
     ~DecodeService() override;
 
+    // 进程退出前显式收尾：close 已置取消令牌，这里等当前带写完再销毁 QApplication，
+    // 避免 pool 线程在 Qt 全局析构后继续用 Qt 对象。
+    void shutdown();
+
     QThreadPool *pool() { return &m_pool; }
     int maxThreads() const { return m_maxThreads; }
     int physicalCores() const { return m_cores; }

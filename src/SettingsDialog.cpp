@@ -4,6 +4,7 @@
 #include "AppMenuPreview.h"
 #include "Chrome.h"
 #include "CommandCatalog.h"
+#include "DecodeService.h"
 #include "DockLayout.h"
 #include "DirectoryLoader.h"
 #include "LanguageRuntime.h"
@@ -23,6 +24,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
+#include <QFutureWatcher>
 #include <QFileInfo>
 #include <QTextStream>
 #include <QToolTip>
@@ -4408,41 +4410,49 @@ void SettingsDialog::buildImageProcPage(QWidget *page)
         mb->setObjectName(QStringLiteral("rowUnit"));
         parts.controls->addWidget(mb, 0, Qt::AlignVCenter);
     }
+    // K5：持久开关（默认开）。关掉只影响下一次打开，当前画面继续可用。
+    {
+        auto *tileSwitch = addSwitchRow(sec, tr("使用大图磁盘瓦片缓存"),
+            tr("关闭后下一次打开大图走原有解码路径；当前已打开的图不变"),
+            "imageproc/tile_store", false, true);
+        m_liveChecks.append({ tileSwitch, "imageproc/tile_store", false, true });
+    }
     // K5/C11（A11）：大图缓存占用 + 清除。只清磁盘瓦片，绝不触碰
     // ImageCanvas / ImageCache → 当前画面像素不变；失败只用行内文案，不弹模态框。
     {
         SettingRowParts parts = addSettingRow(
             sec, tr("大图缓存"),
             tr("PNG 磁盘瓦片占用；清除只删缓存文件，不改变当前画面"));
-        auto *usage = new QLabel(parts.row);
-        usage->setObjectName(QStringLiteral("rowTag"));
-        usage->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-        const auto refreshUsage = [this, usage](bool clearFailed) {
-            const qint64 bytes = TileStore::totalBytes();
-            QString text;
-            if (bytes >= (qint64(1) << 30)) {
-                text = tr("%1 GiB").arg(double(bytes) / double(qint64(1) << 30), 0, 'f', 2);
-            } else if (bytes >= (qint64(1) << 20)) {
-                text = tr("%1 MB").arg(double(bytes) / double(qint64(1) << 20), 0, 'f', 1);
-            } else if (bytes >= 1024) {
-                text = tr("%1 KB").arg(double(bytes) / 1024.0, 0, 'f', 0);
-            } else {
-                text = tr("%1 B").arg(bytes);
+        m_tileUsageLabel = new QLabel(parts.row);
+        m_tileUsageLabel->setObjectName(QStringLiteral("rowTag"));
+        m_tileUsageLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        m_tileClearButton = addButton(parts.row, tr("清除"));
+        m_tileClearButton->setObjectName(QStringLiteral("tileStoreClear"));
+        connect(m_tileClearButton, &QPushButton::clicked, this, [this]() {
+            if (m_tileClearBusy) {
+                return;   // 重复点击直接忽略，不排队第二次清理
             }
-            if (clearFailed && bytes > 0) {
-                text = tr("%1 · 部分文件未能清除").arg(text);
-            }
-            usage->setText(text);
-            usage->setToolTip(tr("实际占用 %1 字节").arg(bytes));
-        };
-        refreshUsage(false);
-        parts.controls->addWidget(usage, 0, Qt::AlignVCenter);
-        auto *clear = addButton(parts.row, tr("清除"));
-        connect(clear, &QPushButton::clicked, this, [this, refreshUsage]() {
-            TileStore::wipeAll();
-            refreshUsage(true);   // 有残留只在行内提示，绝不弹错误框
+            m_tileClearBusy = true;
+            m_tileClearButton->setEnabled(false);
+            refreshTileUsage(false);   // 先显示「统计/清理中…」
+            auto failed = std::make_shared<int>(0);
+            auto *watcher = new QFutureWatcher<int>(this);
+            connect(watcher, &QFutureWatcher<int>::finished, this,
+                    [this, watcher, failed]() {
+                watcher->deleteLater();
+                m_tileClearBusy = false;
+                if (m_tileClearButton) {
+                    m_tileClearButton->setEnabled(true);
+                }
+                refreshTileUsage(*failed > 0);   // 仅真实删除失败才提示残留
+            });
+            watcher->setFuture(DecodeService::instance().submit(
+                DecodeService::Lane::Background,
+                [failed]() { return TileStore::wipeAll(failed.get()); }));
         });
-        parts.controls->addWidget(clear, 0, Qt::AlignVCenter);
+        parts.controls->addWidget(m_tileUsageLabel, 0, Qt::AlignVCenter);
+        parts.controls->addWidget(m_tileClearButton, 0, Qt::AlignVCenter);
+        refreshTileUsage(false);
     }
     auto *previewMode = addSwitchRow(sec, tr("先显示低品质图片以加速渲染"), QString(),
                                      "imageproc/preview_mode", false, true);
@@ -4868,6 +4878,79 @@ void SettingsDialog::buildMousePage(QWidget *page)
 // 验收探针（--smoke settingsctx:<leaf>）：切到上下文菜单页并点击指定开关。
 // 点击走 PillToggle::toggled → writeValues 真实写盘链路，等价鼠标点击。
 // 导航/点击都延迟到事件循环稳定后（与 settingspage: 探针同节奏）。
+void SettingsDialog::refreshTileUsage(bool clearFailed)
+{
+    if (!m_tileUsageLabel) {
+        return;
+    }
+    const quint64 gen = ++m_tileStatsGeneration;   // 每次请求作废上一次迟到回投
+    m_tileUsageLabel->setText(tr("统计中…"));
+    m_tileUsageLabel->setToolTip(QString());
+    // QFutureWatcher 的 finished 在 GUI 线程发出；窗口析构时 watcher 随 parent 销毁，
+    // 后台任务继续跑完也不会回调已销毁的控件（避免 shutdown 期跨线程 invokeMethod 竞态）。
+    auto *watcher = new QFutureWatcher<qint64>(this);
+    connect(watcher, &QFutureWatcher<qint64>::finished, this,
+            [this, watcher, gen, clearFailed]() {
+        watcher->deleteLater();
+        if (gen != m_tileStatsGeneration || !m_tileUsageLabel) {
+            return;
+        }
+        const qint64 bytes = watcher->result();
+        QString text;
+        if (bytes >= (qint64(1) << 30)) {
+            text = tr("%1 GiB").arg(double(bytes) / double(qint64(1) << 30), 0, 'f', 2);
+        } else if (bytes >= (qint64(1) << 20)) {
+            text = tr("%1 MB").arg(double(bytes) / double(qint64(1) << 20), 0, 'f', 1);
+        } else if (bytes >= 1024) {
+            text = tr("%1 KB").arg(double(bytes) / 1024.0, 0, 'f', 0);
+        } else {
+            text = tr("%1 B").arg(bytes);
+        }
+        if (clearFailed && bytes > 0) {
+            text = tr("%1 · 部分文件未能清除").arg(text);
+        }
+        m_tileUsageLabel->setText(text);
+        m_tileUsageLabel->setToolTip(tr("实际占用 %1 字节").arg(bytes));
+    });
+    watcher->setFuture(DecodeService::instance().submit(
+        DecodeService::Lane::Background, []() { return TileStore::totalBytes(); }));
+}
+
+void SettingsDialog::probeTileStoreClear(const QString &out)
+{
+    QTimer::singleShot(400, this, [this, out]() {
+        ensureAllPagesBuilt();
+        auto *btn = findChild<QPushButton *>(QStringLiteral("tileStoreClear"));
+        if (btn && btn->isEnabled()) {
+            btn->click();   // 生产槽：Background 车道 wipeAll + queued 回填
+        }
+        QTimer::singleShot(2200, this, [this, out]() {
+            QFile f(out);
+            if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+                f.write((m_tileUsageLabel ? m_tileUsageLabel->text() : tr("<no-label>"))
+                            .toUtf8());
+            }
+        });
+    });
+}
+
+void SettingsDialog::probeTileStoreToggle(bool on)
+{
+    QTimer::singleShot(400, this, [this, on]() {
+        ensureAllPagesBuilt();
+        const auto toggles = findChildren<PillToggle *>();
+        for (PillToggle *t : toggles) {
+            // cfgKey 由 addSwitchRow 写入，是生产拨动链路绑定的同一份键。
+            if (t->property("cfgKey").toString() == QLatin1String("imageproc/tile_store")) {
+                if (t->isChecked() != on) {
+                    t->setChecked(on);   // 触发 PillToggle::toggled → applyLiveCheck
+                }
+                return;
+            }
+        }
+    });
+}
+
 void SettingsDialog::probeCtxToggle(const QString &leaf)
 {
     QTimer::singleShot(400, this, [this, leaf]() {

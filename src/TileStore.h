@@ -16,6 +16,8 @@
 #include <QString>
 #include <QVector>
 
+#include <functional>
+
 class QJsonObject;
 
 namespace TileStore {
@@ -76,6 +78,22 @@ QString tilePath(const Key &key, int level, int tx, int ty);
 bool load(const Key &key, Manifest *out);
 bool writeManifest(const Key &key, const Manifest &m, QString *err = nullptr);
 
+// A10②：给某一代打持久墓碑（原子写 .invalid）。墓碑存在时 load() 一律 miss，
+// 跨进程可见；即使随后删目录失败或建层锁占用，也不会再命中带毒 manifest。
+bool markInvalid(const Key &key, qint64 expectedBuiltAt, QString *err = nullptr);
+bool clearInvalid(const Key &key);
+bool hasInvalidMarker(const Key &key);
+// 重建前把带墓碑的旧目录整体改名让位（原子）；无墓碑直接成功；改名失败返回 false。
+bool quarantineInvalid(const Key &key);
+
+// 命中刷新 LRU：只更新 manifest.lastUsed，不动像素/字节/代次。后台调用。
+bool touch(const Key &key);
+
+// 活跃源保护：正在使用的单图目录不参与 wipeAll / pruneTo（换图、清缓存都不打断画面）。
+// 按 storeDir 引用计数，支持同一图短暂并存两个源；unprotect 永远配对。
+void protect(const Key &key);
+void unprotect(const Key &key);
+
 // 生产者接口（K2 使用）：写入一块 RGB 像素。块尺寸可小于 256（边缘裁切）。
 bool writeTile(const Key &key, int level, int tx, int ty, const QImage &rgb,
                QString *err = nullptr);
@@ -86,12 +104,26 @@ QImage readTile(const Manifest &m, int level, int tx, int ty, QString *err = nul
 qint64 dirBytes(const Key &key);
 // 递归删除单图缓存目录；失败时 err 写原因。err 可空，兼容旧的忽略返回值调用。
 bool remove(const Key &key, QString *err = nullptr);
+
+// A10②：CRC 连续坏块达到阈值后，在后台先按 key+builtAt 打持久墓碑，再尝试删目录。
+// 锁占用/活跃源/IO 失败只保留墓碑（下次打开必 miss），物理删除交给 prune；
+// 墓碑返回值 true 即算失效成功，调用方无需重试；代次不符（已重建）直接跳过。
+bool invalidateGeneration(const Key &key, qint64 expectedBuiltAt, QString *err = nullptr);
+
 qint64 totalBytes();              // 遍历 rootDir()，仅延迟/后台调用
 // 删除 rootDir() 下全部单图 store 目录（保留 rootDir() 自身与 .locks），
 // 返回成功删除的目录数；失败只跳过，不抛异常。仅用户点「清除缓存」时调用。
-int wipeAll();
+int wipeAll(int *failedDirs = nullptr);
 void pruneTo(qint64 capBytes);    // 全局 LRU（按 lastUsed），仅延迟/后台调用
 int sweepOldVersions();           // 删 tiles/* 中目录名 != "v1" 的整目录，返回删除数
+int sweepLegacyOverview();        // 删 #74 遗留的 cache/overview 目录（启动后延迟调用）
+
+// 磁盘总量上限：2 GiB；可用盘 <10 GiB 时降为「可用空间 × 5%」（下限 200 MB）。
+// 纯函数，单测覆盖；pruneTo 在后台自行取磁盘可用空间后调用。
+qint64 effectiveCapBytes(qint64 availableBytes);
+
+// 仅供测试：在 pruneTo 枚举完成、真正删除之前注入状态变化（验证枚举→删除竞态）。
+void setPruneTestHook(std::function<void()> hook);
 
 // 纯函数（单测覆盖）
 QSize tileGridSize(const QSize &src, const QSize &tile = QSize(kTileSize, kTileSize));

@@ -853,6 +853,23 @@ int main(int argc, char **argv)
         CHECK(!Config::instance().tileStore());
         qunsetenv("SOLEVIEW_TILE_STORE");
         CHECK(Config::instance().tileStore());
+        // K5：持久键默认开，重读配置后生效；env=1/0 覆盖持久键。
+        {
+            Config &cfg = Config::instance();
+            cfg.settings().setValue(QStringLiteral("config/imageproc/tile_store"), false);
+            cfg.settings().sync();
+            cfg.reopenSettings();
+            CHECK(!cfg.tileStore());
+            qputenv("SOLEVIEW_TILE_STORE", "1");
+            CHECK(cfg.tileStore());   // 显式打开覆盖持久关闭
+            qputenv("SOLEVIEW_TILE_STORE", "0");
+            CHECK(!cfg.tileStore());
+            qunsetenv("SOLEVIEW_TILE_STORE");
+            cfg.settings().setValue(QStringLiteral("config/imageproc/tile_store"), true);
+            cfg.settings().sync();
+            cfg.reopenSettings();
+            CHECK(cfg.tileStore());   // 持久打开恢复默认
+        }
         qputenv("SOLEVIEW_TILE_RETIRE_LEGACY", "1");
         CHECK(Config::instance().tileRetireLegacy());
         qputenv("SOLEVIEW_TILE_RETIRE_LEGACY", "0");

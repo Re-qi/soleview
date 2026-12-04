@@ -98,6 +98,8 @@ public:
     // （config/restore_last_file，默认关）时调用——命令行显式指定优先于会话恢复。
     void restoreSession();
     void openSettings() { onSettings(); }   // 调试/自动化：直接打开设置对话框
+    // P1：退出前显式取消首建 Heavy；不等待，由 main 在事件循环结束后 shutdown 收尾。
+    void cancelBackgroundBuild();
     void setZoomMode(int mode);             // 调试/自动化 + 菜单共用：0原始/1适合窗口/2适合宽度
     void runSmokeCommand(const QString &cmd); // 调试/自动化：--smoke 单命令驱动（P0 冒烟）
     // 换肤落点：设置页开着时只装到主窗口（设置页是它的子窗口，跟着一起换），
@@ -622,6 +624,7 @@ private:
     // atomic 只为 worker lambda 安全捕获；zoom 门据此抑制整图解）。
     std::shared_ptr<std::atomic<bool>> m_pngCancel;
     bool m_pngBuilding = false;
+    bool m_closing = false;   // closeEvent 已接受：所有晚到 GUI 回投一律丢弃
     bool m_tileL0FallbackDone = false;   // L0 缺失时每会话仅 1 次整图回退
     bool m_pngL0Complete = false;        // 当前瓦片源 L0 是否全量落盘
     bool pyramidActive() const;
@@ -642,6 +645,7 @@ private:
     // A11：打开完成 / 建层完成后 2s、每 10 分钟，统一延迟到后台做 pruneTo。
     // 多次触发由同一个 singleShot 合并；目录遍历绝不进打开路径/读块路径。
     void scheduleTileStoreMaintenance();
+    qint64 evictTiles(qint64 needBytes);   // 账本瓦片淘汰器（GUI 线程）
     void startPyramidProbe(const QString &path, const QSize &previewSize, bool preempt,
                            bool deferFull, quint64 token);
     void startPyramidLoad(const QString &path, const std::shared_ptr<PyramidEngine> &engine);

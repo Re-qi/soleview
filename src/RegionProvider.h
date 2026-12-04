@@ -46,8 +46,10 @@ public:
 // sink != nullptr 时，同一遍 inflate 里额外把每个源行写进 256 行行带并整带交出
 // （只多一块 width×256×4 的缓冲），用于流式建瓦片；全览输出行为不变。
 // 取消返回空图且 errOut="cancelled"。
+// hasAlphaOut 非空时回报源 PNG 是否真的出现过 alpha<255（RGBA 头不等于有透明像素）。
 QImage readOverview(const QString &path, const QSize &maxSize,
-                    QString *errOut = nullptr, TileSink *sink = nullptr);
+                    QString *errOut = nullptr, TileSink *sink = nullptr,
+                    bool *hasAlphaOut = nullptr);
 
 // —— #25 阶段二（第一刀 PNG）专用 ——
 

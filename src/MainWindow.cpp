@@ -29,6 +29,7 @@
 #include <QCursor>
 #include <QDateTime>
 #include <QDesktopServices>
+#include <QThread>
 #include <QDragEnterEvent>
 #include <QDragMoveEvent>
 #include <QDropEvent>
@@ -190,6 +191,21 @@ inline qint64 processCpuTime100ns() { return -1; }
 
 namespace {
 constexpr int kTopChromeH = 76;      // 标题栏 28 + 命令栏 34 + 视觉留白（仅作面板/浮层定位）
+
+// 首建 PNG 的跨线程回投目标：生命周期独立于 MainWindow。窗口关闭/析构后，
+// Heavy 任务仍可能把 onOverview 投回来；这个永久 QObject 保证 invokeMethod
+// 的目标始终有效，GUI lambda 内再用 QPointer<MainWindow> + 代次判断是否继续。
+class PngBuildBridge : public QObject
+{
+public:
+    using QObject::QObject;
+};
+
+PngBuildBridge *pngBuildBridge()
+{
+    static PngBuildBridge *bridge = new PngBuildBridge;   // 进程级单例，故意不析构
+    return bridge;
+}
 
 // 验收探针落盘（只在 SOLEVIEW_ETC_PROBE / QUIKVIEW_ETC_PROBE 置位时写）：
 // 路径取 SOLEVIEW_B21_PROBE_DIR（回退 QUIKVIEW_B21_PROBE_DIR），未给时落 Temp/。
@@ -916,6 +932,7 @@ MainWindow::MainWindow(QWidget *parent, bool gpuCanvas)
         QTimer::singleShot(1500, this, []() {
             DecodeService::instance().submit(DecodeService::Lane::Background, []() {
                 TileStore::sweepOldVersions();
+                TileStore::sweepLegacyOverview();   // #74 遗留 cache/overview，隔离根下操作
             });
         });
     });
@@ -923,6 +940,8 @@ MainWindow::MainWindow(QWidget *parent, bool gpuCanvas)
 
 MainWindow::~MainWindow()
 {
+    cancelBackgroundBuild();   // 兜底：析构路径同样让建层在带边界停下
+    DecodeService::instance().ledger().setTileEvictor(nullptr);
     // 硬规则：关窗必须停定时器 + 释放 reader（FrameNavigator 析构内 clear），
     // 否则退出后解码循环还在跑，CPU 不归零。
     stopAnimation();
@@ -5048,6 +5067,7 @@ void MainWindow::openPngTiled(const QString &path, const QSize &previewSize,
         });
         watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::Heavy,
             [key]() -> QImage {
+                TileStore::touch(key);   // 命中刷新 LRU lastUsed，后台车道不挡 A9
                 QImageReader reader(TileStore::storeDir(key)
                                     + QStringLiteral("/overview.png"));
                 return reader.canRead() ? reader.read() : QImage();
@@ -5060,11 +5080,13 @@ void MainWindow::openPngTiled(const QString &path, const QSize &previewSize,
     m_pngCancel = cancel;
     m_pngBuilding = true;
     auto errPtr = std::make_shared<QString>();
+    // 在 GUI 线程创建回投桥，保证 invokeMethod 投到 GUI 事件循环而不是 Heavy 线程。
+    PngBuildBridge *bridge = pngBuildBridge();
     auto *watcher = new QFutureWatcher<bool>(this);
     connect(watcher, &QFutureWatcher<bool>::finished, this,
             [this, watcher, token, path, key, seq, errPtr, cancel]() {
         watcher->deleteLater();
-        if (token != m_pyramidProbeToken || path != m_currentPath) {
+        if (m_closing || token != m_pyramidProbeToken || path != m_currentPath) {
             return;
         }
         m_pngBuilding = false;
@@ -5081,7 +5103,7 @@ void MainWindow::openPngTiled(const QString &path, const QSize &previewSize,
                 connect(timer, &QTimer::timeout, this,
                         [this, timer, elapsed, token, path, key, seq]() {
                     *elapsed += 300;
-                    if (token != m_pyramidProbeToken || path != m_currentPath) {
+                    if (m_closing || token != m_pyramidProbeToken || path != m_currentPath) {
                         timer->stop();
                         timer->deleteLater();
                         return;
@@ -5119,17 +5141,20 @@ void MainWindow::openPngTiled(const QString &path, const QSize &previewSize,
         installPngTile(path, key, built, seq, /*warm=*/true);
     });
     watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::Heavy,
-        [this, path, token, cancel, errPtr]() -> bool {
+        [bridge, path, token, cancel, errPtr, guard = QPointer<MainWindow>(this)]() -> bool {
             // onOverview 运行在 Heavy 车道：只做 queued 回投，禁止触碰 QWidget。
             return TileBuilder::build(path, cancel.get(), errPtr.get(),
-                [this, path, token](const QImage &overview) {
-            QMetaObject::invokeMethod(this, [this, path, token, overview]() {
-                if (token != m_pyramidProbeToken || path != m_currentPath) {
+                [bridge, guard, path, token](const QImage &overview) {
+            QMetaObject::invokeMethod(bridge, [guard, path, token, overview]() {
+                if (guard.isNull() || guard->m_closing) {
+                    return;   // 窗口已关闭/析构：晚到首屏直接丢弃
+                }
+                if (token != guard->m_pyramidProbeToken || path != guard->m_currentPath) {
                     return;   // 首屏在飞期间已切图
                 }
-                m_canvas->setTileRequestsEnabled(false);
-                m_cache->setTileManaged(path, false);   // overview 帧不是瓦片源
-                showImage(overview, path, /*preview=*/false);
+                guard->m_canvas->setTileRequestsEnabled(false);
+                guard->m_cache->setTileManaged(path, false);   // overview 帧不是瓦片源
+                guard->showImage(overview, path, /*preview=*/false);
             }, Qt::QueuedConnection);
         });
     }));
@@ -5209,10 +5234,72 @@ void MainWindow::installPngTile(const QString &path, const TileStore::Key &key,
     auto src = std::make_shared<TileStoreSource>(key, manifest, overview, seq);
     m_pyramid = src;
     m_pyramidPath = path;
+    // K5：瓦片优先淘汰器，复用 ImageCache 的同款线程口径（跨线程投递，不 Blocking）。
+    DecodeService::instance().ledger().setTileEvictor(
+        [guard = QPointer<MainWindow>(this)](qint64 needBytes) -> qint64 {
+        if (guard.isNull()) {
+            return 0;
+        }
+        if (QThread::currentThread() == guard->thread()) {
+            return guard->evictTiles(needBytes);
+        }
+        QMetaObject::invokeMethod(guard, [guard, needBytes]() {
+            if (!guard.isNull()) {
+                guard->evictTiles(needBytes);
+            }
+        }, Qt::QueuedConnection);
+        return 0;
+    });
     // A8：瓦片读失败只在状态栏提示，绝不发 loadFailed / 清画面
     // （TiledImageItem::paint 的总览垫底仍在，失败块处不是空白）。
     connect(src.get(), &ITileSource::tileFailed, this, [this](int, int, int) {
         showLoadStatus(tr("部分瓦片读取失败"), /*error=*/true);
+    });
+    // A10②：连续坏块达到阈值后，后台按「键 + 建层时间」精确失效这一代缓存。
+    // 失效提交点是持久墓碑，删目录失败/锁占用也不再命中带毒 manifest；
+    // 墓碑写入失败才做有界重试（最多 3 次），确认成功后本源才停止读盘。
+    connect(src.get(), &TileStoreSource::generationCorrupted, this,
+            [this, seq, weak = std::weak_ptr<TileStoreSource>(src)](
+                const QString &canonicalPath, qint64 sizeBytes,
+                qint64 mtimeSec, qint64 builtAt) {
+        TileStore::Key badKey;
+        badKey.canonicalPath = canonicalPath;
+        badKey.sizeBytes = sizeBytes;
+        badKey.mtimeSec = mtimeSec;
+        const QByteArray detail = QStringLiteral("builtAt=%1").arg(builtAt).toUtf8();
+        PerfProbe::mark(seq, "tile-invalidate", detail.constData());
+        QPointer<MainWindow> guard(this);
+        auto attempts = std::make_shared<int>(0);
+        auto runAttempt = std::make_shared<std::function<void()>>();
+        *runAttempt = [guard, seq, weak, badKey, builtAt, detail, attempts, runAttempt]() {
+            ++*attempts;
+            DecodeService::instance().submit(DecodeService::Lane::Background,
+                [guard, seq, weak, badKey, builtAt, detail, attempts, runAttempt]() {
+                const bool ok = TileStore::invalidateGeneration(badKey, builtAt);
+                QMetaObject::invokeMethod(guard.data(),
+                    [guard, seq, weak, ok, detail, attempts, runAttempt]() {
+                    if (guard.isNull()) {
+                        return;
+                    }
+                    if (ok) {
+                        if (auto s = weak.lock()) {
+                            s->confirmGenerationInvalidated();
+                        }
+                        PerfProbe::mark(seq, "tile-invalidate-done", detail.constData());
+                        return;
+                    }
+                    if (*attempts < 3) {
+                        PerfProbe::mark(seq, "tile-invalidate-retry",
+                                        QByteArray::number(*attempts).constData());
+                        QTimer::singleShot(*attempts == 1 ? 500 : 1500, guard,
+                                           [runAttempt]() { (*runAttempt)(); });
+                    } else {
+                        PerfProbe::mark(seq, "tile-invalidate-failed", detail.constData());
+                    }
+                }, Qt::QueuedConnection);
+            });
+        };
+        (*runAttempt)();
     });
     m_pngL0Complete = manifest.l0Complete;
     m_cache->setTileManaged(path, true);
@@ -5347,6 +5434,11 @@ void MainWindow::installPngTile(const QString &path, const TileStore::Key &key,
     gate->timer->start(250);   // 先武装兜底再派活，避免极快回投漏判
     watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::Heavy,
         [src, level, span]() { src->warmViewport(level, span, src); }));
+}
+
+qint64 MainWindow::evictTiles(qint64 needBytes)
+{
+    return m_pyramid ? m_pyramid->trimTileCache(needBytes) : 0;
 }
 
 void MainWindow::scheduleTileStoreMaintenance()
@@ -8286,6 +8378,20 @@ void MainWindow::runSmokeCommand(const QString &cmd)
     // settingsctx:<leaf> —— 上下文菜单页开关联动探针：打开设置、切到上下文
     // 菜单页、点击 ctxmenu.<leaf> 开关（与真实点击同一条 writeValues 写盘
     // 链路）。资源管理器右键验收用它驱动设置页开关。
+    // #25 K5 验收：按生产拨动链路把 tile_store 设为 0/1，验证即时写盘 + 下次打开生效。
+    else if (c.startsWith(QLatin1String("tilestoretoggle:"))) {
+        auto *dlg = new SettingsDialog(this);
+        dlg->setAttribute(Qt::WA_DeleteOnClose);
+        dlg->show();
+        dlg->probeTileStoreToggle(c.mid(16).trimmed() != QLatin1String("0"));
+    }
+    // #25 K5 验收：点击设置页「清除」，2.2s 后把占用文案写入探针文件。
+    else if (c.startsWith(QLatin1String("tilestoreclear:"))) {
+        auto *dlg = new SettingsDialog(this);
+        dlg->setAttribute(Qt::WA_DeleteOnClose);
+        dlg->show();
+        dlg->probeTileStoreClear(c.mid(15));
+    }
     else if (c.startsWith(QLatin1String("settingsctx:"))) {
         auto *dlg = new SettingsDialog(this);
         dlg->setAttribute(Qt::WA_DeleteOnClose);
@@ -13779,6 +13885,12 @@ bool MainWindow::applyLiveSetting(const QString &key, const QVariant &value, QSt
         return true;
     }
 
+    if (key == QLatin1String("imageproc/tile_store")) {
+        // K5：开关只决定「下一次打开」是否走瓦片路径；当前画面与在飞建层不动，
+        // 不即时重排画布。返回 true 让设置页按既有即时项流程立刻写盘。
+        return true;
+    }
+
     if (key == QLatin1String("imageproc/align_top_when_large")) {
         // #23：大图从顶部显示。切到关＝大图当场回到垂直居中，切到开＝当场滚到顶；
         // 图不高于视口时两态没有可观察差异（属预期）。
@@ -14001,6 +14113,16 @@ bool MainWindow::grabCanvasTo(const QString &path) const
 // 应用就结束，确认框里的「继续编辑」形同虚设。这里先把退出决定交给设置
 // 窗口自己的三选一：选完窗口仍可见（继续编辑，或保存被冲突/写盘失败拦下）
 // 就作废本次关闭，主窗口与草稿都保留。
+void MainWindow::cancelBackgroundBuild()
+{
+    m_closing = true;
+    if (m_pngCancel) {
+        m_pngCancel->store(true);
+        m_pngCancel.reset();
+    }
+    m_pngBuilding = false;
+}
+
 void MainWindow::closeEvent(QCloseEvent *event)
 {
     if (m_settingsDlg && m_settingsDlg->isVisible()) {
@@ -14010,6 +14132,11 @@ void MainWindow::closeEvent(QCloseEvent *event)
             return;
         }
     }
+    // P1：关闭路径只置取消令牌，不等待 Heavy（build 在下一 256 行带边界自行退出）。
+    // 晚到回投由 m_closing + QPointer 丢弃，窗口销毁后不会再有裸 this 目标。
+    PerfProbe::mark(PerfProbe::currentSeq(), "png-close-cancel",
+                    m_pngBuilding ? "building=1" : "building=0");
+    cancelBackgroundBuild();
     // 关闭时落盘窗口几何（窗口几何持久化单）：最大化态记 true，但 x/y/w/h
     // 一律取 normalGeometry() 的还原态，恢复时才能「先摆普通态再最大化」。
     // 设置窗仍可见而本次关闭被作废时上面已 return，不会误记。

@@ -70,8 +70,12 @@ void pngErrorCallback(png_structp png, png_const_charp msg)
 }
 
 QImage readPngOverview(const QString &path, const QSize &maxSize,
-                       QString *errOut, RegionProvider::TileSink *sink)
+                       QString *errOut, RegionProvider::TileSink *sink,
+                       bool *hasAlphaOut)
 {
+    if (hasAlphaOut) {
+        *hasAlphaOut = false;
+    }
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) {
         if (errOut) *errOut = QStringLiteral("open failed");
@@ -140,7 +144,8 @@ QImage readPngOverview(const QString &path, const QSize &maxSize,
     if (colorType == PNG_COLOR_TYPE_GRAY || colorType == PNG_COLOR_TYPE_GRAY_ALPHA) {
         png_set_gray_to_rgb(png);
     }
-    if (hasAlpha) {
+    // 需要探测真实 alpha 时保留通道（首遍）；其余路径继续 strip，行为/内存不变。
+    if (hasAlpha && !hasAlphaOut) {
         png_set_strip_alpha(png);
     }
     png_read_update_info(png, info);
@@ -184,8 +189,18 @@ QImage readPngOverview(const QString &path, const QSize &maxSize,
     const qint64 srcH = qint64(height);
     const int outH = target.height();
     int outRow = 0;
+    bool alphaSeen = false;
     for (png_uint_32 y = 0; y < height; ++y) {
         png_read_row(png, row.data(), nullptr);
+        // RGBA 头不等于真实透明：只在首个 <255 的 alpha 前扫描，PBRMAX 全 255 仍走瓦片。
+        if (!alphaSeen && channels == 4) {
+            for (png_uint_32 x = 0; x < width; ++x) {
+                if (row[size_t(x) * 4 + 3] != 255) {
+                    alphaSeen = true;
+                    break;
+                }
+            }
+        }
         if (sink) {
             QRgb *dst = band.data() + size_t(bandRows) * size_t(width);
             for (png_uint_32 x = 0; x < width; ++x) {
@@ -234,6 +249,7 @@ QImage readPngOverview(const QString &path, const QSize &maxSize,
     // 2046×578，用户会以为文件被改小了。
     out.setText(QStringLiteral("soleview/sourceWidth"), QString::number(width));
     out.setText(QStringLiteral("soleview/sourceHeight"), QString::number(height));
+    if (hasAlphaOut) *hasAlphaOut = alphaSeen;
     return out;
 }
 
@@ -330,6 +346,8 @@ bool tileEligible(const PngFacts &facts, bool sdrOnly)
     if (facts.bitDepth != 8) {
         return false;   // 16bit 需另做取位，第一刀不接
     }
+    // RGBA 头不等于有透明像素（PBRMAX 就是全 255 的 RGBA）；实际 alpha 由
+    // TileBuilder 首遍解码检测，出现 <255 时以 "alpha-present" 回落 #73 保透明。
     if (facts.colorType != 0 && facts.colorType != 2 && facts.colorType != 6) {
         return false;   // 调色板 / gray+alpha 留给后续
     }
@@ -391,17 +409,20 @@ bool wantsOverview(const QSize &src, const QSize &viewport)
 }
 
 QImage readOverview(const QString &path, const QSize &maxSize,
-                    QString *errOut, TileSink *sink)
+                    QString *errOut, TileSink *sink, bool *hasAlphaOut)
 {
     if (errOut) {
         errOut->clear();
+    }
+    if (hasAlphaOut) {
+        *hasAlphaOut = false;
     }
 #ifdef HAS_LIBPNG
     if (!isPngPath(path)) {
         if (errOut) *errOut = QStringLiteral("not png");
         return QImage();
     }
-    return readPngOverview(path, maxSize, errOut, sink);
+    return readPngOverview(path, maxSize, errOut, sink, hasAlphaOut);
 #else
     Q_UNUSED(path);
     Q_UNUSED(maxSize);

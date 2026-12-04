@@ -150,6 +150,10 @@ public:
     // settingsctx:<leaf>）。与真实鼠标点击同一条 PillToggle::toggled →
     // writeValues 链路，供资源管理器右键验收驱动设置页开关。
     void probeCtxToggle(const QString &leaf);
+    // #25 K5 验收探针：按真实拨动链路切换「使用大图磁盘瓦片缓存」（仅 --smoke 调用）。
+    void probeTileStoreToggle(bool on);
+    // #25 K5 验收探针：点击「清除」按钮（走生产后台链路），把占用文案写入 out。
+    void probeTileStoreClear(const QString &out);
     // 应用内右键菜单可见性探针（--smoke appmenu:<id>[,<id>…] / appmenureset）：
     // 切到上下文菜单页后依次点击可见性开关（appMenuId）
     // 或「恢复默认菜单」按钮，供「父关子灰 / 恢复默认」状态截图与回归验证。
@@ -411,6 +415,12 @@ private:
     void connectPageWidgets(QWidget *page);
     bool applyInstantValue(const QString &key, const QVariant &value);
     void writeBridgeKeys();
+    // K5：大图缓存统计/清理全部在 Background 车道，回投按 generation 防迟到与重复点击。
+    void refreshTileUsage(bool clearFailed);
+    QLabel *m_tileUsageLabel = nullptr;
+    QPushButton *m_tileClearButton = nullptr;
+    quint64 m_tileStatsGeneration = 0;
+    bool m_tileClearBusy = false;
     bool m_loading = false;
 
     // —— 待保存项（热键改绑 / 界面语言）——

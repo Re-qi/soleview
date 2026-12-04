@@ -210,8 +210,12 @@ public:
     // GUI 线程。false = 停止新请求 + 作废已排队/在飞回投；幂等。
     virtual void setTileRequestsEnabled(bool enabled) = 0;
 
-    // GUI 线程。仅统计当前内存瓦片字节；K3 不接账本桶（见设计 §5.5）。
+    // GUI 线程。仅统计当前内存瓦片字节。
     virtual qint64 cacheBytes() const = 0;
+
+    // K5：内存压力下由账本瓦片淘汰器调用，丢弃本源的瓦片 LRU（可从磁盘/TIFF 重建）。
+    // 默认空实现，供不缓存瓦片的源使用。
+    virtual qint64 trimTileCache(qint64) { return 0; }
 
 signals:
     // 二者保证在 GUI 线程发出：后台结果统一用 QMetaObject::invokeMethod(..., QueuedConnection) 回投。

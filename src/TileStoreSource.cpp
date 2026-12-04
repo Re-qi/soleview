@@ -1,5 +1,6 @@
 #include "TileStoreSource.h"
 
+#include "DecodeService.h"
 #include "PerfProbe.h"
 
 #include <QCoreApplication>
@@ -27,6 +28,8 @@ TileStoreSource::TileStoreSource(const TileStore::Key &key,
     , m_overview(overview)
     , m_perfSeq(perfSeq)
 {
+    // 活跃源保护：清缓存/全局 LRU 不得删掉当前正在读的这一代（换图时短暂并存）。
+    TileStore::protect(m_key);
     // info().levels：逐层映射 manifest 的 LevelDesc，tileW/tileH 恒为 256。
     m_info.valid = true;
     m_info.tiled = true;
@@ -45,7 +48,39 @@ TileStoreSource::TileStoreSource(const TileStore::Key &key,
     }
 }
 
-TileStoreSource::~TileStoreSource() = default;
+TileStoreSource::~TileStoreSource()
+{
+    TileStore::unprotect(m_key);
+    // 源销毁：记账归零（换图/退出都不留幽灵字节）。
+    if (m_accountedBytes > 0) {
+        DecodeService::instance().ledger().subTileBytes(m_accountedBytes);
+        m_accountedBytes = 0;
+    }
+}
+
+qint64 TileStoreSource::trimTileCache(qint64 needBytes)
+{
+    Q_UNUSED(needBytes);
+    const qint64 before = m_cache.bytes();
+    if (before <= 0) {
+        return 0;
+    }
+    m_cache.clear();   // 磁盘瓦片可重建；一次性清掉，垫底 overview 仍在
+    syncLedgerBytes();
+    return before;
+}
+
+void TileStoreSource::syncLedgerBytes()
+{
+    const qint64 now = m_cache.bytes();
+    const qint64 delta = now - m_accountedBytes;
+    if (delta > 0) {
+        DecodeService::instance().ledger().addTileBytes(delta);
+    } else if (delta < 0) {
+        DecodeService::instance().ledger().subTileBytes(-delta);
+    }
+    m_accountedBytes = now;
+}
 
 quint64 TileStoreSource::tileKey(int level, int tx, int ty)
 {
@@ -64,6 +99,10 @@ QImage TileStoreSource::cachedTile(int level, int tx, int ty)
     if (!cached.isNull()) {
         return cached;
     }
+    // A10②：已请求失效后只读内存 LRU，不再每帧重读坏块（无重试风暴）。
+    if (m_stopDiskReads) {
+        return QImage();
+    }
     QString err;
     const QImage tile = TileStore::readTile(m_manifest, level, tx, ty, &err);
     if (tile.isNull()) {
@@ -71,10 +110,13 @@ QImage TileStoreSource::cachedTile(int level, int tx, int ty)
         if (n == 3) {
             emitFailedOnGui(level, tx, ty);
         }
+        noteBadTile(level, tx, ty);
         return QImage();
     }
+    noteGoodTile();
     m_failCounts.remove(key);
-    m_cache.insert(key, tile, kCacheLimitBytes);
+    m_cache.insert(key, tile, m_cacheLimitBytes);
+    syncLedgerBytes();
     if (m_perfSeq != 0) {
         PerfProbe::mark(m_perfSeq, "tile-read",
                         QStringLiteral("L%1 %2x%3").arg(level).arg(tx).arg(ty)
@@ -92,6 +134,9 @@ void TileStoreSource::setActiveLevel(int level)
     m_activeLevel = level;
     // 换层即丢弃旧层未开始的请求；失败计数同 PyramidEngine 语义清零。
     m_failCounts.clear();
+    // A10②：坏块「连续」只在当前层内累计；换层不把上一层的观察带过来。
+    m_consecutiveBadBlocks = 0;
+    m_lastBadTile = 0;
     ++m_generation;
 }
 
@@ -111,6 +156,35 @@ int TileStoreSource::failureCount(int level, int tx, int ty) const
     return m_failCounts.value(tileKey(level, tx, ty), 0);
 }
 
+void TileStoreSource::noteBadTile(int level, int tx, int ty)
+{
+    // A10②：同一块的重试不算新的连续坏块；读到好块清零。达到阈值只请求一次失效，
+    // 由接收方在后台按 key+builtAt 精确处理，本源立即停止磁盘重试（垫底总览仍在）。
+    if (m_invalidationRequested) {
+        return;
+    }
+    const quint64 key = tileKey(level, tx, ty);
+    if (key == m_lastBadTile) {
+        return;
+    }
+    m_lastBadTile = key;
+    if (++m_consecutiveBadBlocks < kConsecutiveBadThreshold) {
+        return;
+    }
+    m_invalidationRequested = true;
+    // 不在请求时立即停读：失效可能失败/被锁占用，先保留现有 A8 回退行为；
+    // 只有接收方确认墓碑落盘后 confirmGenerationInvalidated() 才停磁盘读。
+    emit generationCorrupted(m_key.canonicalPath, m_key.sizeBytes, m_key.mtimeSec,
+                             m_manifest.builtAt);
+    emitFailedOnGui(level, tx, ty);   // 复用 A8 状态栏提示，不新增文案
+}
+
+void TileStoreSource::noteGoodTile()
+{
+    m_lastBadTile = 0;
+    m_consecutiveBadBlocks = 0;
+}
+
 void TileStoreSource::warmViewport(int level, const PyramidMath::TileSpan &span,
                                    const std::shared_ptr<TileStoreSource> &self)
 {
@@ -120,39 +194,49 @@ void TileStoreSource::warmViewport(int level, const PyramidMath::TileSpan &span,
     const quint64 generation = self->m_generation;
     QVector<QPair<int, int>> coords;
     QVector<QImage> tiles;
+    QVector<QPair<int, int>> badCoords;
     for (int ty = span.ty0; ty <= span.ty1; ++ty) {
         for (int tx = span.tx0; tx <= span.tx1; ++tx) {
             QString err;
             const QImage tile = TileStore::readTile(self->m_manifest, level, tx, ty, &err);
             if (tile.isNull()) {
+                badCoords.append(qMakePair(tx, ty));
                 continue;
             }
             coords.append(qMakePair(tx, ty));
             tiles.append(tile);
         }
     }
-    if (coords.isEmpty()) {
+    if (coords.isEmpty() && badCoords.isEmpty()) {
         return;
     }
-    QMetaObject::invokeMethod(self.get(), [self, generation, level, coords, tiles]() {
-        self->applyWarmResult(generation, level, coords, tiles);
+    // 复用既有 queued 回投：坏块坐标也带回 GUI 线程再记账，避免在 Heavy 线程写成员。
+    QMetaObject::invokeMethod(self.get(),
+        [self, generation, level, coords, tiles, badCoords]() {
+        self->applyWarmResult(generation, level, coords, tiles, badCoords);
     }, Qt::QueuedConnection);
 }
 
 void TileStoreSource::applyWarmResult(int generation, int level,
                                       const QVector<QPair<int, int>> &coords,
-                                      const QVector<QImage> &tiles)
+                                      const QVector<QImage> &tiles,
+                                      const QVector<QPair<int, int>> &badCoords)
 {
     // 晚到结果：换层/禁用后 generation 已自增，整批作废。
     if (generation != int(m_generation) || !m_enabled || coords.size() != tiles.size()) {
         return;
     }
+    for (const QPair<int, int> &bad : badCoords) {
+        noteBadTile(level, bad.first, bad.second);
+    }
     for (int i = 0; i < coords.size(); ++i) {
         const int tx = coords.at(i).first;
         const int ty = coords.at(i).second;
         const quint64 key = tileKey(level, tx, ty);
+        noteGoodTile();   // warm 回投的好块同样打断「连续坏块」
         m_failCounts.remove(key);
-        m_cache.insert(key, tiles.at(i), kCacheLimitBytes);
+        m_cache.insert(key, tiles.at(i), m_cacheLimitBytes);
+        syncLedgerBytes();
         emit tileReady(level, tx, ty);
     }
 }

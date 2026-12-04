@@ -7,6 +7,7 @@
 
 #include <QDateTime>
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QImage>
@@ -30,6 +31,18 @@ constexpr int kTile = TileStore::kTileSize;   // 256
 QMutex g_stateMutex;
 QSet<QString> g_inflightKeys;
 std::function<void()> g_testHook;
+qint64 g_testCapBytes = 0;
+
+qint64 dirBytesOf(const QString &path)
+{
+    qint64 sum = 0;
+    QDirIterator it(path, QDir::Files, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        it.next();
+        sum += it.fileInfo().size();
+    }
+    return sum;
+}
 
 // manifest 完整即命中；命中时顺带刷新 lastUsed（与改造前 A9 热路径的 IO 完全一致）。
 bool tryManifestHit(const TileStore::Key &key)
@@ -215,6 +228,16 @@ public:
     bool failed() const { return m_failed; }
     QString error() const { return m_err; }
     int writtenRowsL0() const { return m_written.empty() ? 0 : m_written[0]; }
+    // 每层写出的行数必须等于该层高度；否则 manifest 不能标记 complete。
+    bool completeLevels() const
+    {
+        for (int l = 0; l < m_levels; ++l) {
+            if (m_written.at(l) != m_sizes.at(l).height()) {
+                return false;
+            }
+        }
+        return true;
+    }
 
 private:
     void fail(const QString &why)
@@ -275,7 +298,9 @@ private:
     {
         for (int l = 1; l < m_levels; ++l) {
             const int lw = m_sizes[l].width();
-            const int rowsOut = rows / (1 << l);
+            // 带内取整会让奇数高度在每层丢尾行；按 ceil 计入本带，跨带总和才等于层高
+            //（256 行带对所有层都可整除，只有最后一条残带需要向上取整）。
+            const int rowsOut = (rows + (1 << l) - 1) / (1 << l);
             if (rowsOut <= 0) {
                 continue;
             }
@@ -343,6 +368,64 @@ QSize levelSize(const QSize &source, int level)
     return QSize((source.width() + d - 1) / d, (source.height() + d - 1) / d);
 }
 
+qint64 perImageCapBytes(qint64 sourceBytes)
+{
+    constexpr qint64 kMaxCap = qint64(500) << 20;
+    constexpr qint64 kMinCappedSource = qint64(8) << 20;
+    // 小图不设单图上限：3×源文件太小会误截断瓦片（8 MiB 以下本来也进不了瓦片路径）。
+    if (sourceBytes < kMinCappedSource) {
+        return 0;
+    }
+    return qMin(sourceBytes * 3, kMaxCap);
+}
+
+void setTestPerImageCapBytes(qint64 capBytes)
+{
+    QMutexLocker lock(&g_stateMutex);
+    g_testCapBytes = qMax<qint64>(0, capBytes);
+}
+
+bool enforceImageCap(const TileStore::Key &key, qint64 capBytes,
+                     TileStore::Manifest *m, const QSize &source)
+{
+    if (capBytes <= 0 || !m) {
+        return true;
+    }
+    qint64 bytes = TileStore::dirBytes(key);
+    if (bytes <= capBytes) {
+        return true;
+    }
+    const QString l0Dir = TileStore::storeDir(key) + QStringLiteral("/L0");
+    // >100 行时目录名不再等宽（"100" 字典序排在 "11" 前），必须按数值排。
+    QVector<int> rows;
+    for (const QString &name : QDir(l0Dir).entryList(
+             QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) {
+        bool ok = false;
+        const int n = name.toInt(&ok);
+        if (ok) {
+            rows.append(n);
+        }
+    }
+    std::sort(rows.begin(), rows.end());
+    int keptRows = rows.size();
+    for (int i = rows.size() - 1; i >= 0 && bytes > capBytes; --i) {
+        const QString rowDir = l0Dir + QLatin1Char('/')
+                             + QStringLiteral("%1").arg(rows.at(i), 2, 10, QLatin1Char('0'));
+        const qint64 rowBytes = dirBytesOf(rowDir);
+        if (QDir(rowDir).removeRecursively()) {
+            bytes -= rowBytes;
+            keptRows = i;
+        }
+    }
+    m->bytes = qMax<qint64>(0, bytes);
+    if (keptRows < rows.size()) {
+        m->l0Complete = false;
+        const int highestKeptRow = keptRows > 0 ? rows.at(keptRows - 1) + 1 : 0;
+        m->rowsDoneL0 = qMin(source.height(), highestKeptRow * kTile);
+    }
+    return TileStore::writeManifest(key, *m);
+}
+
 bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
            OverviewHandler onOverview)
 {
@@ -366,6 +449,15 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
 
     const QSize src(facts.w, facts.h);
     const int levels = levelCountFor(src);
+
+    qint64 imageCap = 0;
+    {
+        QMutexLocker lock(&g_stateMutex);
+        imageCap = g_testCapBytes;
+    }
+    if (imageCap <= 0) {
+        imageCap = perImageCapBytes(fi.size());
+    }
 
     // ① 无锁命中快路径：manifest 完整直接跳过整个解码。
     //    绝不在命中前取锁，避免给 A9「跨进程重开 <300 ms」热路径新增锁文件 IO。
@@ -408,6 +500,11 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
     if (tryManifestHit(key)) {
         return true;
     }
+    // 带墓碑的旧目录先整体让位；否则旧 overview.png 会让这次重建的 rename 失败。
+    if (!TileStore::quarantineInvalid(key)) {
+        if (err) *err = QStringLiteral("invalid-quarantine");
+        return false;
+    }
 
     // ⑤ 仅供 QA 的确定性屏障钩子（默认空实现，零开销）。
     invokeTestHook();
@@ -439,7 +536,15 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
     // 各一次；cancel 两遍共用。
     QImage overview1;
     QString ovErr1;
-    overview1 = RegionProvider::readOverview(path, QSize(2048, 2048), &ovErr1, nullptr);
+    bool alpha1 = false;
+    overview1 = RegionProvider::readOverview(path, QSize(2048, 2048), &ovErr1, nullptr,
+                                             &alpha1);
+    // 透明 PNG 不能进 RGB888 瓦片层：首遍一发现 alpha<255 就回落 #73 保透明路径。
+    if (alpha1) {
+        guard.removeOnExit();
+        if (err) *err = QStringLiteral("alpha-present");
+        return false;
+    }
     if (overview1.isNull() && ovErr1 == QLatin1String("cancelled")) {
         guard.removeOnExit();
         if (err) *err = QStringLiteral("cancelled");
@@ -473,9 +578,16 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
         if (err) *err = sink.error();
         return false;
     }
-    if (sink.writtenRowsL0() <= 0) {
+    const int rowsL0 = sink.writtenRowsL0();
+    if (rowsL0 <= 0) {
         guard.removeOnExit();
         if (err) *err = QStringLiteral("no-rows");
+        return false;
+    }
+    // 奇数高度/残带必须在每层补齐；缺行时宁可回落整图，也不写 complete=1 的残缺金字塔。
+    if (rowsL0 != src.height() || !sink.completeLevels()) {
+        guard.removeOnExit();
+        if (err) *err = QStringLiteral("incomplete-levels");
         return false;
     }
 
@@ -492,7 +604,7 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
     }
     m.complete = true;
     m.l0Complete = true;
-    m.rowsDoneL0 = sink.writtenRowsL0();
+    m.rowsDoneL0 = rowsL0;
     m.builtAt = QDateTime::currentSecsSinceEpoch();
     m.lastUsed = m.builtAt;
 
@@ -538,6 +650,18 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
 
     // rename 之后再统计，避免漏算 overview.png 体积。
     m.bytes = TileStore::dirBytes(key);
+
+    // Q2 单图上限：只丢 L0 行目录（降采样层与 overview 保留，fit 仍清晰），
+    // 超限时把该图标为 l0=0，100% 走设计允许的一次整图回退，不出错页。
+    if (!enforceImageCap(key, imageCap, &m, src)) {
+        guard.removeOnExit();
+        if (err) {
+            *err = QStringLiteral("cap-manifest-failed");
+        }
+        return false;
+    }
+
+    TileStore::clearInvalid(key);   // 重建成功：撤掉旧代墓碑，让 complete=1 重新可命中
     if (!TileStore::writeManifest(key, m, err)) {
         guard.removeOnExit();
         return false;

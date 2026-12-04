@@ -72,6 +72,7 @@ public:
     void setTileRequestsEnabled(bool enabled) override;
     void clearCache();
     qint64 cacheBytes() const override { return m_cache.bytes(); }
+    qint64 trimTileCache(qint64 needBytes) override;
 
     // tileReady/tileFailed 信号已移到基类 ITileSource，本类删除重复声明。
 
@@ -83,6 +84,8 @@ private:
     bool readCurrentLevel(PyramidLevel *level) const;
     void insertTile(quint64 key, const QImage &image);
     void pumpTileQueue();
+    // K5：m_cache.bytes() 是唯一权威，变更后用 delta 回填账本桶。
+    void syncLedgerBytes();
 
     static quint64 tileKey(int level, int tx, int ty);
 
@@ -102,6 +105,7 @@ private:
 
     // 瓦片缓存只在 GUI 线程访问（cachedTile / insertTile）。
     PyramidTileCache m_cache;
+    qint64 m_accountedBytes = 0;   // 已记入账本的瓦片字节
     QSet<quint64> m_inflight;      // 实际正在读的块（每引擎最多 1 个）
     QList<TileRequest> m_pending;  // 待读栈：最新视口先读，满时丢最旧
     QSet<quint64> m_queued;        // 待读去重

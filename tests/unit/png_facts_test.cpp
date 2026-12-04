@@ -47,7 +47,7 @@ int main(int argc, char **argv)
         CHECK(RegionProvider::tileEligible(f));
     }
 
-    // 2. 8bit RGBA PNG：允许走瓦片（alpha 丢弃，属第一刀已知边界）。
+    // 2. 8bit RGBA PNG：头部允许进入瓦片；真实 alpha 由首遍解码检测后回落 #73。
     {
         QImage img(64, 48, QImage::Format_ARGB32);
         img.fill(QColor(200, 100, 50, 128));
@@ -101,6 +101,8 @@ int main(int argc, char **argv)
 
         f.colorType = 3;   // 调色板
         CHECK(!RegionProvider::tileEligible(f));
+        f.colorType = 6;   // RGBA 头部仍可进入，真实 alpha 在 build 首遍判定
+        CHECK(RegionProvider::tileEligible(f));
         f.colorType = 2;
 
         f.hasTrns = true;

@@ -780,9 +780,13 @@ bool Config::cacheNextImage() const
 
 bool Config::tileStore() const
 {
-    // K3：运行期总开关，不写盘。只有显式 "0" 关闭；其余（含未设置）全开。
+    // K5：持久开关默认开（imageproc/tile_store），SOLEVIEW_TILE_STORE=0 过程级覆盖。
+    // 关掉只影响下一次分派：已在屏的瓦片源不动，PNG 回落 #73 整图路径。
     const QByteArray v = qgetenv("SOLEVIEW_TILE_STORE");
-    return v.isEmpty() || v != "0";
+    if (!v.isEmpty()) {
+        return v != "0";
+    }
+    return m_settings.value(QStringLiteral("config/imageproc/tile_store"), true).toBool();
 }
 
 bool Config::tileRetireLegacy() const
