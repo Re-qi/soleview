@@ -50,12 +50,40 @@ inline qint64 originUs()
 
 inline constexpr int StartupSequence = -1;
 
+// 可选实时接收器（图片信息 HUD「性能」页，Issue #67）：与文件日志互不影响。
+// 未安装时 mark() 只走原来的文件分支；安装后即使没开 SOLEVIEW_PERF_LOG 也会
+// 计算一次单调时间（微秒）并回调。回调在打点线程同步执行，必须自己短小加锁。
+using Recorder = void (*)(int seq, const char *stage, const char *detail, qint64 us);
+
+inline Recorder &recorderRef()
+{
+    static Recorder r = nullptr;
+    return r;
+}
+
+inline Recorder recorder()
+{
+    return recorderRef();
+}
+
+inline void setRecorder(Recorder r)
+{
+    recorderRef() = r;
+}
+
 inline void mark(int seq, const char *stage, const char *detail)
 {
     FILE *f = file();
-    if (!f || seq == 0)
-        return;   // 未开 SOLEVIEW_PERF_LOG：首判即返回，不加锁、不取时
+    const Recorder rec = recorder();
+    if ((!f && !rec) || seq == 0)
+        return;   // 未开日志且无实时接收器：首判即返回，不加锁、不取时
     const qint64 us = originUs();
+    if (rec) {
+        rec(seq, stage, detail, us);
+    }
+    if (!f) {
+        return;
+    }
     // 多线程同时打点：整行写入必须串行，否则 CSV 会出现半行/串行。
     static std::mutex writeMutex;
     const std::lock_guard<std::mutex> lock(writeMutex);

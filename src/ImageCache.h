@@ -66,6 +66,9 @@ public:
     // 外部刷新（同名文件被删后又保存回来）：丢弃该路径的全图/拖动/缩略图缓存与
     // 排队项，并作废此前的在飞结果，下一次请求从磁盘重新解码。
     void forgetPath(const QString &path);
+    // #67 性能页「重新测速」：丢弃该路径缓存后重解一次，只为采集耗时，不重发
+    // fullReady（画面/视角保持不动）。解完发 perfRetestFinished，由 HUD 刷新明细。
+    void requestRetest(const QString &path, const QSize &previewSize = QSize());
     // HDR/EXR 曝光补偿（H1-8）：解码期参数，改变后已缓存的 HDR/EXR 结果全部失效。
     // 只影响走 HdrPreview 曲线的格式（hdr/pic/exr），8bit 图一个像素都不动。
     void setHdrExposureEv(float ev);
@@ -122,6 +125,8 @@ signals:
     // category 由 loader 层判定（PSD 分支取 PsdDocument::errorCategory，其余按魔数
     // 白名单判「损坏 / 不支持」）；UI 只按它取文案，不匹配 error 字符串。
     void loadFailed(const QString &path, const QString &error, LoadErrorCategory category);
+    // #67：重新测速解完（成功/失败都发），参数为路径；画面不因这次解码改变。
+    void perfRetestFinished(const QString &path);
 
 private:
     // evictRetried=true：本次是「内存预算不足 → 淘汰后重派」的第二轮。此时若再越
@@ -232,6 +237,8 @@ private:
     // m_forceFull 标记「这次请求不许再走全览分支」。
     QSet<QString> m_upgradePending;
     QSet<QString> m_forceFull;
+    // #67：只测速、不上屏的路径。finishFullDecode 见到它时只发 perfRetestFinished。
+    QSet<QString> m_retestPaths;
     // #73 修订：全分辨率补全改成「停留到点才解」。全量解码 6.8 s、峰值 2.3 GB，
     // 且 QImageReader::read() 不可中断——快速连翻时立刻解等于成批白跑。
     QTimer *m_upgradeDwell = nullptr;

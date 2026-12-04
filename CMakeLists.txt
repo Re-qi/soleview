@@ -153,6 +153,9 @@ add_executable(soleview WIN32
     src/HdrPanel.h
     src/MetadataPanel.cpp
     src/MetadataPanel.h
+    # #67 性能页：把 PerfProbe 阶段时间戳收成 HUD 可直接消费的纯逻辑快照。
+    src/ImagePerf.cpp
+    src/ImagePerf.h
     src/HudShell.cpp
     src/HudShell.h
     src/ExifParser.h
@@ -560,6 +563,15 @@ if(BUILD_TESTING)
     target_link_libraries(soleview-memorybudget-test PRIVATE Qt6::Core)
     add_test(NAME memorybudget.pure COMMAND soleview-memorybudget-test)
     soleview_reset_integrity_label(soleview-memorybudget-test)
+
+    # #67 性能页：阶段时间戳 → 分段耗时/路径分类纯逻辑（不依赖窗口与操作系统读数）。
+    add_executable(soleview-imageperf-test
+        tests/unit/image_perf_test.cpp
+        src/ImagePerf.cpp)
+    target_include_directories(soleview-imageperf-test PRIVATE src)
+    target_link_libraries(soleview-imageperf-test PRIVATE Qt6::Core)
+    add_test(NAME imageperf.pure COMMAND soleview-imageperf-test)
+    soleview_reset_integrity_label(soleview-imageperf-test)
 
     # #25 D1：TileStore 纯文件系统语义（键/目录/manifest/瓦片 CRC/LRU/版本清理），
     # 使用 QTemporaryDir 覆盖缓存根，不碰真实 %LOCALAPPDATA%。

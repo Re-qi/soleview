@@ -588,6 +588,8 @@ void ImageCache::requestFull(const QString &path, const QSize &previewSize, bool
         }
     }
     const bool fresh = !m_forceFull.contains(path) && cacheFresh(path);
+    // #67 性能页：只记录真实命中/未命中，供 HUD「缓存状态」行使用。
+    PerfProbe::mark(PerfProbe::currentSeq(), fresh ? "cache-hit" : "cache-miss", "");
     if (fresh)
         ++m_hits;
     else {
@@ -684,7 +686,7 @@ void ImageCache::requestFull(const QString &path, const QSize &previewSize, bool
         return;
     }
     bool previewStarted = false;
-    if (!fresh) {
+    if (!fresh && !m_retestPaths.contains(path)) {   // #67 测速不生成预览帧
         // D2-1：全量之前先让预览快车道出一张降采样帧。预览只写自己的在飞集合，
         // 不占全量队列；全量先到也没关系，finishPreview 会按 m_fullEmitted 丢弃。
         // 顺序翻页（不换代次）时，只有队列与在飞都空才允许抢跑：否则上一页的
@@ -1684,6 +1686,20 @@ void ImageCache::requestFullResolution(const QString &path, const QSize &preview
     requestFull(path, previewSize, false, false, false);
 }
 
+void ImageCache::requestRetest(const QString &path, const QSize &previewSize)
+{
+    if (path.isEmpty() || m_fullInFlight.contains(path) || m_queue.contains(path)) {
+        emit perfRetestFinished(path);
+        return;
+    }
+    // 真绕过缓存：先移除主帧缓存条目与其新鲜度元数据，再走正常全量解码；
+    // forceFull 防止命中全览降采样分支，retest 保证结果只回报耗时不上屏。
+    removeFullEntry(path);
+    m_retestPaths.insert(path);
+    m_forceFull.insert(path);
+    requestFull(path, previewSize, /*preempt=*/false, /*deferFull=*/false);
+}
+
 void ImageCache::scheduleUpgradeIfOverview(const QString &path, const QImage &shown)
 {
     if (shown.isNull()) {
@@ -1751,6 +1767,7 @@ void ImageCache::finishFullDecode(const QString &path, const QImage &img,
     // #73：这条结果是不是「补全分辨率」的升级请求。升级失败必须保持屏上的全览，
     // 绝不能发 loadFailed 把已经能看的画面变成错误页。
     const bool upgrade = m_upgradePending.remove(path);
+    const bool retest = m_retestPaths.remove(path);   // #67：本次只采集耗时，不上屏
     if (!img.isNull() && m_upgradeDwellPath == path) {
         // 全分辨率已经上屏（不论这条是补全请求，还是缩放触发的 requestFull），
         // 停留计时器就不该再排一次——否则会白跑一次「命中内存缓存」的重发。
@@ -1758,8 +1775,14 @@ void ImageCache::finishFullDecode(const QString &path, const QImage &img,
     }
     const bool stale = (generation != m_generation.load());
     if (img.isNull()) {
+        // #67 测速失败：只回报失败，绝不把当前屏上画面改成错误页。
+        if (retest) {
+            if (!stale) {
+                emit perfRetestFinished(path);
+            }
+        }
         // 升级请求失败（内存预检拦下 / 解码失败）：屏上的全览照常留着，静默收场。
-        if (!stale && !upgrade) {
+        else if (!stale && !upgrade) {
             // loader 没给类别（QImageReader / RAW 路径）时，在这里按魔数白名单补判：
             // 认得出格式头 = 损坏，认不出 = 不支持。UI 层不再做任何字符串匹配。
             if (category == LoadErrorCategory::None) {
@@ -1774,14 +1797,19 @@ void ImageCache::finishFullDecode(const QString &path, const QImage &img,
             insertFull(path, img);
         }
         if (!stale && generation >= floorGen) {
-            // FIFO：按入队顺序无条件上屏（显式跳转的在飞旧结果除外）。
-            // 记下「本代次已发全量」，迟到的预览帧据此丢弃（D2-1）。
-            m_fullEmitted.insert(path);
-            emit fullReady(path, img, false);
-            // #73：屏上这张若是降采样全览，立刻排队补全分辨率。
-            // 全览只是过渡帧——不补的话，用户放大到 100% 永远是糊的（这是 #73
-            // 引入的真问题，不能当「已知限制」扔给用户）。
-            scheduleUpgradeIfOverview(path, img);
+            if (retest) {
+                // #67：只刷新 HUD 耗时，不重发 fullReady（避免视角/旋转被重置）。
+                emit perfRetestFinished(path);
+            } else {
+                // FIFO：按入队顺序无条件上屏（显式跳转的在飞旧结果除外）。
+                // 记下「本代次已发全量」，迟到的预览帧据此丢弃（D2-1）。
+                m_fullEmitted.insert(path);
+                emit fullReady(path, img, false);
+                // #73：屏上这张若是降采样全览，立刻排队补全分辨率。
+                // 全览只是过渡帧——不补的话，用户放大到 100% 永远是糊的（这是 #73
+                // 引入的真问题，不能当「已知限制」扔给用户）。
+                scheduleUpgradeIfOverview(path, img);
+            }
         }
     }
     if (!m_queue.isEmpty()) {
