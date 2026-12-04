@@ -1590,6 +1590,30 @@ void MainWindow::showDockMoreMenu(const QPoint &globalPos)
             }
             const QString cmdId = DockLayout::commandId(key);
             QAction *action = cmdId.isEmpty() ? nullptr : m_cmdActions.value(cmdId);
+            const bool fullscreen = key == QLatin1String(DockLayout::Key::Fullscreen);
+            if (fullscreen || key == QLatin1String(DockLayout::Key::Info)) {
+                QString label;
+                QString shortcut;
+                if (fullscreen) {
+                    const auto *command = CommandCatalog::find(QString::fromLatin1(Cmd::Fullscreen));
+                    label = command ? CommandCatalog::label(*command) : tr("全屏");
+                    if (command)
+                        shortcut = CommandCatalog::factoryKeys(*command).value(0);
+                } else {
+                    label = QCoreApplication::translate("SettingsDialog", "图片信息");
+                    if (action)
+                        shortcut = action->shortcut().toString(QKeySequence::NativeText);
+                }
+                if (!shortcut.isEmpty())
+                    label += QLatin1Char('\t') + shortcut;
+                auto *local = menu->addAction(label);
+                const QByteArray icon = DockLayout::iconId(key).toUtf8();
+                menu->setActionIcon(local, icon.constData());
+                connect(local, &QAction::triggered, this, [this, fullscreen]() {
+                    triggerCommand(QString::fromLatin1(fullscreen ? Cmd::Fullscreen : Cmd::InfoPanel));
+                });
+                continue;
+            }
             if (action) {
                 menu->addAction(action);
                 continue;
