@@ -18,6 +18,7 @@
 #include <memory>
 #include <optional>
 
+#include "AsyncTrash.h"
 #include "LoadError.h"
 #include "PsdLoader.h"
 #include "DirectoryLoader.h"
@@ -206,6 +207,8 @@ private slots:
     // 鼠标按键映射（C9~C12）：把配置里的动作名派发到已有槽
     void onMouseAction(const QString &action);
     void onDeleteFile();
+    // #50：后台删除结果落地（只有 ok=true 才走原删除成功后的状态更新）。
+    void finishDelete(const QString &path, bool ok);
     void onRename();
     void onCopyToFolder();
     void onMoveToFolder();
@@ -767,6 +770,12 @@ private:
     // 而不是从 m_lastLoadError 反推（RAW 被设置拦下时那条日志里没有原因）。
     QString m_lastFailureText;
     QString m_lastShownPath;   // 上一次完整上屏的路径，用于判断是否触发翻页过渡
+    // #50：删除在飞状态机（所有出口统一 end()，失败弹窗期间也保持 pending）。
+    AsyncTrash::DeletePending m_deletePending;
+    // #50：导航代次。loadAsync 是所有「真正换图」入口的汇合点，统一在此自增；
+    // 删除发起时捕获代次，回调据此判断用户是否在 pending 期间手动翻了图。
+    quint64 m_navGeneration = 0;
+    quint64 m_deleteNavGeneration = 0;
     QString m_dragPreviewPath; // 最近一次滑块跟手预览的路径（它的全图落地不算翻页）
     // 连续翻页加载反馈：m_displayedPath = 当前画布实际显示的图（预览或全图），
     // 页码 / 缩略图选中 / 信息浮层全部对应它；m_currentPath 是请求中的目标。

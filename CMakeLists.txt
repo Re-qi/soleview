@@ -91,6 +91,9 @@ endfunction()
 add_executable(soleview WIN32
     src/main.cpp
     src/Config.cpp
+    # #50：删除文件异步化（后台回收站 + 防重复状态机）
+    src/AsyncTrash.cpp
+    src/AsyncTrash.h
     src/DockLayout.cpp
     src/Config.h
     src/ImageCanvas.cpp
@@ -615,6 +618,16 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME tilebuild.pure COMMAND soleview-tilebuild-test)
     soleview_reset_integrity_label(soleview-tilebuild-test)
+
+    # #50：异步删除纯逻辑（提示文案映射 / 防重复状态机 / 延迟 env），不依赖 COM。
+    add_executable(soleview-async-trash-test
+        tests/unit/async_trash_test.cpp
+        src/AsyncTrash.cpp)
+    target_include_directories(soleview-async-trash-test PRIVATE src)
+    target_link_libraries(soleview-async-trash-test PRIVATE Qt6::Core Qt6::Concurrent)
+    add_test(NAME async-trash.pure COMMAND soleview-async-trash-test)
+    soleview_reset_integrity_label(soleview-async-trash-test)
+
 
     # #25 D1：TileStore 纯文件系统语义（键/目录/manifest/瓦片 CRC/LRU/版本清理），
     # 使用 QTemporaryDir 覆盖缓存根，不碰真实 %LOCALAPPDATA%。
