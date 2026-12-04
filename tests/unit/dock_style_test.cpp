@@ -108,7 +108,7 @@ int main(int argc, char **argv)
     };
     const Case cases[] = {
         { Style::Floating, "floating", 120, 540, false },
-        { Style::Capsule,  "capsule",  240, 660, false },
+        { Style::Capsule,  "capsule",  288, 708, false },
         { Style::Edge,     "edge",       0,   0, true  },
     };
 
@@ -156,6 +156,14 @@ int main(int argc, char **argv)
             CHECK(bar.width() < 1600);
             CHECK(bar.trackWidth() == c.expectTrack);
             CHECK(bar.width() == c.expectWideWidth);
+        }
+
+        if (c.style == Style::Capsule) {
+            bar.setAvailableWidth(650);
+            CHECK(bar.tierLevel() == 0);
+            CHECK(bar.trackWidth() == 182);
+            CHECK(bar.width() == 602);
+            checkNavAdjacent(parseItems(bar.layoutDump()));
         }
 
         // —— 中档：Prev → Next → 页码，翻页键仍相邻且在读数左侧 ——
@@ -208,7 +216,8 @@ int main(int argc, char **argv)
         Chrome::ControlBar bar;
         bar.setStyle(style);
         bar.setPage(3, 10);
-        const int wideBase = (style == Style::Capsule ? 660 : 540) + 2 * 24;
+        // Capsule 先缩到 120 px 才降档，因此与 Floating 的宽档下限相同。
+        const int wideBase = 540 + 2 * 24;
         const int mediumBase = 319 + 2 * 24;
         bar.setAvailableWidth(1600);
         CHECK(bar.tierLevel() == 0);

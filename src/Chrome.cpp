@@ -486,7 +486,7 @@ TooltipHint::TooltipHint(QWidget *host)
     connect(m_timer, &QTimer::timeout, this, &TooltipHint::reveal);
 }
 
-void TooltipHint::hover(const QString &text, const QPoint &anchorGlobal)
+void TooltipHint::hover(const QString &text, const QPoint &anchorGlobal, bool immediate)
 {
     // 「不显示鼠标悬浮工具提示」总开关（键 config/view/show_tooltip，默认显示）：
     // 关闭时既不排队也不留旧提示，切换后下一次悬停立即生效，无需重启。
@@ -496,6 +496,15 @@ void TooltipHint::hover(const QString &text, const QPoint &anchorGlobal)
     }
     if (text.isEmpty()) {
         hideNow();
+        return;
+    }
+    if (immediate) {
+        if (!m_shown || m_text != text) {
+            m_timer->stop();
+            m_text = text;
+            m_anchor = anchorGlobal;
+            reveal();
+        }
         return;
     }
     if (text == m_text) {
@@ -1486,7 +1495,11 @@ constexpr int kIslandY = (kIslandH - kIslandBtn) / 2;
 constexpr int kIslandInnerGap = 3;
 constexpr int kIslandGroupGap = 3;
 constexpr int kIslandTrackWide = 120;      // Floating 定稿滑条宽 120（只有宽档带滑杆）
-constexpr int kCapsuleTrackWide = 240;     // Capsule 长滑条：圆头轨道明显长于悬浮岛
+constexpr int kCapsuleTrackWide = 288;
+constexpr int kCapsuleTrackMin = 120;
+constexpr qreal kCapsuleTrackHeight = 24.0;
+constexpr qreal kCapsuleThumbRadius = 9.0;
+constexpr qreal kCapsuleActiveThumbRadius = 10.0;
 constexpr int kEdgeTrackMax = 320;         // Edge 滑条上限：最大化窗口时两侧留白，不拉到边
 constexpr int kEdgeTrackMin = 48;          // Edge 窄档滑条最小可用长度（下限，不收走）
 constexpr int kZoomCapsuleW = 52;   // 缩放胶囊：点击在 100% / 适合窗口 间切换
@@ -1701,9 +1714,8 @@ int ControlBar::tierLevel() const
 
 ControlBar::Tier ControlBar::resolveTier(int availableWidth) const
 {
-    // 宽档阈值按各样式定稿轨道长度算：Capsule 长轨道比 Floating 120 更宽，
-    // 阈值跟着抬高，避免窄窗误进宽档后把轨道压到下限。
-    const int baseTrack = (m_style == Style::Capsule) ? kCapsuleTrackWide : kIslandTrackWide;
+    // 长胶囊先压缩滑条，余量再不足时才进入收纳档。
+    const int baseTrack = (m_style == Style::Capsule) ? kCapsuleTrackMin : kIslandTrackWide;
     const int wideThreshold = naturalWidthFor(Tier::Wide, baseTrack) + 2 * kTierBreath;
     const int mediumThreshold = naturalWidthFor(Tier::Medium, 0) + 2 * kTierBreath;
     // 回到更宽档要多 6 逻辑 px：阈值附近拖宽/拖窄不会来回跳档。
@@ -1761,9 +1773,13 @@ void ControlBar::recomputeWidth()
             // 最大化窗口时被上限卡住，两侧留白而不是拉伸到边。
             const int fixed = naturalWidthFor(Tier::Wide, 0);
             m_trackWidth = qBound(kIslandTrackWide, m_availableWidth - fixed, kEdgeTrackMax);
+        } else if (capsule) {
+            const int fixed = naturalWidthFor(Tier::Wide, 0);
+            m_trackWidth = qBound(kCapsuleTrackMin,
+                                  m_availableWidth - fixed - 2 * kTierBreath,
+                                  kCapsuleTrackWide);
         } else {
-            // 两套悬浮：轨道长度随样式定稿（Capsule 长滑条，Floating 120）。
-            m_trackWidth = capsule ? kCapsuleTrackWide : kIslandTrackWide;
+            m_trackWidth = kIslandTrackWide;
         }
     } else if (edge && m_tier == Tier::Narrow) {
         m_trackWidth = kEdgeTrackMin;
@@ -2249,11 +2265,27 @@ int ControlBar::sliderPageFromX(int x) const
     if (track.isNull()) {
         return m_page;
     }
-    const qreal left = track.left() + 7.0;
-    const qreal right = track.right() - 7.0;
+    const qreal inset = sliderInset();
+    const qreal left = track.left() + inset;
+    const qreal right = track.right() + (m_style == Style::Capsule ? 1.0 : 0.0) - inset;
     const qreal ratio = qBound(0.0, (x - left) / qMax(1.0, right - left), 1.0);
     const int maxPage = qMax(1, m_pageCount);
     return qBound(1, qRound(1.0 + ratio * (maxPage - 1)), maxPage);
+}
+
+qreal ControlBar::sliderInset() const
+{
+    return m_style == Style::Capsule ? kCapsuleTrackHeight / 2.0 : 7.0;
+}
+
+void ControlBar::showCapsulePageWhileDragging()
+{
+    if (m_style == Style::Capsule && m_dragging) {
+        const QRect track = sliderRect();
+        if (track.isValid()) {
+            m_tip->hover(tipText(Action::PageSlider), mapToGlobal(track.center()), true);
+        }
+    }
 }
 
 QString ControlBar::tipText(Action action) const
@@ -2359,13 +2391,12 @@ void ControlBar::paintEvent(QPaintEvent *)
             }
             const qreal y = r.center().y() + 0.5;
             const bool capsule = (m_style == Style::Capsule);
-            // Capsule：轨道更粗、滑块更大（参考长滑条概念图）；其余样式沿用 3px 轨道、5.5 滑块。
-            const qreal trackW = capsule ? 4.0 : 3.0;
-            const qreal thumbR = capsule ? 7.5 : 5.5;
-            const qreal inset = capsule ? 9.0 : 7.0;
+            const qreal trackW = capsule ? kCapsuleTrackHeight : 3.0;
+            const qreal inset = sliderInset();
             const qreal left = r.left() + inset;
-            const qreal right = r.right() - inset;
-            QColor idle(QString::fromLatin1(UiStyle::pick("#626365", "#c4c8cc")));
+            const qreal right = r.right() + (capsule ? 1.0 : 0.0) - inset;
+            QColor idle(QString::fromLatin1(capsule ? UiStyle::pick("#151618", "#e2e4e6")
+                                                    : UiStyle::pick("#626365", "#c4c8cc")));
             if (v.press > 0.004) {
                 idle = blendColor(idle, QColor(0x8a, 0x8e, 0x94), 0.55 * v.press);
             }
@@ -2375,22 +2406,28 @@ void ControlBar::paintEvent(QPaintEvent *)
             // 避免「满格」被误读成已到目录末尾。
             const qreal ratio = enabled ? (m_page - 1) / qMax(1.0, qreal(m_pageCount - 1)) : 0.0;
             const qreal thumbX = left + ratio * (right - left);
-            if (enabled) {
-                // 概念图 03 的进度填充为亮蓝 #61b1ff，比界面强调色更偏蓝。
+            if (enabled && !capsule) {
                 const QColor fill(QString::fromLatin1(UiStyle::pick("#61b1ff", "#1688f8")));
                 p.setPen(QPen(fill, trackW, Qt::SolidLine, Qt::RoundCap));
                 p.drawLine(QPointF(left, y), QPointF(thumbX, y));
             }
-            const qreal grow = 1.0 + qMax(0.12 * v.hover, 0.22 * v.press);
+            const QPointF center(thumbX, y);
+            const QPointF offset = m_capsulePointer - center;
+            const bool thumbHover = QPointF::dotProduct(offset, offset)
+                                    <= kCapsuleThumbRadius * kCapsuleThumbRadius;
+            const qreal thumbR = capsule
+                ? (enabled && (m_dragging || thumbHover) ? kCapsuleActiveThumbRadius
+                                                         : kCapsuleThumbRadius)
+                : 5.5 * (1.0 + qMax(0.12 * v.hover, 0.22 * v.press));
             QColor thumb(QStringLiteral("#f5f5f5"));
             if (!enabled) {
                 thumb = QColor(QString::fromLatin1(UiStyle::pick("#8a8e94", "#a8acb1")));
-            } else if (qMax(v.hover, v.press) > 0.01) {
+            } else if (!capsule && qMax(v.hover, v.press) > 0.01) {
                 thumb = blendColor(thumb, accent, qMax(v.hover, v.press));
             }
             p.setPen(Qt::NoPen);
             p.setBrush(thumb);
-            p.drawEllipse(QPointF(thumbX, y), thumbR * grow, thumbR * grow);
+            p.drawEllipse(center, thumbR, thumbR);
             p.restore();
             continue;
         }
@@ -2699,6 +2736,7 @@ void ControlBar::mousePressEvent(QMouseEvent *e)
             m_pressPage = m_page;
             m_previewClock.invalidate();
             applyPageFromX(e->pos().x());
+            showCapsulePageWhileDragging();
             return;
         }
         update();
@@ -2708,11 +2746,19 @@ void ControlBar::mousePressEvent(QMouseEvent *e)
 
 void ControlBar::mouseReleaseEvent(QMouseEvent *e)
 {
+    m_capsulePointer = e->position();
     const int pressedIndex = m_press;
     m_press = -1;
     m_feedback->setPressed(-1);
     if (m_dragging) {
         m_dragging = false;
+        const QRect track = sliderRect();
+        if (m_style == Style::Capsule) {
+            m_tip->hideNow();
+            if (track.contains(e->pos())) {
+                m_tip->hover(tipText(Action::PageSlider), mapToGlobal(track.center()));
+            }
+        }
         update();
         if (pressedIndex >= 0 && pressedIndex < items().size()
             && items()[pressedIndex].action == Action::PageSlider
@@ -2738,9 +2784,13 @@ void ControlBar::mouseReleaseEvent(QMouseEvent *e)
 
 void ControlBar::mouseMoveEvent(QMouseEvent *e)
 {
+    m_capsulePointer = e->position();
     if (m_dragging && (e->buttons() & Qt::LeftButton)) {
-        m_tip->hideNow();
+        if (m_style != Style::Capsule) {
+            m_tip->hideNow();
+        }
         applyPageFromX(e->pos().x());
+        showCapsulePageWhileDragging();
         return;
     }
     const QVector<Item> list = items();
@@ -2779,6 +2829,7 @@ void ControlBar::mouseMoveEvent(QMouseEvent *e)
 
 void ControlBar::leaveEvent(QEvent *)
 {
+    m_capsulePointer = QPointF(-1, -1);
     m_hover = -1;
     m_feedback->setHover(-1);
     setPointerCursor(this, false);
@@ -2802,6 +2853,7 @@ void ControlBar::focusInEvent(QFocusEvent *e)
 
 void ControlBar::focusOutEvent(QFocusEvent *e)
 {
+    m_capsulePointer = QPointF(-1, -1);
     m_focus = -1;
     m_keyboardFocus = false;
     m_press = -1;
