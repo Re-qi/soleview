@@ -486,11 +486,25 @@ constexpr int kDockGap = 3;
 constexpr int kDockSep = 13;
 constexpr int kDockPad = 8;
 const char *kDockMime = "application/x-soleview-dockkey";
-QString dockMimeKey(const QMimeData *m)
+// 拖动载荷由 DockLayout 严格解析（#80）：可用区 = "add:<key>"，预览内 =
+// "move:<下标>:<key>"。格式不对或 key 不在表内一律 invalid，落点必须拒绝，
+// 不能退回成「按 key 插入 / 删除」。
+DockLayout::DragPayload dockMimePayload(const QMimeData *m)
 {
-    if (!m)
-        return QString();
-    return QString::fromUtf8(m->data(QLatin1String(kDockMime)));
+    DockLayout::DragPayload p;
+    if (!m || !m->hasFormat(QLatin1String(kDockMime)))
+        return p;
+    return DockLayout::parseDragPayload(QString::fromUtf8(m->data(QLatin1String(kDockMime))));
+}
+// 可信来源：预览条内拖动的 QDrag 源就是预览条本身；可用区拖动的源是设置对话框
+// （可用区的 QDrag 在 SettingsDialog 上创建）。外部伪造的 MIME 没有这两个 source。
+bool dockDragFromPalette(const QDropEvent *e)
+{
+    return e && qobject_cast<SettingsDialog *>(e->source()) != nullptr;
+}
+bool dockDragFromPreview(const QDropEvent *e, const QWidget *preview)
+{
+    return e && e->source() == preview;
 }
 int dockEntryWidth(const QString &key)
 {
@@ -607,7 +621,8 @@ protected:
             update();
         }
         if (pressed >= 0 && (pos - pressPos).manhattanLength() >= QApplication::startDragDistance()) {
-            const QString key = keys.value(pressed);
+            const int sourceIndex = pressed;
+            const QString key = keys.value(sourceIndex);
             // 锁固定在末端，不允许拖走。
             if (key == QLatin1String(DockLayout::Key::Lock)) {
                 pressed = -1;
@@ -615,21 +630,24 @@ protected:
             }
             auto *drag = new QDrag(this);
             auto *mime = new QMimeData;
-            mime->setData(QLatin1String(kDockMime), key.toUtf8());
+            // 带上源下标：落回预览时只移动这一条。分隔线可重复，不能按 key 全删（#80）。
+            mime->setData(QLatin1String(kDockMime),
+                          DockLayout::makeDragPayload(key, sourceIndex).toUtf8());
             drag->setMimeData(mime);
             drag->setPixmap(AppIcon::pixmap(DockLayout::iconId(key).isEmpty()
                                                 ? QStringLiteral("dots") : DockLayout::iconId(key),
                                             18, QColor(230, 231, 234), AppIcon::Style::Regular, 2.0));
             pressed = -1;
             const Qt::DropAction act = drag->exec(Qt::MoveAction, Qt::MoveAction);
-            const bool toPalette = overPalette && overPalette();
-            if (toPalette || act == Qt::IgnoreAction) {
-                if (toPalette) {
-                    QStringList next = keys;
-                    next.removeAll(key);   // 拖回可用区 = 移除（分隔线可重复，仍按单次移除）
-                    if (onChanged)
-                        onChanged(next);
-                }
+            // 只有真正落在可用区（落点被接受）才移除；按 Esc 取消时即使光标
+            // 还在可用区上方也不能删（原来的 IgnoreAction 分支会误删）。
+            // 翻页组不通过「删除再补入」离开原位（sanitize 会把它补到锁前，造成漂移）。
+            if (act == Qt::MoveAction && overPalette && overPalette()
+                && key != QLatin1String(DockLayout::Key::Pager)) {
+                // 拖回可用区 = 只移除被拖走的这一条（分隔线可重复）。
+                const QStringList next = DockLayout::removeAt(keys, sourceIndex, key);
+                if (next != keys && onChanged)
+                    onChanged(next);
             } else {
                 update();
             }
@@ -644,38 +662,51 @@ protected:
 
     void dragEnterEvent(QDragEnterEvent *e) override
     {
-        if (dockMimeKey(e->mimeData()) != QString())
+        if (acceptsDrag(e))
             e->acceptProposedAction();
+        else
+            e->ignore();
     }
 
     void dragMoveEvent(QDragMoveEvent *e) override
     {
-        if (dockMimeKey(e->mimeData()) != QString())
+        if (acceptsDrag(e))
             e->acceptProposedAction();
+        else
+            e->ignore();
     }
 
     void dropEvent(QDropEvent *e) override
     {
-        const QString key = dockMimeKey(e->mimeData());
-        if (key.isEmpty())
-            return;
-        const int at = insertIndexAt(e->position().toPoint());
-        QStringList next = keys;
-        if (next.contains(key))
-            next.removeAll(key);          // 预览内换位
-        DockLayout::Kind kind = DockLayout::kindOf(key);
-        if (kind == DockLayout::Kind::Action && next.contains(key)) {
-            e->acceptProposedAction();
+        if (!acceptsDrag(e)) {
+            e->ignore();   // 格式/来源/下标不匹配：整次拒绝，不插也不删
             return;
         }
-        const int pos = qBound(0, at > next.size() ? next.size() : at, next.size());
-        next.insert(pos, key);
+        const DockLayout::DragPayload drag = dockMimePayload(e->mimeData());
+        const int at = insertIndexAt(e->position().toPoint());
+        // 预览内拖动只移动源下标那一条；从可用区拖入的分隔线是新增一条，
+        // 其它动作仍按 key 去重（原规则）。语义集中在 DockLayout::insertAt。
+        const QStringList next = DockLayout::insertAt(
+            keys, drag.key, at, drag.fromPalette ? -1 : drag.sourceIndex);
         e->acceptProposedAction();
-        if (onChanged)
+        if (next != keys && onChanged)
             onChanged(next);
     }
 
 private:
+    bool acceptsDrag(const QDropEvent *e) const
+    {
+        const DockLayout::DragPayload p = dockMimePayload(e->mimeData());
+        if (!p.valid)
+            return false;
+        if (p.fromPalette)
+            return dockDragFromPalette(e);
+        if (!dockDragFromPreview(e, this))
+            return false;
+        // 带源下标的 move 必须指向当前表里的同一条；越界/错项视为伪造或过期。
+        return p.sourceIndex >= 0 && p.sourceIndex < keys.size()
+               && keys.at(p.sourceIndex) == p.key;
+    }
     int indexAt(const QPoint &pos) const
     {
         int x = kDockPad;
@@ -747,11 +778,11 @@ private:
     QPoint pressPos;
 };
 
-// 可用区容器：接收预览拖回的按钮并移除。
+// 可用区容器：只负责接住「预览条拖回」的合法落点（实际移除由拖动源按下标做）。
 class DockPaletteGrid : public QWidget
 {
 public:
-    std::function<void(const QString &)> onRemove;
+    DockPreviewBar *preview = nullptr;
     bool draggingOver = false;
 
     explicit DockPaletteGrid(QWidget *parent = nullptr) : QWidget(parent)
@@ -762,20 +793,40 @@ public:
 protected:
     void dragEnterEvent(QDragEnterEvent *e) override
     {
-        if (!dockMimeKey(e->mimeData()).isEmpty()) {
+        if (acceptsPreviewMove(e)) {
             draggingOver = true;
             e->acceptProposedAction();
+        } else {
+            e->ignore();
         }
     }
     void dragLeaveEvent(QDragLeaveEvent *) override { draggingOver = false; }
     void dropEvent(QDropEvent *e) override
     {
+        // 移除动作由拖动源按下标处理（#80）：分隔线可重复，不能在这里按 key 全删。
         draggingOver = false;
-        const QString key = dockMimeKey(e->mimeData());
-        if (!key.isEmpty() && onRemove) {
+        if (acceptsPreviewMove(e))
             e->acceptProposedAction();
-            onRemove(key);          // 拖回可用区 = 从工具栏移除
-        }
+        else
+            e->ignore();
+    }
+
+private:
+    // 只接「预览条把某一条拖回可用区」：来源必须是预览条、格式必须是 move、
+    // 下标必须指向同一条。翻页组与锁不从这里移除（翻页组删掉会被 sanitize
+    // 补回锁前，等于漂移）。
+    bool acceptsPreviewMove(const QDropEvent *e) const
+    {
+        if (!preview || !dockDragFromPreview(e, preview))
+            return false;
+        const DockLayout::DragPayload p = dockMimePayload(e->mimeData());
+        if (!p.valid || p.fromPalette)
+            return false;
+        if (p.key == QLatin1String(DockLayout::Key::Pager)
+            || p.key == QLatin1String(DockLayout::Key::Lock))
+            return false;
+        return p.sourceIndex >= 0 && p.sourceIndex < preview->keys.size()
+               && preview->keys.at(p.sourceIndex) == p.key;
     }
 };
 
@@ -3876,6 +3927,7 @@ void SettingsDialog::buildAppearancePage(QWidget *page)
         QWidget *palCard = groupCard(palSec);
         auto *palLay = qobject_cast<QVBoxLayout *>(palCard->layout());
         auto *grid = new DockPaletteGrid(palCard);
+        grid->preview = static_cast<DockPreviewBar *>(m_dockPreview);
         auto *gridLay = new QGridLayout(grid);
         gridLay->setContentsMargins(kGenRowPadX, 8, kGenRowPadX, 10);
         gridLay->setHorizontalSpacing(4);
@@ -3900,7 +3952,7 @@ void SettingsDialog::buildAppearancePage(QWidget *page)
             btn->onDragStart = [this, iconInk](const QString &k) {
                 auto *drag = new QDrag(this);
                 auto *mime = new QMimeData;
-                mime->setData(QLatin1String(kDockMime), k.toUtf8());
+                mime->setData(QLatin1String(kDockMime), DockLayout::makeDragPayload(k).toUtf8());
                 drag->setMimeData(mime);
                 drag->setPixmap(AppIcon::pixmap(DockLayout::iconId(k).isEmpty()
                                                     ? QStringLiteral("dots") : DockLayout::iconId(k),
@@ -3908,9 +3960,18 @@ void SettingsDialog::buildAppearancePage(QWidget *page)
                 drag->exec(Qt::CopyAction, Qt::CopyAction);
             };
             btn->onActivate = [this](const QString &k) {
-                // 双击 / 单击加到末尾（分隔线可重复，普通动作由 sanitize 去重）。
                 QStringList next = m_dockPreview ? static_cast<DockPreviewBar *>(m_dockPreview)->keys : DockLayout::defaultOrder();
-                next.insert(qMax(0, next.size() - 1), k);   // 锁固定在末尾
+                if (k == QLatin1String(DockLayout::Key::Separator)) {
+                    // 分隔线只能落在两颗按钮之间：从末尾往左找最近的合法槽，
+                    // 找不到就不改布局（不能插到会被 sanitize 删掉的首尾/相邻位置）。
+                    const int slot = DockLayout::separatorSlot(next, next.size() - 1);
+                    if (slot < 0)
+                        return;
+                    next = DockLayout::insertAt(next, k, slot);
+                } else {
+                    // 双击 / 单击加到末尾（普通动作由 sanitize 去重）。
+                    next.insert(qMax(0, next.size() - 1), k);   // 锁固定在末尾
+                }
                 applyDockLayout(next, true);
             };
             gridLay->addWidget(btn, row, col);
@@ -3921,13 +3982,6 @@ void SettingsDialog::buildAppearancePage(QWidget *page)
         }
         if (palLay)
             palLay->addWidget(grid);
-        grid->onRemove = [this](const QString &key) {
-            if (!m_dockPreview)
-                return;
-            QStringList next = static_cast<DockPreviewBar *>(m_dockPreview)->keys;
-            next.removeAll(key);
-            applyDockLayout(next, true);
-        };
 
         static_cast<DockPreviewBar *>(m_dockPreview)->overPalette = [grid]() {
             return grid->draggingOver
