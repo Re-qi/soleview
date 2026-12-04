@@ -81,6 +81,9 @@ public:
         return mapToScene(viewport()->rect()).boundingRect();
     }
     qreal effectiveZoom() const { return transform().m11(); }
+    // A9：warm 必须先于 showImage，但块要按「showImage 落定后」的视口算。
+    // viewportSize 供 MainWindow 只读预测目标倍率（不改画布状态）。
+    QSize viewportSize() const { return viewport()->size(); }
     void centerImageAt(const QPointF &normalized);
     void clear();
 
@@ -112,6 +115,8 @@ public:
     bool userAdjustedSince(const ViewportSnapshot &base) const;
     // 命中手动调整则写快照 + 置 pending，供 installTiled 恢复；返回是否命中。
     bool armViewportRestoreIfAdjusted();
+    // A9：arm 后待恢复的快照（供 MainWindow 预测 showImage 落定后的视口）。
+    ViewportSnapshot pendingRestoreViewport() const { return m_viewportToRestore; }
     // 冒烟只读/模拟钩子（仅 --smoke 路径调用，不参与产品行为）。
     QString viewStateDump() const;
     void smokePanBy(int dx, int dy);

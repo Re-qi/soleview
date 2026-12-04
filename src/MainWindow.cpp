@@ -5041,14 +5041,10 @@ void MainWindow::openPngTiled(const QString &path, const QSize &previewSize,
                 m_cache->requestFull(path, m_lastPreviewSize, true, false);
                 return;
             }
-            // A9：命中分支在 showImage 前打点；warm 尚未回投，按口径填 -1。
-            PerfProbe::mark(seq, "tile-store-hit",
-                            QStringLiteral("levels=%1 l0=%2 load_ms=%3 ov_ms=%4 warm_ms=-1")
-                                .arg(manifest.levels.size())
-                                .arg(manifest.l0Complete ? 1 : 0)
-                                .arg(hitLoadMs).arg(ovClock.elapsed())
-                                .toUtf8().constData());
-            installPngTile(path, key, manifest, seq, /*warm=*/true);
+            // A9：tile-store-hit 移到 installPngTile 的 warm 回投之后打，
+            // 这样 detail 里的 warm_ms 是实测值（命中分支只传 load/ov）。
+            installPngTile(path, key, manifest, seq, /*warm=*/true,
+                           hitLoadMs, ovClock.elapsed());
         });
         watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::Heavy,
             [key]() -> QImage {
@@ -5139,9 +5135,61 @@ void MainWindow::openPngTiled(const QString &path, const QSize &previewSize,
     }));
 }
 
+// A9：只预测倍率，不改画布。与 showImage(..., fitAfter=true) 的适配分支同口径：
+// 锁缩放/保存的视口状态/首次 100% 优先，再按 m_zoomMode（原始/适合宽度/适合窗口）。
+// HDR 原地换帧、全分辨率升级、无边框查看不出现在 PNG 瓦片首次装源路径，回退当前
+// 倍率兜底（不会比用旧图场景坐标更差）。
+qreal MainWindow::projectedTileZoom(const QString &path, const QSize &sourceSize) const
+{
+    if (!m_canvas || sourceSize.isEmpty() || m_canvas->effectiveZoom() <= 0.0) {
+        return -1.0;
+    }
+    const QSize vp = m_canvas->viewportSize();
+    if (vp.isEmpty()) {
+        return -1.0;
+    }
+    const qreal fitWindow = qMin(qreal(vp.width()) / qreal(sourceSize.width()),
+                                 qreal(vp.height()) / qreal(sourceSize.height()));
+    // fitToWindowGeom 的「拉伸小图像」上限：默认关时小于窗口的图保持 100%。
+    const qreal fitCapped = m_canvas->stretchSmall() ? fitWindow
+                                                     : qMin<qreal>(1.0, fitWindow);
+    const qreal fitWidth = qMax(1.0, qreal(vp.width())) / qreal(sourceSize.width());
+
+    if ((m_hdrRefreshPath == path && m_displayedPath == path)
+        || m_pendingPixelUpgrade || m_pictureBorderless.has_value()) {
+        return m_canvas->effectiveZoom();
+    }
+    if (m_zoomLocked && !m_firstImage) {
+        return m_canvas->effectiveZoom();   // showImage 沿用上一张倍率
+    }
+    QString savedState;
+    if (Config::instance().saveZoomState() && !m_zoomLocked) {
+        savedState = Config::instance().savedViewState(path);
+    }
+    if (savedState == QLatin1String("width")) {
+        return fitWidth;
+    }
+    if (savedState == QLatin1String("fit")) {
+        return fitCapped;
+    }
+    if (!savedState.isEmpty() && savedState.toDouble() > 0.0) {
+        return savedState.toDouble();
+    }
+    if (m_firstImage && Config::instance().defaultZoom() == QLatin1String("actual")) {
+        return 1.0;
+    }
+    switch (m_zoomMode) {
+    case 0:  return 1.0;        // 100%
+    case 2:  return fitWidth;   // 适合宽度
+    case 1:
+    default: return fitCapped;  // 适合窗口
+    }
+}
+
 // 命中/首建成功统一装源：overview 垫底 → 切源保视口 → 视口块预热。
 void MainWindow::installPngTile(const QString &path, const TileStore::Key &key,
-                                const TileStore::Manifest &manifest, int seq, bool warm)
+                                const TileStore::Manifest &manifest, int seq, bool warm,
+                                qint64 storeLoadMs, qint64 overviewMs)
 {
     QImage overview;
     QImageReader reader(TileStore::storeDir(key) + QStringLiteral("/overview.png"));
@@ -5170,33 +5218,135 @@ void MainWindow::installPngTile(const QString &path, const TileStore::Key &key,
     m_cache->setTileManaged(path, true);
 
     // K3 §12.2：装源前检测首建窗口内用户是否已手动缩放/平移。
+    // A9：arm 必须在 showImage 之前；warm 期间画布内容不变，所以提前到派 warm
+    // 之前调一次，两条路径共用同一个 adjusted，不再各自调用。
     const bool adjusted = m_canvas->armViewportRestoreIfAdjusted();
-    m_canvas->setPendingTiled(src, sourceSize);
-    showImage(overview, path, /*preview=*/false, /*fitAfter=*/!adjusted);
+    const quint64 token = m_pyramidProbeToken;
 
-    if (warm && src && !src->info().levels.isEmpty()) {
-        const QRectF exposed = m_canvas->visibleSceneRect();
-        const int level = PyramidMath::chooseLevel(src->info().levels,
-                                                   sourceSize.width(),
-                                                   m_canvas->effectiveZoom());
-        const PyramidLevel &lv = src->info().levels.at(level);
-        const PyramidMath::TileSpan span =
-            PyramidMath::visibleTileSpan(lv, exposed, sourceSize);
-        // A9：只在 warm 超过 250ms 时打点（纯观测，不改上屏/兜底判定）。
-        auto warmClock = std::make_shared<QElapsedTimer>();
-        warmClock->start();
-        DecodeService::instance().submit(DecodeService::Lane::Heavy,
-            [src, level, span, seq, warmClock]() {
-                src->warmViewport(level, span, src);
-                const qint64 warmMs = warmClock->elapsed();
-                if (warmMs > 250) {
-                    PerfProbe::mark(seq, "tile-warm-timeout",
-                                    QStringLiteral("warm_ms=%1").arg(warmMs)
-                                        .toUtf8().constData());
-                }
-            });
+    // A9 one-shot 门：warm 未回投（且未超时）前绝不 setPendingTiled/showImage，
+    // 保证首帧 paint 就带视口块；切图/换图作废时什么都不做，也不覆盖新 m_pyramid。
+    struct WarmGate {
+        bool shown = false;
+        QTimer *timer = nullptr;
+    };
+    auto gate = std::make_shared<WarmGate>();
+    const auto stillValid = [this, token, path, src]() {
+        return token == m_pyramidProbeToken && path == m_currentPath
+               && m_pyramid.get() == src.get();
+    };
+    const auto commit = [this, src, overview, path, sourceSize, adjusted,
+                         gate, stillValid]() {
+        if (gate->shown || !stillValid()) {
+            return;
+        }
+        gate->shown = true;
+        if (gate->timer) {
+            gate->timer->stop();
+            gate->timer->deleteLater();
+            gate->timer = nullptr;
+        }
+        m_canvas->setPendingTiled(src, sourceSize);
+        showImage(overview, path, /*preview=*/false, /*fitAfter=*/!adjusted);
+        updateInfoOverlay();
+    };
+    // 命中分支传 load/ov；detail 固定五字段，warm_ms 由回投时的实测值补齐。
+    const auto markStoreHit = [this, seq, manifest, storeLoadMs, overviewMs](qint64 warmMs) {
+        if (overviewMs < 0) {
+            return;   // 首建成功/轮询命中：今天就不打 tile-store-hit
+        }
+        PerfProbe::mark(seq, "tile-store-hit",
+                        QStringLiteral("levels=%1 l0=%2 load_ms=%3 ov_ms=%4 warm_ms=%5")
+                            .arg(manifest.levels.size())
+                            .arg(manifest.l0Complete ? 1 : 0)
+                            .arg(storeLoadMs).arg(overviewMs).arg(warmMs)
+                            .toUtf8().constData());
+    };
+
+    if (!warm || !src || src->info().levels.isEmpty()) {
+        // 今天没有 warm=false 的调用方；保留同步上屏口径，避免将来误用成空白。
+        markStoreHit(/*warmMs=*/-1);
+        commit();
+        return;
     }
-    updateInfoOverlay();
+
+    // A9：showImage 落定后才会真正上屏（installTiled 重置 transform 再 fit/restore，
+    // showImage 再按 savedState/适配模式设倍率）。warm 先于 showImage，不能用当前
+    // 画布（上一张图、另一套场景坐标）的 visibleSceneRect/effectiveZoom 算层与块。
+    // 按目标倍率 + 目标中心在新图场景坐标（= 原图像素坐标）投影可视矩形。
+    qreal targetZoom = -1.0;
+    QPointF centerNorm(0.5, 0.5);
+    if (adjusted) {
+        // installTiled 走 restoreViewport：用同一换算公式还原倍率与视口中心。
+        const ImageCanvas::ViewportSnapshot snap = m_canvas->pendingRestoreViewport();
+        targetZoom = ImageCanvas::visualScaleAfterRestore(
+            snap.scale, snap.oldGeomWidth, sourceSize.width(), m_canvas->effectiveZoom());
+        if (snap.centerNorm.x() >= 0.0 && snap.centerNorm.y() >= 0.0) {
+            centerNorm = snap.centerNorm;
+        }
+    } else {
+        targetZoom = projectedTileZoom(path, sourceSize);
+    }
+    if (targetZoom <= 0.0) {
+        // 视口还没尺寸/倍率异常：退到当前倍率，至少不除零、不空 warm。
+        targetZoom = m_canvas->effectiveZoom() > 0.0 ? m_canvas->effectiveZoom() : 1.0;
+    }
+    const QSize vp = m_canvas->viewportSize();
+    const qreal vw = qreal(vp.width()) / targetZoom;
+    const qreal vh = qreal(vp.height()) / targetZoom;
+    const QPointF c(centerNorm.x() * sourceSize.width(),
+                    centerNorm.y() * sourceSize.height());
+    const QRectF exposed(c.x() - vw / 2.0, c.y() - vh / 2.0, vw, vh);
+    const int level = PyramidMath::chooseLevel(src->info().levels,
+                                               sourceSize.width(), targetZoom);
+    const PyramidLevel &lv = src->info().levels.at(level);
+    const PyramidMath::TileSpan span =
+        PyramidMath::visibleTileSpan(lv, exposed, sourceSize);
+
+    auto warmClock = std::make_shared<QElapsedTimer>();
+    warmClock->start();
+
+    // 250ms 兜底：按实测 warm_ms 打 tile-warm-timeout，立即按今天的方式上屏
+    // （overview 垫底 + 后台补块）。warm 继续在 Heavy 跑，不取消、不重试。
+    gate->timer = new QTimer(this);
+    gate->timer->setSingleShot(true);
+    connect(gate->timer, &QTimer::timeout, this,
+            [this, gate, warmClock, seq, stillValid, commit, markStoreHit]() {
+        // 兜底先到：仍按实测 warm_ms 补齐 tile-store-hit 的 detail 五字段。
+        // gate->shown 防御已 onScreen 的极快回投（timeout 事件可能已排队）。
+        if (gate->shown || !stillValid()) {
+            return;   // 已上屏/已切图：不打点、不上屏
+        }
+        const qint64 warmMs = warmClock->elapsed();
+        PerfProbe::mark(seq, "tile-warm-timeout",
+                        QStringLiteral("warm_ms=%1").arg(warmMs)
+                            .toUtf8().constData());
+        markStoreHit(warmMs);
+        commit();
+    });
+
+    auto *watcher = new QFutureWatcher<void>(this);
+    connect(watcher, &QFutureWatcher<void>::finished, this,
+            [this, watcher, gate, warmClock, seq, stillValid, commit, markStoreHit]() {
+        watcher->deleteLater();
+        // 超时已上屏 / 已切图：不再打点、不再上屏，更不许覆盖新 m_pyramid。
+        if (gate->shown || !stillValid()) {
+            return;
+        }
+        const qint64 warmMs = warmClock->elapsed();
+        if (watcher->isCanceled() || warmMs > 250) {
+            PerfProbe::mark(seq, "tile-warm-timeout",
+                            QStringLiteral("warm_ms=%1").arg(warmMs)
+                                .toUtf8().constData());
+            markStoreHit(warmMs);   // 回投也超时：同样补齐 hit 打点
+            commit();
+            return;
+        }
+        markStoreHit(warmMs);
+        commit();
+    });
+    gate->timer->start(250);   // 先武装兜底再派活，避免极快回投漏判
+    watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::Heavy,
+        [src, level, span]() { src->warmViewport(level, span, src); }));
 }
 
 void MainWindow::scheduleTileStoreMaintenance()

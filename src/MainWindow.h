@@ -631,8 +631,14 @@ private:
                       bool preempt, bool deferFull,
                       const RegionProvider::PngFacts &facts, quint64 token);
     // 命中 manifest / 首建完成后统一装源：读 overview、切源保视口、视口预热。
+    // A9：warm 完成（或 250ms 兜底）后才 setPendingTiled + showImage。
+    // storeLoadMs/overviewMs >=0 时由命中分支传入，warm 回投后打 tile-store-hit。
     void installPngTile(const QString &path, const TileStore::Key &key,
-                        const TileStore::Manifest &manifest, int seq, bool warm);
+                        const TileStore::Manifest &manifest, int seq, bool warm,
+                        qint64 storeLoadMs = -1, qint64 overviewMs = -1);
+    // A9：按 showImage 的 fitAfter 分支预测本次装图落定后的有效倍率。warm 必须先于
+    // showImage，不能拿当前画布（上一张图）的场景坐标算层/块；返回 <=0 表示无法预测。
+    qreal projectedTileZoom(const QString &path, const QSize &sourceSize) const;
     // A11：打开完成 / 建层完成后 2s、每 10 分钟，统一延迟到后台做 pruneTo。
     // 多次触发由同一个 singleShot 合并；目录遍历绝不进打开路径/读块路径。
     void scheduleTileStoreMaintenance();
