@@ -5161,6 +5161,11 @@ void MainWindow::installPngTile(const QString &path, const TileStore::Key &key,
     auto src = std::make_shared<TileStoreSource>(key, manifest, overview, seq);
     m_pyramid = src;
     m_pyramidPath = path;
+    // A8：瓦片读失败只在状态栏提示，绝不发 loadFailed / 清画面
+    // （TiledImageItem::paint 的总览垫底仍在，失败块处不是空白）。
+    connect(src.get(), &ITileSource::tileFailed, this, [this](int, int, int) {
+        showLoadStatus(tr("部分瓦片读取失败"), /*error=*/true);
+    });
     m_pngL0Complete = manifest.l0Complete;
     m_cache->setTileManaged(path, true);
 
