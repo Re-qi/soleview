@@ -45,6 +45,15 @@ constexpr int kQuickSepBelow  = 1;   // 快捷区下方 1px 分隔（与快捷�
 constexpr int kQuickGapBelow  = 4;   // 分隔线距首个正文行
 constexpr int kQuickReserve   = kQuickAreaH + kQuickSepBelow + kQuickGapBelow; // 64
 constexpr int kQuickBtnRadius = 6;   // 反馈底圆角
+// 正文行宽补齐（第 1 轮返工）：带子菜单的 QMenu 会为右侧箭头列预留空间，
+// 菜单被快捷区撑到 284px 时正文行仍只有 248px，右侧留下约 30px 死边。
+// 给顶层快捷菜单的 item 加 min-width，让正文行与快捷区同宽；87 是按当前
+// UiStyle QSS（菜单 padding 8 + item 左右 padding 44 + 右侧箭头列等）标定的
+// 装饰宽度，QSS 改动后需重跑 ctxmenu-report 复测。
+constexpr int kQuickRowMinW   = 2 * kQuickInsetX + 6 * kQuickMinBtnW
+                                + 5 * kQuickGap + 2;  // 正文行宽 276（菜单 284 − 8 padding）
+constexpr int kQuickItemChromeW = 87;
+constexpr int kQuickItemMinW  = kQuickRowMinW - kQuickItemChromeW;  // 189
 // 按下底：转发全局反馈套系 feedback::press()，不再本地维护色对。
 inline QColor quickPressedBg() { return UiStyle::feedback::press(); }
 
@@ -179,8 +188,10 @@ void CtxMenu::setQuickActions(const QList<QAction *> &acts)
     m_quickHover = m_quickPressed = m_quickFocus = -1;
     setObjectName(QStringLiteral("ctxQuickMenu"));
     setStyleSheet(acts.isEmpty() ? QString()
-                                : QStringLiteral("QMenu#ctxQuickMenu { padding-top: %1px; }")
-                                      .arg(4 + kQuickReserve));
+                                : QStringLiteral("QMenu#ctxQuickMenu { padding-top: %1px; }"
+                                                 "QMenu#ctxQuickMenu::item { min-width: %2px; }")
+                                      .arg(4 + kQuickReserve)
+                                      .arg(kQuickItemMinW));
 }
 
 int CtxMenu::quickBodyTop() const
