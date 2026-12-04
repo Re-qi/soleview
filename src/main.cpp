@@ -21,6 +21,7 @@
 #endif
 #include "Config.h"
 #include "DecodeLimits.h"
+#include "DecodeService.h"
 #include "HdrExrDecode.h"
 #include "LanguageRuntime.h"
 #include "BootPreloader.h"
@@ -356,6 +357,11 @@ int main(int argc, char *argv[])
         window.setUpdatesEnabled(false);
     }
     window.show();
+    // P1 关闭竞态验收钩子（仅显式环境变量）：在首建任务仍在飞时走真实 close()。
+    if (const int closeMs = qEnvironmentVariableIntValue("SOLEVIEW_CLOSE_AFTER_MS");
+        closeMs > 0) {
+        QTimer::singleShot(closeMs, &window, [&window]() { window.close(); });
+    }
     if (deferPaint) {
         QTimer::singleShot(500, &window, [&window]() {
             if (!window.updatesEnabled()) {
@@ -491,6 +497,10 @@ int main(int argc, char *argv[])
     }
 
     const int exitCode = app.exec();
+    // P1：先取消首建并等当前带写完，再让 QApplication 析构；否则 pool 线程可能在
+    // Qt 全局析构后继续调用 Qt 对象（离屏退出期崩溃的根因）。
+    window.cancelBackgroundBuild();
+    DecodeService::instance().shutdown();
     // #40：进程退出前作废未消费的预解码帧，避免大图在这之后仍占内存。
     BootPreloader::reset();
     return exitCode;

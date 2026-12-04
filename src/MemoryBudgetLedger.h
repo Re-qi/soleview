@@ -53,6 +53,8 @@ public:
     qint64 thumbCacheBytes() const { QMutexLocker l(&m_mutex); return m_thumbCacheBytes; }
     qint64 inFlightBytes() const { QMutexLocker l(&m_mutex); return m_inFlightBytes; }
     qint64 gpuTextureBytes() const { QMutexLocker l(&m_mutex); return m_gpuTextureBytes; }
+    // #25 K5：常驻瓦片内存桶（PyramidEngine / TileStoreSource）。计入 total，不抬 watermark。
+    qint64 tileBytes() const { QMutexLocker l(&m_mutex); return m_tileBytes; }
 
     // ImageCache / 未来 RhiCanvas 在缓存与显存变化时回填（字节）。
     void setMainCacheBytes(qint64 bytes)
@@ -74,6 +76,17 @@ public:
     {
         QMutexLocker l(&m_mutex);
         m_gpuTextureBytes = qMax<qint64>(0, m_gpuTextureBytes - bytes);
+    }
+    // #25 K5：瓦片用 delta 记账（唯一权威是各源 cacheBytes()），多实例不会互相抹账。
+    void addTileBytes(qint64 bytes)
+    {
+        QMutexLocker l(&m_mutex);
+        m_tileBytes += qMax<qint64>(0, bytes);
+    }
+    void subTileBytes(qint64 bytes)
+    {
+        QMutexLocker l(&m_mutex);
+        m_tileBytes = qMax<qint64>(0, m_tileBytes - qMax<qint64>(0, bytes));
     }
 
     // 在飞预留：estimatedBytes 超过剩余水位时先按需回调 evictor 淘汰，仍不足返回
@@ -114,6 +127,12 @@ public:
         QMutexLocker lock(&m_mutex);
         m_evictor = std::move(fn);
     }
+    // #25 K5：瓦片优先淘汰器，先于主帧 evictor 调用；同样返回实际腾出字节。
+    void setTileEvictor(EvictFn fn)
+    {
+        QMutexLocker lock(&m_mutex);
+        m_tileEvictor = std::move(fn);
+    }
 
 private:
     mutable QMutex m_mutex;
@@ -123,6 +142,8 @@ private:
     qint64 m_thumbCacheBytes = 0;
     qint64 m_inFlightBytes = 0;
     qint64 m_gpuTextureBytes = 0;
+    qint64 m_tileBytes = 0;        // #25 K5：瓦片内存桶，不抬 watermark
     qint64 m_underflowCount = 0;   // #78：releaseInFlight 下溢次数（正常恒 0）
     EvictFn m_evictor;
+    EvictFn m_tileEvictor;
 };

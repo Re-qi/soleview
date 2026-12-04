@@ -134,6 +134,13 @@ public:
     bool canvasShadow() const;         // 图片阴影开关（默认 false，仅 32 位 alpha 非 GIF 图）
     int pageTurnFx() const;            // 翻页效果 0 无 / 1 淡入淡出 / 2 Alpha 滑动 / 3 滑动（默认 1）
     bool cacheNextImage() const;       // 缓存下一张图片（翻页前预读，默认 true）
+    // #25 K5：PNG 瓦片路径开关。持久键 imageproc/tile_store 默认开；
+    // SOLEVIEW_TILE_STORE=0 过程级覆盖，回到 #73 整图行为供判据隔离。
+    bool tileStore() const;
+    // #25 K3 T5：旧整图升级撤旧门，默认 true（瓦片接管路径不再发旧升级）。
+    // #73 判据代码一行未删；SOLEVIEW_TILE_RETIRE_LEGACY=0/1 可覆盖供复判，
+    // SOLEVIEW_TILE_STORE=0 仍可整条关闭瓦片路径。
+    bool tileRetireLegacy() const;
     int cacheSizeMb() const;           // 原图缓存上限 MB（默认 300，clamp 64..4096）
     bool alignTopWhenLarge() const;    // 图片大于窗口时显示图片顶部（默认开）
     // 图片旋转保存方式（#6，键 config/rotate_save_mode）：

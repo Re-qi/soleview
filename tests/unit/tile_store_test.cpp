@@ -6,6 +6,8 @@
 
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
+#include <QLockFile>
 #include <QTemporaryDir>
 
 #include <cstdio>
@@ -64,6 +66,8 @@ int main()
         const double mb = bytes / 1e6;   // 口径文档用十进制 MB（43.7 MB）
         CHECK(mb > 42.0 && mb < 45.0);   // 设计值 43.7 MB
         CHECK(TileStore::buildReserveBytes(QSize()) == 0);
+        // A6′② / A11：总量上限集中一处，必须是 2 GiB（延迟 prune 用）。
+        CHECK(TileStore::kTileStoreCapBytes == (qint64(2) << 30));
     }
 
     // 3. 键隔离：内容变（mtime/size 任一变化）→ 目录不同，天然不命中旧块。
@@ -189,6 +193,297 @@ int main()
         CHECK(!QDir(base + QStringLiteral("/v0")).exists());
         CHECK(!QDir(base + QStringLiteral("/v2")).exists());
         CHECK(QDir(base + QStringLiteral("/v1")).exists());
+    }
+
+    // 9. wipeAll：删掉全部 store 目录，rootDir 自身和 .locks 保留（A11）。
+    {
+        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/wipeall"));
+        const QString root = TileStore::rootDir();
+        const auto w1 = makeKey(QStringLiteral("D:/x/wipe-a.png"), 700, 70);
+        const auto w2 = makeKey(QStringLiteral("D:/x/wipe-b.png"), 701, 71);
+        for (auto *pair : {&w1, &w2}) {
+            TileStore::Manifest m;
+            m.key = *pair;
+            m.source = QSize(256, 256);
+            CHECK(TileStore::writeManifest(*pair, m));
+            CHECK(TileStore::writeTile(*pair, 0, 0, 0, solid(256, 256, 1, 2, 3)));
+        }
+        CHECK(QDir().mkpath(TileStore::locksDir()));   // 空锁目录，字节统计为 0
+        CHECK(TileStore::totalBytes() > 0);
+
+        const int removed = TileStore::wipeAll();
+        CHECK(removed == 2);
+        CHECK(TileStore::totalBytes() == 0);
+        CHECK(QDir(root).exists());
+        CHECK(QDir(TileStore::locksDir()).exists());
+    }
+
+    // K5：命中刷新 lastUsed、活跃源保护、低盘上限、遗留 overview 清理（全在隔离根）。
+    {
+        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/lifecycle"));
+        const auto active = makeKey(QStringLiteral("D:/x/active.png"), 800, 80);
+        const auto victim = makeKey(QStringLiteral("D:/x/victim.png"), 801, 81);
+        for (auto *pair : {&active, &victim}) {
+            TileStore::Manifest m;
+            m.key = *pair;
+            m.source = QSize(300, 300);
+            m.complete = true;
+            m.builtAt = 1000;
+            m.lastUsed = 100;
+            CHECK(TileStore::writeManifest(*pair, m));
+            CHECK(TileStore::writeTile(*pair, 0, 0, 0, solid(256, 256, 4, 5, 6)));
+        }
+        // touch 只改 lastUsed，不碰 builtAt / 像素。
+        CHECK(TileStore::touch(victim));
+        TileStore::Manifest touched;
+        CHECK(TileStore::load(victim, &touched));
+        CHECK(touched.lastUsed > 100);
+        CHECK(touched.builtAt == 1000);
+        CHECK(TileStore::dirBytes(victim) > 0);
+
+        // 低盘口径：可用空间不可知 → 2 GiB；<10 GiB → max(200 MB, 5%)；≥10 GiB → 2 GiB。
+        CHECK(TileStore::effectiveCapBytes(0) == TileStore::kTileStoreCapBytes);
+        CHECK(TileStore::effectiveCapBytes(2LL << 30) == (200LL << 20));   // 5% 不足下限
+        CHECK(TileStore::effectiveCapBytes(8LL << 30) == (8LL << 30) / 20);
+        CHECK(TileStore::effectiveCapBytes(10LL << 30) == TileStore::kTileStoreCapBytes);
+
+        // 活跃源保护：wipeAll / pruneTo 都不删它，但别的缓存照常回收。
+        TileStore::protect(active);
+        CHECK(TileStore::wipeAll() == 1);
+        CHECK(TileStore::dirBytes(active) > 0);
+        CHECK(TileStore::dirBytes(victim) == 0);
+        TileStore::Manifest victimAgain;
+        victimAgain.key = victim;
+        victimAgain.source = QSize(300, 300);
+        victimAgain.complete = true;
+        victimAgain.lastUsed = 1;
+        CHECK(TileStore::writeManifest(victim, victimAgain));
+        CHECK(TileStore::writeTile(victim, 0, 0, 0, solid(256, 256, 7, 8, 9)));
+        TileStore::pruneTo(1);   // 极小上限：只允许删非活跃目录
+        CHECK(TileStore::dirBytes(active) > 0);
+        CHECK(TileStore::dirBytes(victim) == 0);
+        TileStore::unprotect(active);
+        CHECK(TileStore::wipeAll() == 1);
+        CHECK(TileStore::dirBytes(active) == 0);
+
+        // #74 遗留 cache/overview 只在本隔离根内被删。
+        const QString tilesDir = QFileInfo(TileStore::rootDir()).absolutePath();
+        const QString base = QFileInfo(tilesDir).absolutePath();
+        CHECK(QDir().mkpath(base + QStringLiteral("/overview/legacy")));
+        CHECK(TileStore::sweepLegacyOverview() == 1);
+        CHECK(!QDir(base + QStringLiteral("/overview")).exists());
+    }
+
+    // K5 修复：持久墓碑保证锁占用/IO 失败也不再命中带毒 manifest；prune 删除前复核状态。
+    {
+        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/tombstone"));
+        const auto key = makeKey(QStringLiteral("D:/x/tomb.png"), 900, 90);
+        TileStore::Manifest m;
+        m.key = key;
+        m.source = QSize(300, 300);
+        m.complete = true;
+        m.builtAt = 123;
+        CHECK(TileStore::writeManifest(key, m));
+        CHECK(TileStore::writeTile(key, 0, 0, 0, solid(256, 256, 1, 2, 3)));
+        CHECK(TileStore::load(key, &m));
+
+        // protect（模拟另一源仍在读）：只打墓碑，不删目录；load 立即 miss。
+        TileStore::protect(key);
+        CHECK(TileStore::invalidateGeneration(key, 123));
+        CHECK(TileStore::hasInvalidMarker(key));
+        CHECK(TileStore::dirBytes(key) > 0);
+        CHECK(!TileStore::load(key, &m));
+        TileStore::unprotect(key);
+        CHECK(TileStore::invalidateGeneration(key, 123));   // 幂等
+        CHECK(TileStore::dirBytes(key) == 0);
+
+        // 已重建的新代不得被旧 builtAt 误伤。
+        m.builtAt = 200;
+        CHECK(TileStore::writeManifest(key, m));
+        CHECK(TileStore::writeTile(key, 0, 0, 0, solid(256, 256, 4, 5, 6)));
+        CHECK(!TileStore::invalidateGeneration(key, 123));
+        CHECK(TileStore::load(key, &m));
+
+        // 删除失败（文件被占用）：墓碑仍持久化，下次打开必 miss；清理后 prune 回收。
+        QFile hold(TileStore::tilePath(key, 0, 0, 0));
+        CHECK(hold.open(QIODevice::ReadOnly));
+        CHECK(TileStore::invalidateGeneration(key, 200));
+        CHECK(TileStore::hasInvalidMarker(key));
+        CHECK(TileStore::dirBytes(key) > 0);
+        CHECK(!TileStore::load(key, &m));
+        hold.close();
+        TileStore::pruneTo(1);
+        CHECK(!QDir(TileStore::storeDir(key)).exists());
+
+        // 重建撤掉墓碑后 complete=1 重新命中。
+        m.builtAt = 300;
+        CHECK(TileStore::writeManifest(key, m));
+        CHECK(!TileStore::hasInvalidMarker(key));
+        CHECK(TileStore::load(key, &m));
+    }
+
+    // K5 修复：建层锁占用时先落墓碑、目录留到锁释放；再次调用才回收。
+    {
+        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/lockcase"));
+        const auto key = makeKey(QStringLiteral("D:/x/lockcase.png"), 930, 94);
+        TileStore::Manifest m;
+        m.key = key;
+        m.source = QSize(300, 300);
+        m.complete = true;
+        m.builtAt = 400;
+        CHECK(TileStore::writeManifest(key, m));
+        CHECK(TileStore::writeTile(key, 0, 0, 0, solid(256, 256, 2, 3, 4)));
+        CHECK(QDir().mkpath(TileStore::locksDir()));
+        const QString token = QFileInfo(TileStore::storeDir(key)).fileName();
+        QLockFile lock(TileStore::locksDir() + QLatin1Char('/') + token
+                       + QStringLiteral(".lock"));
+        CHECK(lock.tryLock());
+        CHECK(TileStore::invalidateGeneration(key, 400));
+        CHECK(TileStore::hasInvalidMarker(key));
+        CHECK(TileStore::dirBytes(key) > 0);   // 锁占用：只打墓碑，不删目录
+        CHECK(!TileStore::load(key, &m));
+        lock.unlock();
+        CHECK(TileStore::invalidateGeneration(key, 400));
+        CHECK(TileStore::dirBytes(key) == 0);
+    }
+
+    // K5 修复：枚举 → 删除之间被 touch 的目录不得再被当成最旧删除。
+    {
+        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/prunerace"));
+        const auto victim = makeKey(QStringLiteral("D:/x/race-old.png"), 910, 91);
+        const auto other = makeKey(QStringLiteral("D:/x/race-new.png"), 911, 92);
+        for (auto *pair : {&victim, &other}) {
+            TileStore::Manifest m;
+            m.key = *pair;
+            m.source = QSize(300, 300);
+            m.complete = true;
+            m.lastUsed = (pair == &victim) ? 100 : 200;
+            CHECK(TileStore::writeManifest(*pair, m));
+            CHECK(TileStore::writeTile(*pair, 0, 0, 0, solid(256, 256, 7, 8, 9)));
+        }
+        struct HookReset
+        {
+            ~HookReset() { TileStore::setPruneTestHook({}); }
+        } hookReset;
+        TileStore::setPruneTestHook([&]() {
+            TileStore::Manifest m;
+            if (TileStore::load(victim, &m)) {
+                m.lastUsed = 999999;   // 枚举后被命中刷新
+                TileStore::writeManifest(victim, m);
+            }
+        });
+        TileStore::pruneTo(1);
+        CHECK(TileStore::dirBytes(victim) > 0);   // 已变「最近使用」，跳过
+        CHECK(TileStore::dirBytes(other) == 0);
+    }
+
+    // K5 alpha：manifest 记录建层时是否已验 alpha；旧 manifest 缺字段必须读回 false。
+    {
+        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/alphafield"));
+        const auto key = makeKey(QStringLiteral("D:/x/alpha.png"), 950, 96);
+        TileStore::Manifest m;
+        m.key = key;
+        m.source = QSize(300, 300);
+        m.complete = true;
+        m.builtAt = 500;
+        m.alphaChecked = false;
+        CHECK(TileStore::writeManifest(key, m));
+        TileStore::Manifest r;
+        CHECK(TileStore::load(key, &r));
+        CHECK(!r.alphaChecked);
+        m.alphaChecked = true;
+        CHECK(TileStore::writeManifest(key, m));
+        CHECK(TileStore::load(key, &r));
+        CHECK(r.alphaChecked);
+    }
+
+    // K5 修复：prune 删除时持跨进程建层锁；锁占用只能跳过，释放后才回收。
+    {
+        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/prunelock"));
+        const auto key = makeKey(QStringLiteral("D:/x/prunelock.png"), 940, 95);
+        TileStore::Manifest m;
+        m.key = key;
+        m.source = QSize(300, 300);
+        m.complete = true;
+        m.lastUsed = 1;
+        CHECK(TileStore::writeManifest(key, m));
+        CHECK(TileStore::writeTile(key, 0, 0, 0, solid(256, 256, 3, 4, 5)));
+        CHECK(QDir().mkpath(TileStore::locksDir()));
+        QLockFile lock(TileStore::locksDir() + QLatin1Char('/')
+                       + QFileInfo(TileStore::storeDir(key)).fileName()
+                       + QStringLiteral(".lock"));
+        CHECK(lock.tryLock());
+        TileStore::pruneTo(1);
+        CHECK(TileStore::dirBytes(key) > 0);
+        lock.unlock();
+        TileStore::pruneTo(1);
+        CHECK(TileStore::dirBytes(key) == 0);
+    }
+
+    // P1-5：remove() 返回真实删除结果，失败时带原因。
+    {
+        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/p1-remove"));
+
+        // 正常目录：true，目录消失。
+        const auto okKey = makeKey(QStringLiteral("D:/x/rem-ok.png"), 500, 50);
+        TileStore::Manifest okManifest;
+        okManifest.key = okKey;
+        okManifest.source = QSize(300, 300);
+        CHECK(TileStore::writeManifest(okKey, okManifest));
+        CHECK(TileStore::writeTile(okKey, 0, 0, 0, solid(256, 256, 7, 8, 9)));
+        QString okErr;
+        CHECK(TileStore::remove(okKey, &okErr));
+        CHECK(okErr.isEmpty());
+        CHECK(!QDir(TileStore::storeDir(okKey)).exists());
+
+        // 文件被未关闭的 QFile 句柄占用（Windows 上 DeleteFile 失败）→ false + err。
+        const auto heldKey = makeKey(QStringLiteral("D:/x/rem-held.png"), 501, 51);
+        TileStore::Manifest heldManifest;
+        heldManifest.key = heldKey;
+        heldManifest.source = QSize(300, 300);
+        CHECK(TileStore::writeManifest(heldKey, heldManifest));
+        CHECK(TileStore::writeTile(heldKey, 0, 0, 0, solid(256, 256, 10, 11, 12)));
+        QFile hold(TileStore::tilePath(heldKey, 0, 0, 0));
+        const bool opened = hold.open(QIODevice::ReadOnly);
+        CHECK(opened);
+        QString heldErr;
+        const bool removed = TileStore::remove(heldKey, &heldErr);
+        CHECK(!removed);
+        CHECK(!heldErr.isEmpty());
+        CHECK(QDir(TileStore::storeDir(heldKey)).exists());
+        hold.close();
+        QDir(TileStore::storeDir(heldKey)).removeRecursively();   // 清理，保持用例独立
+    }
+
+    // P1-6：pruneTo 跳过 .locks，锁文件在极小 cap 下依然存活。
+    {
+        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/p1-prune"));
+        const QString root = TileStore::rootDir();
+        CHECK(TileStore::locksDir() == root + QStringLiteral("/.locks"));
+        CHECK(QDir().mkpath(TileStore::locksDir()));
+        const QString sentinel = TileStore::locksDir() + QStringLiteral("/sentinel.lock");
+        QFile lockFile(sentinel);
+        CHECK(lockFile.open(QIODevice::WriteOnly));
+        lockFile.write("lock-marker");
+        lockFile.close();
+        CHECK(QFile::exists(sentinel));
+
+        const auto victim = makeKey(QStringLiteral("D:/x/lru-victim.png"), 600, 60);
+        TileStore::Manifest victimManifest;
+        victimManifest.key = victim;
+        victimManifest.source = QSize(256, 256);
+        victimManifest.lastUsed = 1;   // 最旧，必被淘汰
+        CHECK(TileStore::writeManifest(victim, victimManifest));
+        CHECK(TileStore::writeTile(victim, 0, 0, 0, solid(256, 256, 3, 4, 5)));
+        const QString victimDir = TileStore::storeDir(victim);
+        CHECK(QDir(victimDir).exists());
+        CHECK(TileStore::dirBytes(victim) > 0);
+
+        TileStore::pruneTo(1);   // 极小上限，强制进入 LRU 删除
+        CHECK(QFile::exists(sentinel));
+        CHECK(QDir(TileStore::locksDir()).exists());
+        CHECK(!QDir(victimDir).exists());
+        CHECK(TileStore::dirBytes(victim) == 0);
     }
 
     TileStore::setRootOverride(QString());

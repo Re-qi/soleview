@@ -12,12 +12,12 @@
 
 #include <memory>
 
-class PyramidEngine;
+class ITileSource;
 
 class TiledImageItem : public QGraphicsPixmapItem
 {
 public:
-    TiledImageItem(std::shared_ptr<PyramidEngine> engine, const QSize &sourceSize,
+    TiledImageItem(std::shared_ptr<ITileSource> engine, const QSize &sourceSize,
                    int perfSeq, QGraphicsItem *parent = nullptr);
     ~TiledImageItem() override;
 
@@ -28,12 +28,12 @@ public:
     void setOverview(const QImage &overview);
     void onTileReady(int level);
     QSize sourceSize() const { return m_sourceSize; }
-    PyramidEngine *engine() const { return m_engine.get(); }
+    ITileSource *engine() const { return m_engine.get(); }
 
 private:
     int chooseLevel(qreal viewScale) const;
 
-    std::shared_ptr<PyramidEngine> m_engine;
+    std::shared_ptr<ITileSource> m_engine;
     QSize m_sourceSize;
     QImage m_overview;
     int m_perfSeq = 0;

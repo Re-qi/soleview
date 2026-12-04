@@ -88,12 +88,16 @@ void fileUnmap(thandle_t, void *, toff_t)
 } // namespace
 
 PyramidEngine::PyramidEngine(QObject *parent)
-    : QObject(parent)
+    : ITileSource(parent)
 {
 }
 
 PyramidEngine::~PyramidEngine()
 {
+    if (m_accountedBytes > 0) {
+        DecodeService::instance().ledger().subTileBytes(m_accountedBytes);
+        m_accountedBytes = 0;
+    }
     if (m_tif) {
         TIFFClose(m_tif);
         m_tif = nullptr;
@@ -578,15 +582,41 @@ void PyramidEngine::pumpTileQueue()
         });
 }
 
+qint64 PyramidEngine::trimTileCache(qint64 needBytes)
+{
+    Q_UNUSED(needBytes);
+    const qint64 before = m_cache.bytes();
+    if (before <= 0) {
+        return 0;
+    }
+    m_cache.clear();
+    syncLedgerBytes();
+    return before;
+}
+
+void PyramidEngine::syncLedgerBytes()
+{
+    const qint64 now = m_cache.bytes();
+    const qint64 delta = now - m_accountedBytes;
+    if (delta > 0) {
+        DecodeService::instance().ledger().addTileBytes(delta);
+    } else if (delta < 0) {
+        DecodeService::instance().ledger().subTileBytes(-delta);
+    }
+    m_accountedBytes = now;
+}
+
 void PyramidEngine::insertTile(quint64 key, const QImage &image)
 {
     constexpr qint64 kCacheLimit = 96LL << 20;   // 96 MB，约 384 块 256² RGBA
     m_cache.insert(key, image, kCacheLimit);
+    syncLedgerBytes();
 }
 
 void PyramidEngine::clearCache()
 {
     m_cache.clear();
+    syncLedgerBytes();
     m_pending.clear();
     m_queued.clear();
 }

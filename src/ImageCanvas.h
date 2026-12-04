@@ -18,7 +18,7 @@
 
 class QGraphicsPixmapItem;
 class QGraphicsRectItem;
-class PyramidEngine;
+class ITileSource;
 class TiledImageItem;
 class RhiCanvas;
 class QLabel;
@@ -56,9 +56,9 @@ public:
     bool vectorRasterPending() const { return m_vectorRasterPending; }
     // S3a：把下一次 setPixmap/setPixmapPreservingView 装成瓦片项而不是整图位图。
     // 只由 MainWindow 在原生分块 TIFF 打开路径调用；普通图不触碰。
-    void setPendingTiled(const std::shared_ptr<PyramidEngine> &engine, const QSize &sourceSize);
+    void setPendingTiled(const std::shared_ptr<ITileSource> &engine, const QSize &sourceSize);
     // 直接安装（内部使用；pending 路径也会走这里）。overview 只做垫底总览。
-    void setTiledImage(const QPixmap &overview, const std::shared_ptr<PyramidEngine> &engine,
+    void setTiledImage(const QPixmap &overview, const std::shared_ptr<ITileSource> &engine,
                        const QSize &sourceSize, bool fitAfter = true);
     void setTileRequestsEnabled(bool enabled);
     // 「翻页效果」：从当前 pixmap 过渡到新 pixmap。mode 0 无 / 1 淡入淡出 /
@@ -75,8 +75,52 @@ public:
     void replacePixmapInPlace(const QPixmap &pixmap, bool animated = false);
     QPointF viewCenterNormalized() const;
     QRect imageViewportRect() const;
+    // K3 T4：视口预热用只读几何（原图像素坐标 + 当前有效倍率）。
+    QRectF visibleSceneRect() const
+    {
+        return mapToScene(viewport()->rect()).boundingRect();
+    }
+    qreal effectiveZoom() const { return transform().m11(); }
+    // A9：warm 必须先于 showImage，但块要按「showImage 落定后」的视口算。
+    // viewportSize 供 MainWindow 只读预测目标倍率（不改画布状态）。
+    QSize viewportSize() const { return viewport()->size(); }
     void centerImageAt(const QPointF &normalized);
     void clear();
+
+    // K3 §12.2 切源保视口：缩放模式与视口快照。
+    enum class ZoomMode { Fit, OneToOne, Manual };
+    struct ViewportSnapshot {
+        qreal scale = 1.0;                 // view->transform().m11()
+        QPointF centerNorm{0.5, 0.5};       // 视口中心在原图 item 内的归一化坐标；(-1,-1)=不可用
+        ZoomMode mode = ZoomMode::Fit;
+        // §12.2：捕获时 item 几何宽度（overview 态约 2048）。QGraphicsView::scale()
+        // 是场景单位，装源后几何变 32000，必须按几何比换算才能保持视觉尺度连续。
+        qreal oldGeomWidth = 0.0;
+    };
+    // 视觉尺度连续换算（纯函数、单测可直调）：scaleAfter = scale × oldW/newW。
+    // 几何非法时返回 fallbackScale（降级保当前 transform，绝不 fitInView）。
+    static qreal visualScaleAfterRestore(qreal scale, qreal oldGeomWidth,
+                                         qreal newGeomWidth, qreal fallbackScale)
+    {
+        if (scale <= 0.0 || oldGeomWidth <= 0.0 || newGeomWidth <= 0.0) {
+            return fallbackScale;
+        }
+        const qreal ratio = oldGeomWidth / newGeomWidth;
+        return ratio > 0.0 ? scale * ratio : fallbackScale;
+    }
+    // 首屏 fit 后写基线、清 pending；装图链路末尾由 MainWindow 调用。
+    void noteFitBaseline();
+    ViewportSnapshot fitBaseline() const { return m_fitBaseline; }
+    // 阈值：mode != Fit 或 |Δscale| > 1% 或 |ΔcenterNorm| > 0.5% 即判手动调整。
+    bool userAdjustedSince(const ViewportSnapshot &base) const;
+    // 命中手动调整则写快照 + 置 pending，供 installTiled 恢复；返回是否命中。
+    bool armViewportRestoreIfAdjusted();
+    // A9：arm 后待恢复的快照（供 MainWindow 预测 showImage 落定后的视口）。
+    ViewportSnapshot pendingRestoreViewport() const { return m_viewportToRestore; }
+    // 冒烟只读/模拟钩子（仅 --smoke 路径调用，不参与产品行为）。
+    QString viewStateDump() const;
+    void smokePanBy(int dx, int dy);
+
     void setSmooth(bool on);
     // 插值算法："bilinear"(0) / "bicubic"(1) / "lanczos"(2)。bicubic 走 GPU 平滑，
     // lanczos 在缩小显示时按目标尺寸做一次高质量重采样（原版标注「慢，高品质」）。
@@ -300,13 +344,25 @@ private:
     bool m_vectorRasterPending = false;
     QFutureWatcher<QImage> *m_vectorWatcher = nullptr;
 
+    // §12.2 切源保视口状态：首屏 fit 基线 + 装源前捕获的待恢复快照。
+    ViewportSnapshot m_fitBaseline{};
+    bool m_hasFitBaseline = false;
+    bool m_restoreViewportPending = false;
+    ViewportSnapshot m_viewportToRestore{};
+    ZoomMode m_zoomMode = ZoomMode::Fit;
+
     QGraphicsPixmapItem *m_item = nullptr;
     TiledImageItem *m_tiledItem = nullptr;   // 非空 = 当前处于 S3a 瓦片模式
-    std::shared_ptr<PyramidEngine> m_pendingTiled;
+    std::shared_ptr<ITileSource> m_pendingTiled;
     QSize m_pendingTiledSize;
     QMetaObject::Connection m_tileConn;
-    void installTiled(const QPixmap &overview, const std::shared_ptr<PyramidEngine> &engine,
+    void installTiled(const QPixmap &overview, const std::shared_ptr<ITileSource> &engine,
                       const QSize &sourceSize, bool fitAfter);
+    // §12.2：捕获/检测/恢复视口。restoreViewport 只赋回 transform + centerOn，
+    // 绝不调用 fitInView；口径不一致或 centerNorm 取不到时保持当前比例与中心。
+    ViewportSnapshot captureViewport() const;
+    void restoreViewport(const ViewportSnapshot &snap);
+    void noteZoomMode(ZoomMode m) { m_zoomMode = m; }
     // 当前显示的逻辑尺寸：普通图 = pixmap.dpr 尺寸；瓦片图 = 原图像素尺寸。
     QSizeF imageDisplaySize() const;
     QImage m_backgroundImage;   // 空 = 只用纯色背景

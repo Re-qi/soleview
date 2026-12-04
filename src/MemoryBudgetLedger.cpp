@@ -146,7 +146,8 @@ void MemoryBudgetLedger::configure(qint64 totalPhysBytes)
 bool MemoryBudgetLedger::overBudget() const
 {
     QMutexLocker lock(&m_mutex);
-    const qint64 total = m_mainCacheBytes + m_thumbCacheBytes + m_inFlightBytes + m_gpuTextureBytes;
+    const qint64 total = m_mainCacheBytes + m_thumbCacheBytes + m_inFlightBytes
+                       + m_gpuTextureBytes + m_tileBytes;
     // 档位总水位 = 主帧缓存 + 缩略图 + 在飞预留 三者上限之和（§4.4 硬规则口径：
     // cachedBytes + inFlightBytes + gpuTextureBytes 超出档位总水位即越预算）。
     const qint64 watermark = m_limits.mainCacheBytes + m_limits.thumbCacheBytes
@@ -163,7 +164,7 @@ bool MemoryBudgetLedger::reserveInFlight(qint64 estimatedBytes)
     {
         QMutexLocker lock(&m_mutex);
         const qint64 total = m_mainCacheBytes + m_thumbCacheBytes + m_inFlightBytes
-                           + m_gpuTextureBytes;
+                           + m_gpuTextureBytes + m_tileBytes;
         const qint64 watermark = m_limits.mainCacheBytes + m_limits.thumbCacheBytes
                                + m_limits.inFlightBytes;
         if (total + estimatedBytes <= watermark) {
@@ -183,16 +184,22 @@ bool MemoryBudgetLedger::reserveInFlight(qint64 estimatedBytes)
     // 持锁拷贝 evictor 后释放锁再调用：m_evictor 是 std::function，若在锁外直接
     // 读写会与 setEvictor（含析构时的 setEvictor(nullptr)）并发，构成数据竞争。
     EvictFn evictor;
+    EvictFn tileEvictor;
     {
         QMutexLocker lock(&m_mutex);
+        tileEvictor = m_tileEvictor;
         evictor = m_evictor;
+    }
+    // 瓦片可从磁盘重建，先淘汰它；不够再淘汰主帧缓存（用户零感知）。
+    if (tileEvictor) {
+        tileEvictor(need);
     }
     if (evictor) {
         evictor(need);
     }
     QMutexLocker lock(&m_mutex);
     const qint64 total = m_mainCacheBytes + m_thumbCacheBytes + m_inFlightBytes
-                       + m_gpuTextureBytes;
+                       + m_gpuTextureBytes + m_tileBytes;
     const qint64 watermark = m_limits.mainCacheBytes + m_limits.thumbCacheBytes
                            + m_limits.inFlightBytes;
     if (total + estimatedBytes <= watermark) {

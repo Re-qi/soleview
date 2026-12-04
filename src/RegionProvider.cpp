@@ -69,8 +69,13 @@ void pngErrorCallback(png_structp png, png_const_charp msg)
     png_longjmp(png, 1);
 }
 
-QImage readPngOverview(const QString &path, const QSize &maxSize, QString *errOut)
+QImage readPngOverview(const QString &path, const QSize &maxSize,
+                       QString *errOut, RegionProvider::TileSink *sink,
+                       bool *hasAlphaOut)
 {
+    if (hasAlphaOut) {
+        *hasAlphaOut = false;
+    }
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) {
         if (errOut) *errOut = QStringLiteral("open failed");
@@ -121,11 +126,11 @@ QImage readPngOverview(const QString &path, const QSize &maxSize, QString *errOu
     const int colorType = png_get_color_type(png, info);
     const int bitDepth = png_get_bit_depth(png, info);
 
-    // 带 alpha 的图（含 tRNS）：全览不需要透明通道，直接丢弃 alpha 取 RGB。
-    // 透明区会显示其原始 RGB 而非与底色混合的结果——超过阈值的大图几乎都是
-    // 拼图/长图类不透明素材，图标类透明小图不会触发全览路径，这个取舍可接受。
+    // 带 alpha 的图（含 tRNS）：供 #73 首屏的全览必须保留透明通道；
+    // 瓦片 sink 仍只消费 RGB，探测首遍只读 alpha 不写盘。
     const bool hasAlpha = (colorType & PNG_COLOR_MASK_ALPHA) != 0
                           || png_get_valid(png, info, PNG_INFO_tRNS) != 0;
+    const bool keepAlphaOutput = hasAlpha && !sink;
 
     if (bitDepth == 16) {
         png_set_strip_16(png);   // 全览只要 8 位
@@ -139,7 +144,8 @@ QImage readPngOverview(const QString &path, const QSize &maxSize, QString *errOu
     if (colorType == PNG_COLOR_TYPE_GRAY || colorType == PNG_COLOR_TYPE_GRAY_ALPHA) {
         png_set_gray_to_rgb(png);
     }
-    if (hasAlpha) {
+    // 探测首遍与 #73 全览都保留 alpha；只有瓦片 sink 仍 strip（瓦片层只收 RGB）。
+    if (hasAlpha && !hasAlphaOut && sink) {
         png_set_strip_alpha(png);
     }
     png_read_update_info(png, info);
@@ -158,7 +164,7 @@ QImage readPngOverview(const QString &path, const QSize &maxSize, QString *errOu
     }
 
     const QSize target = clampTarget(QSize(int(width), int(height)), maxSize);
-    QImage out(target, QImage::Format_RGB32);
+    QImage out(target, keepAlphaOutput ? QImage::Format_ARGB32 : QImage::Format_RGB32);
     if (out.isNull()) {
         png_destroy_read_struct(&png, &info, nullptr);
         if (errOut) *errOut = QStringLiteral("alloc failed");
@@ -166,11 +172,51 @@ QImage readPngOverview(const QString &path, const QSize &maxSize, QString *errOu
     }
 
     std::vector<uchar> row(static_cast<size_t>(rowBytes));
+    // #25 K2b：流式建层用的 ARGB 行带（仅 sink 非空时分配）。
+    std::vector<QRgb> band;
+    int bandRows = 0;
+    if (sink) {
+        band.resize(size_t(width) * size_t(256));
+    }
+    auto flushBand = [&](int rows) -> bool {
+        if (!sink || rows <= 0) {
+            return true;
+        }
+        sink->onBandReady(0, rows, reinterpret_cast<const uchar *>(band.data()),
+                          int(width));
+        return !sink->isCancelled();
+    };
     const qint64 srcH = qint64(height);
     const int outH = target.height();
     int outRow = 0;
+    bool alphaSeen = false;
     for (png_uint_32 y = 0; y < height; ++y) {
         png_read_row(png, row.data(), nullptr);
+        // RGBA 头不等于真实透明：只在首个 <255 的 alpha 前扫描，PBRMAX 全 255 仍走瓦片。
+        if (!alphaSeen && channels == 4) {
+            for (png_uint_32 x = 0; x < width; ++x) {
+                if (row[size_t(x) * 4 + 3] != 255) {
+                    alphaSeen = true;
+                    break;
+                }
+            }
+        }
+        if (sink) {
+            QRgb *dst = band.data() + size_t(bandRows) * size_t(width);
+            for (png_uint_32 x = 0; x < width; ++x) {
+                const uchar *p = row.data() + size_t(x) * size_t(channels);
+                dst[x] = (channels >= 3) ? qRgb(p[0], p[1], p[2])
+                                         : qRgb(p[0], p[0], p[0]);
+            }
+            if (++bandRows == 256) {
+                if (!flushBand(bandRows)) {
+                    png_destroy_read_struct(&png, &info, nullptr);
+                    if (errOut) *errOut = QStringLiteral("cancelled");
+                    return QImage();
+                }
+                bandRows = 0;
+            }
+        }
         // 每个目标行只认第一条命中的源行，保证 outRow 单调推进、不重复写
         if (outRow < outH && qint64(y) == qint64(outRow) * srcH / qint64(outH)) {
             QRgb *line = reinterpret_cast<QRgb *>(out.scanLine(outRow));
@@ -178,9 +224,21 @@ QImage readPngOverview(const QString &path, const QSize &maxSize, QString *errOu
             for (int x = 0; x < outW; ++x) {
                 const qint64 sx = qint64(x) * qint64(width) / qint64(outW);
                 const uchar *p = row.data() + size_t(sx) * size_t(channels);
-                line[x] = (channels >= 3) ? qRgb(p[0], p[1], p[2]) : qRgb(p[0], p[0], p[0]);
+                if (keepAlphaOutput && channels == 4) {
+                    line[x] = qRgba(p[0], p[1], p[2], p[3]);
+                } else {
+                    line[x] = (channels >= 3) ? qRgb(p[0], p[1], p[2])
+                                              : qRgb(p[0], p[0], p[0]);
+                }
             }
             ++outRow;
+        }
+    }
+    if (sink && bandRows > 0) {
+        if (!flushBand(bandRows)) {
+            png_destroy_read_struct(&png, &info, nullptr);
+            if (errOut) *errOut = QStringLiteral("cancelled");
+            return QImage();
         }
     }
     png_read_end(png, nullptr);
@@ -196,6 +254,7 @@ QImage readPngOverview(const QString &path, const QSize &maxSize, QString *errOu
     // 2046×578，用户会以为文件被改小了。
     out.setText(QStringLiteral("soleview/sourceWidth"), QString::number(width));
     out.setText(QStringLiteral("soleview/sourceHeight"), QString::number(height));
+    if (hasAlphaOut) *hasAlphaOut = alphaSeen;
     return out;
 }
 
@@ -218,6 +277,92 @@ bool supportsOverview(const QString &path)
     Q_UNUSED(path);
     return false;
 #endif
+}
+
+PngFacts probeFacts(const QString &path)
+{
+    PngFacts facts;
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        return facts;
+    }
+    const QByteArray head = file.read(33);
+    if (head.size() < 33) {
+        return facts;
+    }
+    static const uchar kPngSig[8] = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+    if (std::memcmp(head.constData(), kPngSig, 8) != 0
+        || std::memcmp(head.constData() + 12, "IHDR", 4) != 0) {
+        return facts;
+    }
+    const uchar *p = reinterpret_cast<const uchar *>(head.constData());
+    auto be32 = [p](int off) -> quint32 {
+        return (quint32(p[off]) << 24) | (quint32(p[off + 1]) << 16)
+               | (quint32(p[off + 2]) << 8) | quint32(p[off + 3]);
+    };
+    const quint32 w = be32(16);
+    const quint32 h = be32(20);
+    if (w == 0 || h == 0 || w > 0x7FFFFFFFULL || h > 0x7FFFFFFFULL) {
+        return facts;
+    }
+    facts.w = int(w);
+    facts.h = int(h);
+    facts.bitDepth = int(p[24]);
+    facts.colorType = int(p[25]);
+    facts.interlaced = (p[28] != 0);
+    facts.valid = true;
+
+    // 从 IHDR 之后逐块走，直到 IDAT；只看类型，不读数据体。
+    qint64 pos = 8 + 25;   // 签名 8 + (len4+type4+IHDR13+crc4)
+    while (true) {
+        if (!file.seek(pos)) {
+            break;
+        }
+        const QByteArray ch = file.read(8);
+        if (ch.size() < 8) {
+            break;
+        }
+        const uchar *cp = reinterpret_cast<const uchar *>(ch.constData());
+        const quint32 len = (quint32(cp[0]) << 24) | (quint32(cp[1]) << 16)
+                          | (quint32(cp[2]) << 8) | quint32(cp[3]);
+        const char *type = ch.constData() + 4;
+        if (std::memcmp(type, "IDAT", 4) == 0) {
+            break;
+        }
+        if (std::memcmp(type, "acTL", 4) == 0) {
+            facts.isApng = true;
+        } else if (std::memcmp(type, "iCCP", 4) == 0) {
+            facts.hasIcc = true;
+        } else if (std::memcmp(type, "tRNS", 4) == 0) {
+            facts.hasTrns = true;
+        } else if (std::memcmp(type, "IEND", 4) == 0) {
+            break;
+        }
+        pos += qint64(12) + qint64(len);   // len4+type4 + data + crc4
+    }
+    return facts;
+}
+
+bool tileEligible(const PngFacts &facts, bool sdrOnly)
+{
+    if (!facts.valid || facts.isApng || facts.interlaced) {
+        return false;
+    }
+    if (facts.bitDepth != 8) {
+        return false;   // 16bit 需另做取位，第一刀不接
+    }
+    // RGBA 头不等于有透明像素（PBRMAX 就是全 255 的 RGBA）；实际 alpha 由
+    // TileBuilder 首遍解码检测，出现 <255 时以 "alpha-present" 回落 #73 保透明。
+    if (facts.colorType != 0 && facts.colorType != 2 && facts.colorType != 6) {
+        return false;   // 调色板 / gray+alpha 留给后续
+    }
+    if (facts.hasTrns) {
+        return false;   // 单色透明会让 RGB 瓦片与源图不一致
+    }
+    if (sdrOnly && facts.hasIcc) {
+        return false;   // 瓦片层不做 ICC 转换
+    }
+    return true;
 }
 
 QSize probeSize(const QString &path)
@@ -268,20 +413,25 @@ bool wantsOverview(const QSize &src, const QSize &viewport)
     return true;   // 视口未知按大图处理
 }
 
-QImage readOverview(const QString &path, const QSize &maxSize, QString *errOut)
+QImage readOverview(const QString &path, const QSize &maxSize,
+                    QString *errOut, TileSink *sink, bool *hasAlphaOut)
 {
     if (errOut) {
         errOut->clear();
+    }
+    if (hasAlphaOut) {
+        *hasAlphaOut = false;
     }
 #ifdef HAS_LIBPNG
     if (!isPngPath(path)) {
         if (errOut) *errOut = QStringLiteral("not png");
         return QImage();
     }
-    return readPngOverview(path, maxSize, errOut);
+    return readPngOverview(path, maxSize, errOut, sink, hasAlphaOut);
 #else
     Q_UNUSED(path);
     Q_UNUSED(maxSize);
+    Q_UNUSED(sink);
     if (errOut) *errOut = QStringLiteral("libpng not compiled in");
     return QImage();
 #endif

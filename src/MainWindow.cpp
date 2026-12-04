@@ -29,6 +29,7 @@
 #include <QCursor>
 #include <QDateTime>
 #include <QDesktopServices>
+#include <QThread>
 #include <QDragEnterEvent>
 #include <QDragMoveEvent>
 #include <QDropEvent>
@@ -110,6 +111,10 @@
 #include "ImageCache.h"
 #include "ImageCanvas.h"
 #include "PyramidEngine.h"
+#include "RegionProvider.h"
+#include "TileBuilder.h"
+#include "TileStore.h"
+#include "TileStoreSource.h"
 #include "MenuCatalog.h"
 #include "PsdLoader.h"
 #include "SvgLoader.h"
@@ -186,6 +191,21 @@ inline qint64 processCpuTime100ns() { return -1; }
 
 namespace {
 constexpr int kTopChromeH = 76;      // 标题栏 28 + 命令栏 34 + 视觉留白（仅作面板/浮层定位）
+
+// 首建 PNG 的跨线程回投目标：生命周期独立于 MainWindow。窗口关闭/析构后，
+// Heavy 任务仍可能把 onOverview 投回来；这个永久 QObject 保证 invokeMethod
+// 的目标始终有效，GUI lambda 内再用 QPointer<MainWindow> + 代次判断是否继续。
+class PngBuildBridge : public QObject
+{
+public:
+    using QObject::QObject;
+};
+
+PngBuildBridge *pngBuildBridge()
+{
+    static PngBuildBridge *bridge = new PngBuildBridge;   // 进程级单例，故意不析构
+    return bridge;
+}
 
 // 验收探针落盘（只在 SOLEVIEW_ETC_PROBE / QUIKVIEW_ETC_PROBE 置位时写）：
 // 路径取 SOLEVIEW_B21_PROBE_DIR（回退 QUIKVIEW_B21_PROBE_DIR），未给时落 Temp/。
@@ -744,11 +764,27 @@ MainWindow::MainWindow(QWidget *parent, bool gpuCanvas)
             m_currentImage.text(QStringLiteral("soleview/sourceWidth")).toInt();
         const bool overviewOnScreen = overviewSrcW > 0 && m_currentImage.width() < overviewSrcW;
         if (z >= 0.95 && !m_zoomSaveGuard && m_cache
-            && (previewOnScreen || overviewOnScreen)) {
-            // 必须走 requestFullResolution：全览帧在主帧缓存里，普通 requestFull
-            // 会判定命中、把降采样图重发一遍（实测就是这样：decode-start 没发生，
-            // show-full 却多了一次）。
-            m_cache->requestFullResolution(m_currentPath, m_lastPreviewSize);
+            && (previewOnScreen || overviewOnScreen)
+            && !(m_pngCancel || m_pngBuilding)) {
+            // K3 §12/§6.3：首建在飞时整条 zoom 整图解门抑制；建完后由下面两层决定。
+            bool legacyZoomGate = true;
+            if (Config::instance().tileRetireLegacy()
+                && m_cache->isTileManaged(m_currentPath)) {
+                legacyZoomGate = false;   // 瓦片已接管 L0，旧升级不发火
+                if (!m_pngL0Complete && !m_tileL0FallbackDone) {
+                    // L0 缺失：每会话仅 1 次回退，打点说明（A7 不计红）。
+                    m_tileL0FallbackDone = true;
+                    PerfProbe::mark(PerfProbe::currentSeq(), "tile-l0-fallback",
+                                    "zoom>=95% once-per-session");
+                    legacyZoomGate = true;
+                }
+            }
+            if (legacyZoomGate) {
+                // 必须走 requestFullResolution：全览帧在主帧缓存里，普通 requestFull
+                // 会判定命中、把降采样图重发一遍（实测就是这样：decode-start 没发生，
+                // show-full 却多了一次）。
+                m_cache->requestFullResolution(m_currentPath, m_lastPreviewSize);
+            }
         }
         // 底岛缩放胶囊独立显示（与目录进度无关）：文案与下一步语义跟画布真实状态走。
         if (m_control) {
@@ -891,11 +927,21 @@ MainWindow::MainWindow(QWidget *parent, bool gpuCanvas)
                 }
             });
         }
+        // K5/A6′④：旧版本目录（tiles/v0|v2）在首帧之后延迟 1.5s 清一次，
+        // 后台车道执行；绝不放进 openImage 同步路径。
+        QTimer::singleShot(1500, this, []() {
+            DecodeService::instance().submit(DecodeService::Lane::Background, []() {
+                TileStore::sweepOldVersions();
+                TileStore::sweepLegacyOverview();   // #74 遗留 cache/overview，隔离根下操作
+            });
+        });
     });
 }
 
 MainWindow::~MainWindow()
 {
+    cancelBackgroundBuild();   // 兜底：析构路径同样让建层在带边界停下
+    DecodeService::instance().ledger().setTileEvictor(nullptr);
     // 硬规则：关窗必须停定时器 + 释放 reader（FrameNavigator 析构内 clear），
     // 否则退出后解码循环还在跑，CPU 不归零。
     stopAnimation();
@@ -4752,9 +4798,29 @@ void MainWindow::loadAsync(const QString &path, bool preempt)
     m_pyramid.reset();
     m_pyramidPath.clear();
     m_iccFallbackPath.clear();
+    // K3 T4：PNG 首建在飞若被切图打断，置取消令牌让 build() 在 256 行带边界停下。
+    if (m_pngCancel) {
+        m_pngCancel->store(true);
+        m_pngCancel.reset();
+    }
+    m_pngBuilding = false;
     // S1.5：顺序翻页（preempt=false）先只出视口档预览，不排全量；停手 260ms
     // 或切 100%/放大后由 showImage/zoomChanged 再请求全分辨率。显式跳转仍全量。
     const bool deferFull = !preempt && Config::instance().decodeViewportScaled();
+    // K3 T4 分派点（§6.1）：PNG 白名单 + 尺寸阈值，全部用现成 API。
+    // 任一条件不满足 → 落到 requestFull，与 dae7c95 逐字节一致。
+    const RegionProvider::PngFacts facts = RegionProvider::probeFacts(path);
+    const QSize factsSize(facts.w, facts.h);
+    if (!ArchiveStore::isEntryPath(path)
+        && Config::instance().tileStore()
+        && RegionProvider::supportsOverview(path)
+        && facts.valid
+        && RegionProvider::tileEligible(facts)
+        && RegionProvider::wantsOverview(factsSize, previewSize)
+        && !DecodeLimits::exceeds(factsSize)) {
+        openPngTiled(path, previewSize, preempt, deferFull, facts, probeToken);
+        return;
+    }
     // S3a：TIFF 的打开/目录扫描/首块试解不能压在 GUI 线程（UNC/OneDrive 会卡）。
     // 先提交后台探测，回调里再决定装瓦片引擎还是回普通解码。
     if (PyramidEngine::isTiffPath(path) && !ArchiveStore::isEntryPath(path)) {
@@ -4928,6 +4994,483 @@ void MainWindow::startPyramidLoad(const QString &path,
     watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::Heavy, [engine, seq]() {
         return engine->buildOverview(2048, seq);
     }));
+}
+
+bool MainWindow::tileManagedActive() const
+{
+    return m_pyramid && !m_pyramidPath.isEmpty() && m_pyramidPath == m_currentPath
+           && dynamic_cast<TileStoreSource *>(m_pyramid.get()) != nullptr;
+}
+
+// K3 T4：PNG 大图瓦片分派入口（§6.2 双状态机）。
+// token 与 path 双重校验：切图后所有迟到的 onOverview / finished 一律丢弃。
+void MainWindow::openPngTiled(const QString &path, const QSize &previewSize,
+                              bool preempt, bool deferFull,
+                              const RegionProvider::PngFacts &facts, quint64 token)
+{
+    Q_UNUSED(preempt);
+    Q_UNUSED(deferFull);
+    // 瓦片页绕过 requestFull：必须先作废旧图在飞预览/全量，否则旧图解码晚到会盖回。
+    m_cache->cancelPending();
+    m_pendingSpreadFirst.clear();
+    m_pendingSpreadSecond.clear();
+    m_previewOnlyPath.clear();
+    m_pyramidPath = path;   // pyramidActive() 依赖它，否则逻辑尺寸退回 overview 尺寸
+    m_loadFailed = false;
+    hideLoadStatus();
+    if (m_currentImage.isNull() && m_emptyState) {
+        m_emptyState->setStatus(tr("正在打开 %1 …").arg(QFileInfo(path).fileName()), false);
+        m_emptyState->update();
+    } else if (path != m_displayedPath) {
+        startLoadWaitTimer();
+    }
+
+    const QFileInfo fi(path);
+    TileStore::Key key;
+    key.canonicalPath = fi.canonicalFilePath();
+    key.sizeBytes = fi.size();
+    key.mtimeSec = fi.lastModified().toSecsSinceEpoch();
+    TileStore::Manifest manifest;
+    QElapsedTimer tileLoadClock;
+    tileLoadClock.start();
+    bool hit = TileStore::load(key, &manifest) && manifest.complete;
+    // 旧版本 RGB 瓦片缓存没有 alphaChecked：RGBA 图必须重验，绝不把不透明旧块当命中。
+    const bool staleAlphaHit = hit && facts.colorType == 6 && !manifest.alphaChecked;
+    if (staleAlphaHit) {
+        hit = false;
+    }
+    const qint64 hitLoadMs = tileLoadClock.elapsed();
+    const int seq = PerfProbe::currentSeq();
+    if (staleAlphaHit) {
+        PerfProbe::mark(seq, "tile-store-stale-alpha", "rebuild");
+    }
+    PerfProbe::mark(seq, "tile-open",
+                    QStringLiteral("%1x%2 hit=%3").arg(facts.w).arg(facts.h)
+                        .arg(hit ? 1 : 0).toUtf8().constData());
+
+    if (hit) {
+        // ② 二次打开：Heavy 读 overview.png（target ≤30ms），GUI 回投装源。
+        QElapsedTimer ovClock;
+        ovClock.start();
+        auto *watcher = new QFutureWatcher<QImage>(this);
+        connect(watcher, &QFutureWatcher<QImage>::finished, this,
+                [this, watcher, token, path, key, manifest, seq,
+                 hitLoadMs, ovClock]() {
+            watcher->deleteLater();
+            if (token != m_pyramidProbeToken || path != m_currentPath) {
+                return;   // 已切到别的图
+            }
+            const QImage overview = watcher->result();
+            if (overview.isNull()) {
+                PerfProbe::mark(seq, "tile-fallback", "overview-unreadable");
+                m_pyramidPath.clear();
+                m_cache->setTileManaged(path, false);
+                m_cache->requestFull(path, m_lastPreviewSize, true, false);
+                return;
+            }
+            // A9：tile-store-hit 移到 installPngTile 的 warm 回投之后打，
+            // 这样 detail 里的 warm_ms 是实测值（命中分支只传 load/ov）。
+            installPngTile(path, key, manifest, seq, /*warm=*/true,
+                           hitLoadMs, ovClock.elapsed());
+        });
+        watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::Heavy,
+            [key]() -> QImage {
+                TileStore::touch(key);   // 命中刷新 LRU lastUsed，后台车道不挡 A9
+                QImageReader reader(TileStore::storeDir(key)
+                                    + QStringLiteral("/overview.png"));
+                return reader.canRead() ? reader.read() : QImage();
+            }));
+        return;
+    }
+
+    // ① 首开：异步建层，overview 一解出就上屏（不等落盘），建完再装源。
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    m_pngCancel = cancel;
+    m_pngBuilding = true;
+    auto errPtr = std::make_shared<QString>();
+    // 在 GUI 线程创建回投桥，保证 invokeMethod 投到 GUI 事件循环而不是 Heavy 线程。
+    PngBuildBridge *bridge = pngBuildBridge();
+    auto *watcher = new QFutureWatcher<bool>(this);
+    connect(watcher, &QFutureWatcher<bool>::finished, this,
+            [this, watcher, token, path, key, seq, errPtr, cancel]() {
+        watcher->deleteLater();
+        if (m_closing || token != m_pyramidProbeToken || path != m_currentPath) {
+            return;
+        }
+        m_pngBuilding = false;
+        m_pngCancel.reset();
+        if (!watcher->result()) {
+            if (*errPtr == QLatin1String("cancelled")) {
+                return;   // 切图作废：不发错误页
+            }
+            if (*errPtr == QLatin1String("busy")) {
+                PerfProbe::mark(seq, "tile-build", "busy-poll");
+                // 300ms 轮询 manifest，上限 20s（覆盖 10.4s 建层 + 余量）。
+                auto *timer = new QTimer(this);
+                auto elapsed = std::make_shared<int>(0);
+                connect(timer, &QTimer::timeout, this,
+                        [this, timer, elapsed, token, path, key, seq]() {
+                    *elapsed += 300;
+                    if (m_closing || token != m_pyramidProbeToken || path != m_currentPath) {
+                        timer->stop();
+                        timer->deleteLater();
+                        return;
+                    }
+                    TileStore::Manifest polled;
+                    const bool ready = TileStore::load(key, &polled) && polled.complete;
+                    if (ready || *elapsed >= 20000) {
+                        timer->stop();
+                        timer->deleteLater();
+                        if (ready) {
+                            installPngTile(path, key, polled, seq, /*warm=*/true);
+                        } else {
+                            PerfProbe::mark(seq, "tile-build", "busy-timeout");
+                            m_pyramidPath.clear();
+                            m_cache->requestFull(path, m_lastPreviewSize, true, false);
+                        }
+                    }
+                });
+                timer->start(300);
+                return;
+            }
+            PerfProbe::mark(seq, "tile-fallback", errPtr->toUtf8().constData());
+            m_pyramidPath.clear();
+            m_cache->setTileManaged(path, false);
+            m_cache->requestFull(path, m_lastPreviewSize, true, false);
+            return;
+        }
+        TileStore::Manifest built;
+        if (!TileStore::load(key, &built) || !built.complete) {
+            PerfProbe::mark(seq, "tile-fallback", "manifest-missing");
+            m_pyramidPath.clear();
+            m_cache->requestFull(path, m_lastPreviewSize, true, false);
+            return;
+        }
+        installPngTile(path, key, built, seq, /*warm=*/true);
+    });
+    watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::Heavy,
+        [bridge, path, token, cancel, errPtr, guard = QPointer<MainWindow>(this)]() -> bool {
+            // onOverview 运行在 Heavy 车道：只做 queued 回投，禁止触碰 QWidget。
+            return TileBuilder::build(path, cancel.get(), errPtr.get(),
+                [bridge, guard, path, token](const QImage &overview) {
+            QMetaObject::invokeMethod(bridge, [guard, path, token, overview]() {
+                if (guard.isNull() || guard->m_closing) {
+                    return;   // 窗口已关闭/析构：晚到首屏直接丢弃
+                }
+                if (token != guard->m_pyramidProbeToken || path != guard->m_currentPath) {
+                    return;   // 首屏在飞期间已切图
+                }
+                guard->m_canvas->setTileRequestsEnabled(false);
+                guard->m_cache->setTileManaged(path, false);   // overview 帧不是瓦片源
+                guard->showImage(overview, path, /*preview=*/false);
+            }, Qt::QueuedConnection);
+        });
+    }));
+}
+
+// A9：只预测倍率，不改画布。与 showImage(..., fitAfter=true) 的适配分支同口径：
+// 锁缩放/保存的视口状态/首次 100% 优先，再按 m_zoomMode（原始/适合宽度/适合窗口）。
+// HDR 原地换帧、全分辨率升级、无边框查看不出现在 PNG 瓦片首次装源路径，回退当前
+// 倍率兜底（不会比用旧图场景坐标更差）。
+qreal MainWindow::projectedTileZoom(const QString &path, const QSize &sourceSize) const
+{
+    if (!m_canvas || sourceSize.isEmpty() || m_canvas->effectiveZoom() <= 0.0) {
+        return -1.0;
+    }
+    const QSize vp = m_canvas->viewportSize();
+    if (vp.isEmpty()) {
+        return -1.0;
+    }
+    const qreal fitWindow = qMin(qreal(vp.width()) / qreal(sourceSize.width()),
+                                 qreal(vp.height()) / qreal(sourceSize.height()));
+    // fitToWindowGeom 的「拉伸小图像」上限：默认关时小于窗口的图保持 100%。
+    const qreal fitCapped = m_canvas->stretchSmall() ? fitWindow
+                                                     : qMin<qreal>(1.0, fitWindow);
+    const qreal fitWidth = qMax(1.0, qreal(vp.width())) / qreal(sourceSize.width());
+
+    if ((m_hdrRefreshPath == path && m_displayedPath == path)
+        || m_pendingPixelUpgrade || m_pictureBorderless.has_value()) {
+        return m_canvas->effectiveZoom();
+    }
+    if (m_zoomLocked && !m_firstImage) {
+        return m_canvas->effectiveZoom();   // showImage 沿用上一张倍率
+    }
+    QString savedState;
+    if (Config::instance().saveZoomState() && !m_zoomLocked) {
+        savedState = Config::instance().savedViewState(path);
+    }
+    if (savedState == QLatin1String("width")) {
+        return fitWidth;
+    }
+    if (savedState == QLatin1String("fit")) {
+        return fitCapped;
+    }
+    if (!savedState.isEmpty() && savedState.toDouble() > 0.0) {
+        return savedState.toDouble();
+    }
+    if (m_firstImage && Config::instance().defaultZoom() == QLatin1String("actual")) {
+        return 1.0;
+    }
+    switch (m_zoomMode) {
+    case 0:  return 1.0;        // 100%
+    case 2:  return fitWidth;   // 适合宽度
+    case 1:
+    default: return fitCapped;  // 适合窗口
+    }
+}
+
+// 命中/首建成功统一装源：overview 垫底 → 切源保视口 → 视口块预热。
+void MainWindow::installPngTile(const QString &path, const TileStore::Key &key,
+                                const TileStore::Manifest &manifest, int seq, bool warm,
+                                qint64 storeLoadMs, qint64 overviewMs)
+{
+    QImage overview;
+    QImageReader reader(TileStore::storeDir(key) + QStringLiteral("/overview.png"));
+    if (reader.canRead()) {
+        overview = reader.read();
+    }
+    if (overview.isNull()) {
+        // overview 缺失/损坏：现场补一帧（Heavy）；仍失败回落整图。
+        PerfProbe::mark(seq, "tile-fallback", "overview-unreadable");
+        m_pyramidPath.clear();
+        m_cache->setTileManaged(path, false);
+        m_cache->requestFull(path, m_lastPreviewSize, true, false);
+        return;
+    }
+    scheduleTileStoreMaintenance();   // A11：二次打开命中 / 首建完成后 2s 延迟 prune
+    const QSize sourceSize = manifest.source;
+    auto src = std::make_shared<TileStoreSource>(key, manifest, overview, seq);
+    m_pyramid = src;
+    m_pyramidPath = path;
+    // K5：瓦片优先淘汰器，复用 ImageCache 的同款线程口径（跨线程投递，不 Blocking）。
+    DecodeService::instance().ledger().setTileEvictor(
+        [guard = QPointer<MainWindow>(this)](qint64 needBytes) -> qint64 {
+        if (guard.isNull()) {
+            return 0;
+        }
+        if (QThread::currentThread() == guard->thread()) {
+            return guard->evictTiles(needBytes);
+        }
+        QMetaObject::invokeMethod(guard, [guard, needBytes]() {
+            if (!guard.isNull()) {
+                guard->evictTiles(needBytes);
+            }
+        }, Qt::QueuedConnection);
+        return 0;
+    });
+    // A8：瓦片读失败只在状态栏提示，绝不发 loadFailed / 清画面
+    // （TiledImageItem::paint 的总览垫底仍在，失败块处不是空白）。
+    connect(src.get(), &ITileSource::tileFailed, this, [this](int, int, int) {
+        showLoadStatus(tr("部分瓦片读取失败"), /*error=*/true);
+    });
+    // A10②：连续坏块达到阈值后，后台按「键 + 建层时间」精确失效这一代缓存。
+    // 失效提交点是持久墓碑，删目录失败/锁占用也不再命中带毒 manifest；
+    // 墓碑写入失败才做有界重试（最多 3 次），确认成功后本源才停止读盘。
+    connect(src.get(), &TileStoreSource::generationCorrupted, this,
+            [this, seq, weak = std::weak_ptr<TileStoreSource>(src)](
+                const QString &canonicalPath, qint64 sizeBytes,
+                qint64 mtimeSec, qint64 builtAt) {
+        TileStore::Key badKey;
+        badKey.canonicalPath = canonicalPath;
+        badKey.sizeBytes = sizeBytes;
+        badKey.mtimeSec = mtimeSec;
+        const QByteArray detail = QStringLiteral("builtAt=%1").arg(builtAt).toUtf8();
+        PerfProbe::mark(seq, "tile-invalidate", detail.constData());
+        QPointer<MainWindow> guard(this);
+        auto attempts = std::make_shared<int>(0);
+        auto runAttempt = std::make_shared<std::function<void()>>();
+        *runAttempt = [guard, seq, weak, badKey, builtAt, detail, attempts, runAttempt]() {
+            ++*attempts;
+            DecodeService::instance().submit(DecodeService::Lane::Background,
+                [guard, seq, weak, badKey, builtAt, detail, attempts, runAttempt]() {
+                const bool ok = TileStore::invalidateGeneration(badKey, builtAt);
+                QMetaObject::invokeMethod(guard.data(),
+                    [guard, seq, weak, ok, detail, attempts, runAttempt]() {
+                    if (guard.isNull()) {
+                        return;
+                    }
+                    if (ok) {
+                        if (auto s = weak.lock()) {
+                            s->confirmGenerationInvalidated();
+                        }
+                        PerfProbe::mark(seq, "tile-invalidate-done", detail.constData());
+                        return;
+                    }
+                    if (*attempts < 3) {
+                        PerfProbe::mark(seq, "tile-invalidate-retry",
+                                        QByteArray::number(*attempts).constData());
+                        QTimer::singleShot(*attempts == 1 ? 500 : 1500, guard,
+                                           [runAttempt]() { (*runAttempt)(); });
+                    } else {
+                        PerfProbe::mark(seq, "tile-invalidate-failed", detail.constData());
+                    }
+                }, Qt::QueuedConnection);
+            });
+        };
+        (*runAttempt)();
+    });
+    m_pngL0Complete = manifest.l0Complete;
+    m_cache->setTileManaged(path, true);
+
+    // K3 §12.2：装源前检测首建窗口内用户是否已手动缩放/平移。
+    // A9：arm 必须在 showImage 之前；warm 期间画布内容不变，所以提前到派 warm
+    // 之前调一次，两条路径共用同一个 adjusted，不再各自调用。
+    const bool adjusted = m_canvas->armViewportRestoreIfAdjusted();
+    const quint64 token = m_pyramidProbeToken;
+
+    // A9 one-shot 门：warm 未回投（且未超时）前绝不 setPendingTiled/showImage，
+    // 保证首帧 paint 就带视口块；切图/换图作废时什么都不做，也不覆盖新 m_pyramid。
+    struct WarmGate {
+        bool shown = false;
+        QTimer *timer = nullptr;
+    };
+    auto gate = std::make_shared<WarmGate>();
+    const auto stillValid = [this, token, path, src]() {
+        return token == m_pyramidProbeToken && path == m_currentPath
+               && m_pyramid.get() == src.get();
+    };
+    const auto commit = [this, src, overview, path, sourceSize, adjusted,
+                         gate, stillValid]() {
+        if (gate->shown || !stillValid()) {
+            return;
+        }
+        gate->shown = true;
+        if (gate->timer) {
+            gate->timer->stop();
+            gate->timer->deleteLater();
+            gate->timer = nullptr;
+        }
+        m_canvas->setPendingTiled(src, sourceSize);
+        showImage(overview, path, /*preview=*/false, /*fitAfter=*/!adjusted);
+        updateInfoOverlay();
+    };
+    // 命中分支传 load/ov；detail 固定五字段，warm_ms 由回投时的实测值补齐。
+    const auto markStoreHit = [this, seq, manifest, storeLoadMs, overviewMs](qint64 warmMs) {
+        if (overviewMs < 0) {
+            return;   // 首建成功/轮询命中：今天就不打 tile-store-hit
+        }
+        PerfProbe::mark(seq, "tile-store-hit",
+                        QStringLiteral("levels=%1 l0=%2 load_ms=%3 ov_ms=%4 warm_ms=%5")
+                            .arg(manifest.levels.size())
+                            .arg(manifest.l0Complete ? 1 : 0)
+                            .arg(storeLoadMs).arg(overviewMs).arg(warmMs)
+                            .toUtf8().constData());
+    };
+
+    if (!warm || !src || src->info().levels.isEmpty()) {
+        // 今天没有 warm=false 的调用方；保留同步上屏口径，避免将来误用成空白。
+        markStoreHit(/*warmMs=*/-1);
+        commit();
+        return;
+    }
+
+    // A9：showImage 落定后才会真正上屏（installTiled 重置 transform 再 fit/restore，
+    // showImage 再按 savedState/适配模式设倍率）。warm 先于 showImage，不能用当前
+    // 画布（上一张图、另一套场景坐标）的 visibleSceneRect/effectiveZoom 算层与块。
+    // 按目标倍率 + 目标中心在新图场景坐标（= 原图像素坐标）投影可视矩形。
+    qreal targetZoom = -1.0;
+    QPointF centerNorm(0.5, 0.5);
+    if (adjusted) {
+        // installTiled 走 restoreViewport：用同一换算公式还原倍率与视口中心。
+        const ImageCanvas::ViewportSnapshot snap = m_canvas->pendingRestoreViewport();
+        targetZoom = ImageCanvas::visualScaleAfterRestore(
+            snap.scale, snap.oldGeomWidth, sourceSize.width(), m_canvas->effectiveZoom());
+        if (snap.centerNorm.x() >= 0.0 && snap.centerNorm.y() >= 0.0) {
+            centerNorm = snap.centerNorm;
+        }
+    } else {
+        targetZoom = projectedTileZoom(path, sourceSize);
+    }
+    if (targetZoom <= 0.0) {
+        // 视口还没尺寸/倍率异常：退到当前倍率，至少不除零、不空 warm。
+        targetZoom = m_canvas->effectiveZoom() > 0.0 ? m_canvas->effectiveZoom() : 1.0;
+    }
+    const QSize vp = m_canvas->viewportSize();
+    const qreal vw = qreal(vp.width()) / targetZoom;
+    const qreal vh = qreal(vp.height()) / targetZoom;
+    const QPointF c(centerNorm.x() * sourceSize.width(),
+                    centerNorm.y() * sourceSize.height());
+    const QRectF exposed(c.x() - vw / 2.0, c.y() - vh / 2.0, vw, vh);
+    const int level = PyramidMath::chooseLevel(src->info().levels,
+                                               sourceSize.width(), targetZoom);
+    const PyramidLevel &lv = src->info().levels.at(level);
+    const PyramidMath::TileSpan span =
+        PyramidMath::visibleTileSpan(lv, exposed, sourceSize);
+
+    auto warmClock = std::make_shared<QElapsedTimer>();
+    warmClock->start();
+
+    // 250ms 兜底：按实测 warm_ms 打 tile-warm-timeout，立即按今天的方式上屏
+    // （overview 垫底 + 后台补块）。warm 继续在 Heavy 跑，不取消、不重试。
+    gate->timer = new QTimer(this);
+    gate->timer->setSingleShot(true);
+    connect(gate->timer, &QTimer::timeout, this,
+            [this, gate, warmClock, seq, stillValid, commit, markStoreHit]() {
+        // 兜底先到：仍按实测 warm_ms 补齐 tile-store-hit 的 detail 五字段。
+        // gate->shown 防御已 onScreen 的极快回投（timeout 事件可能已排队）。
+        if (gate->shown || !stillValid()) {
+            return;   // 已上屏/已切图：不打点、不上屏
+        }
+        const qint64 warmMs = warmClock->elapsed();
+        PerfProbe::mark(seq, "tile-warm-timeout",
+                        QStringLiteral("warm_ms=%1").arg(warmMs)
+                            .toUtf8().constData());
+        markStoreHit(warmMs);
+        commit();
+    });
+
+    auto *watcher = new QFutureWatcher<void>(this);
+    connect(watcher, &QFutureWatcher<void>::finished, this,
+            [this, watcher, gate, warmClock, seq, stillValid, commit, markStoreHit]() {
+        watcher->deleteLater();
+        // 超时已上屏 / 已切图：不再打点、不再上屏，更不许覆盖新 m_pyramid。
+        if (gate->shown || !stillValid()) {
+            return;
+        }
+        const qint64 warmMs = warmClock->elapsed();
+        if (watcher->isCanceled() || warmMs > 250) {
+            PerfProbe::mark(seq, "tile-warm-timeout",
+                            QStringLiteral("warm_ms=%1").arg(warmMs)
+                                .toUtf8().constData());
+            markStoreHit(warmMs);   // 回投也超时：同样补齐 hit 打点
+            commit();
+            return;
+        }
+        markStoreHit(warmMs);
+        commit();
+    });
+    gate->timer->start(250);   // 先武装兜底再派活，避免极快回投漏判
+    watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::Heavy,
+        [src, level, span]() { src->warmViewport(level, span, src); }));
+}
+
+qint64 MainWindow::evictTiles(qint64 needBytes)
+{
+    return m_pyramid ? m_pyramid->trimTileCache(needBytes) : 0;
+}
+
+void MainWindow::scheduleTileStoreMaintenance()
+{
+    // A11：遍历 rootDir 的 pruneTo 只在后台车道做，绝不阻塞打开/读块路径。
+    // Boxed lambda 让「打开完成 2s」与「建层完成 2s」共用同一个防抖定时器，
+    // 2s 内的多次触发只合并成一次 prune；周期定时器保证空闲期也会回收。
+    const auto pruneInBackground = []() {
+        DecodeService::instance().submit(DecodeService::Lane::Background, []() {
+            TileStore::pruneTo(TileStore::kTileStoreCapBytes);
+        });
+    };
+    if (!m_tilePruneTimer) {
+        m_tilePruneTimer = new QTimer(this);
+        m_tilePruneTimer->setSingleShot(true);
+        connect(m_tilePruneTimer, &QTimer::timeout, this, pruneInBackground);
+    }
+    m_tilePruneTimer->start(2000);   // 重复 start 即重置计时，天然合并
+
+    if (!m_tilePeriodicPruneTimer) {
+        m_tilePeriodicPruneTimer = new QTimer(this);
+        connect(m_tilePeriodicPruneTimer, &QTimer::timeout, this, pruneInBackground);
+        m_tilePeriodicPruneTimer->start(10 * 60 * 1000);
+    }
 }
 
 void MainWindow::preloadNeighbors()
@@ -5353,6 +5896,9 @@ void MainWindow::onFullReady(const QString &path, const QImage &image, bool prev
                             && m_lastShownPixelSize != image.size();
     showImage(image, path, preview);
     m_pendingPixelUpgrade = false;
+    if (!preview) {
+        scheduleTileStoreMaintenance();   // A11：打开完成后 2s 延迟 prune
+    }
 }
 
 // 拖动滑杆的跟手预览：只换画布、标题、缩放基准，让「经过的每一张」都有一帧；
@@ -5637,7 +6183,8 @@ void MainWindow::positionLoadStatus()
     }
 }
 
-void MainWindow::showImage(const QImage &image, const QString &path, bool preview)
+void MainWindow::showImage(const QImage &image, const QString &path, bool preview,
+                           bool fitAfter)
 {
     // Issue #56：SVG 的「100%」= intrinsic size，不是按视口栅格化后的位图尺寸。
     // intrinsic size 由 SvgLoader 随 QImage 元数据带出来（缓存命中也不丢）。
@@ -5828,7 +6375,10 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
     // 保存缩放状态（键 "config/view/save_zoom_state"）：开关开着且该路径有记录时，
     // 按记录恢复（fit / width / 具体比例）；没有记录才回落到 default_zoom。
     // 锁定缩放优先级更高——它的语义就是「翻页一律沿用上一张比例」。
+    // K3 §12.2：fitAfter=false 表示 installTiled 已恢复用户手动视口，
+    // 这段适配必须整段跳过，否则会被重新 fit 覆盖。
     QString savedState;
+    if (fitAfter) {
     if (!hdrRefresh && Config::instance().saveZoomState() && !m_zoomLocked) {
         savedState = Config::instance().savedViewState(path);
     }
@@ -5866,6 +6416,7 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
         // 单图与双页拼图走同一条适配：只看 m_zoomMode（0 原始 / 1 窗口 / 2 宽度）
         applyCurrentZoom();
     }
+    }   // if (fitAfter)
     // 每次装图后把勾选态/图标对齐（首图、默认 actual、双页拼图都覆盖到）
     syncViewModeActions();
     // #73：记下这次上屏的位图像素尺寸，供「全览→全分辨率」替换时换算缩放。
@@ -5892,7 +6443,9 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
     m_topBar->setTitle(ArchiveStore::displayName(path));
     // D1-2(b)：帧导航（多帧探测/整套帧解码）移出 GUI 线程，后台备好再换入。
     // S3a 巨图不做帧扫描：避免 QImageReader 在超大 TIFF 上另开一条整图/多帧路径。
-    if (!pyramidActive()) {
+    // K3 T4：首建在飞时也不开帧探测——否则会和 TileBuilder 的 readOverview
+    // 并发读同一个 PNG（实测崩溃），瓦片页本身也没有帧导航语义。
+    if (!pyramidActive() && !m_pngBuilding) {
         openFramesAsync(path);
     }
     // 动图打开即自动播放（P0：仅 GIF）；换到静态图 / 多页 TIFF / 双页模式则停。
@@ -5912,6 +6465,10 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
     m_zoomSaveGuard = false;
     // #67：本图阶段耗时 + 资源占用落到性能页（HUD 关着也只存快照，不额外画）。
     perfFinishLoad();
+    // K3 §12.2：首屏装完写视口基线（仅用于 PNG 首建切源的用户手动调整检测）。
+    if (m_canvas) {
+        m_canvas->noteFitBaseline();
+    }
 }
 
 // 360° 全景识别（派单 2026-11-20「识别结果与入口」）：只扫 JPEG 头部 XMP，
@@ -6628,6 +7185,24 @@ void MainWindow::runSmokeCommand(const QString &cmd)
     else if (c.startsWith(QLatin1String("zoomset:"))) {
         if (m_canvas) {
             m_canvas->setZoom(c.mid(8).trimmed().toDouble());
+        }
+    }
+    // K3 §12.2 视口取证（只读钩子 + 模拟手动平移，仅 --smoke 路径，不进产品行为）。
+    else if (c.startsWith(QLatin1String("viewstate:"))) {
+        const QString out = c.mid(10).trimmed();
+        if (!out.isEmpty() && m_canvas) {
+            QFile f(out);
+            if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+                QTextStream ts(&f);
+                ts << m_canvas->viewStateDump();
+            }
+        }
+    }
+    else if (c.startsWith(QLatin1String("panby:"))) {
+        // 用冒号分隔：--smoke 本身按逗号拆命令，逗号会把一条 panby 拆成两条。
+        const QStringList a = c.mid(6).split(QLatin1Char(':'));
+        if (a.size() == 2 && m_canvas) {
+            m_canvas->smokePanBy(a.at(0).toInt(), a.at(1).toInt());
         }
     }
     else if (c.startsWith(QLatin1String("svgwheelburst:"))
@@ -7811,6 +8386,20 @@ void MainWindow::runSmokeCommand(const QString &cmd)
     // settingsctx:<leaf> —— 上下文菜单页开关联动探针：打开设置、切到上下文
     // 菜单页、点击 ctxmenu.<leaf> 开关（与真实点击同一条 writeValues 写盘
     // 链路）。资源管理器右键验收用它驱动设置页开关。
+    // #25 K5 验收：按生产拨动链路把 tile_store 设为 0/1，验证即时写盘 + 下次打开生效。
+    else if (c.startsWith(QLatin1String("tilestoretoggle:"))) {
+        auto *dlg = new SettingsDialog(this);
+        dlg->setAttribute(Qt::WA_DeleteOnClose);
+        dlg->show();
+        dlg->probeTileStoreToggle(c.mid(16).trimmed() != QLatin1String("0"));
+    }
+    // #25 K5 验收：点击设置页「清除」，2.2s 后把占用文案写入探针文件。
+    else if (c.startsWith(QLatin1String("tilestoreclear:"))) {
+        auto *dlg = new SettingsDialog(this);
+        dlg->setAttribute(Qt::WA_DeleteOnClose);
+        dlg->show();
+        dlg->probeTileStoreClear(c.mid(15));
+    }
     else if (c.startsWith(QLatin1String("settingsctx:"))) {
         auto *dlg = new SettingsDialog(this);
         dlg->setAttribute(Qt::WA_DeleteOnClose);
@@ -13304,6 +13893,12 @@ bool MainWindow::applyLiveSetting(const QString &key, const QVariant &value, QSt
         return true;
     }
 
+    if (key == QLatin1String("imageproc/tile_store")) {
+        // K5：开关只决定「下一次打开」是否走瓦片路径；当前画面与在飞建层不动，
+        // 不即时重排画布。返回 true 让设置页按既有即时项流程立刻写盘。
+        return true;
+    }
+
     if (key == QLatin1String("imageproc/align_top_when_large")) {
         // #23：大图从顶部显示。切到关＝大图当场回到垂直居中，切到开＝当场滚到顶；
         // 图不高于视口时两态没有可观察差异（属预期）。
@@ -13526,6 +14121,16 @@ bool MainWindow::grabCanvasTo(const QString &path) const
 // 应用就结束，确认框里的「继续编辑」形同虚设。这里先把退出决定交给设置
 // 窗口自己的三选一：选完窗口仍可见（继续编辑，或保存被冲突/写盘失败拦下）
 // 就作废本次关闭，主窗口与草稿都保留。
+void MainWindow::cancelBackgroundBuild()
+{
+    m_closing = true;
+    if (m_pngCancel) {
+        m_pngCancel->store(true);
+        m_pngCancel.reset();
+    }
+    m_pngBuilding = false;
+}
+
 void MainWindow::closeEvent(QCloseEvent *event)
 {
     if (m_settingsDlg && m_settingsDlg->isVisible()) {
@@ -13535,6 +14140,11 @@ void MainWindow::closeEvent(QCloseEvent *event)
             return;
         }
     }
+    // P1：关闭路径只置取消令牌，不等待 Heavy（build 在下一 256 行带边界自行退出）。
+    // 晚到回投由 m_closing + QPointer 丢弃，窗口销毁后不会再有裸 this 目标。
+    PerfProbe::mark(PerfProbe::currentSeq(), "png-close-cancel",
+                    m_pngBuilding ? "building=1" : "building=0");
+    cancelBackgroundBuild();
     // 关闭时落盘窗口几何（窗口几何持久化单）：最大化态记 true，但 x/y/w/h
     // 一律取 normalGeometry() 的还原态，恢复时才能「先摆普通态再最大化」。
     // 设置窗仍可见而本次关闭被作废时上面已 return，不会误记。

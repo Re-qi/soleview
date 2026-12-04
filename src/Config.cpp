@@ -778,6 +778,31 @@ bool Config::cacheNextImage() const
     return m_settings.value(QStringLiteral("config/imageproc/cache_image"), true).toBool();
 }
 
+bool Config::tileStore() const
+{
+    // K5：持久开关默认开（imageproc/tile_store），SOLEVIEW_TILE_STORE=0 过程级覆盖。
+    // 关掉只影响下一次分派：已在屏的瓦片源不动，PNG 回落 #73 整图路径。
+    const QByteArray v = qgetenv("SOLEVIEW_TILE_STORE");
+    if (!v.isEmpty()) {
+        return v != "0";
+    }
+    return m_settings.value(QStringLiteral("config/imageproc/tile_store"), true).toBool();
+}
+
+bool Config::tileRetireLegacy() const
+{
+    // K3 T5 默认 true：瓦片接管路径不再走旧整图解升级（#73 代码完整保留，
+    // 只是被显式门挡住）。env 可覆盖：显式 0 关闭，显式 1 打开，未设置走默认。
+    const QByteArray v = qgetenv("SOLEVIEW_TILE_RETIRE_LEGACY");
+    if (v == "0") {
+        return false;
+    }
+    if (v == "1") {
+        return true;
+    }
+    return true;   // T5：撤旧默认生效
+}
+
 bool Config::alignTopWhenLarge() const
 {
     return m_settings.value(QStringLiteral("config/imageproc/align_top_when_large"), true).toBool();

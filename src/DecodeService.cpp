@@ -102,10 +102,15 @@ DecodeService::DecodeService(QObject *parent)
     connect(&m_idleTimer, &QTimer::timeout, this, &DecodeService::onIdleTimeout);
 }
 
-DecodeService::~DecodeService()
+void DecodeService::shutdown()
 {
     m_idleTimer.stop();
-    m_pool.waitForDone();
+    m_pool.waitForDone();   // close 已取消首建；最多等当前 256 行带写完
+}
+
+DecodeService::~DecodeService()
+{
+    shutdown();
 }
 
 bool DecodeService::tryAcquire(Lane lane)

@@ -11,6 +11,10 @@
 //     的 ANSI fopen 限制，也不依赖 qtiff 插件的单层 QImageReader 限制。
 //   * 不解 EXIF 方向、不做 ICC / HDR：瓦片是原始存储方向像素，显示层只做
 //     视口命中的轻量缩放；S3a 的职责是「能看、能对细节」，不是最终成像链路。
+//
+// K3 T1：共享金字塔类型（PyramidLevel/Info/Math/TileCache）已迁入 ITileSource.h，
+// 本文件反向 include 它；本类改为 ITileSource 的 TIFF 适配器实现，override 五个
+// 接口方法，方法体零改。
 
 #include <QByteArray>
 #include <QHash>
@@ -29,173 +33,14 @@
 #include <memory>
 
 #include "DecodeLimits.h"
+#include "ITileSource.h"
 
 class QFile;
 struct tiff;
 typedef struct tiff TIFF;
 
-// 一层金字塔：level 0 为全分辨率，数字越大越粗。
-struct PyramidLevel
-{
-    int width = 0;
-    int height = 0;
-    int tileW = 0;
-    int tileH = 0;
-    quint64 dirOffset = 0;   // TIFF directory / SubIFD 偏移
-    bool hasIcc = false;     // 该目录是否带 ICC profile
-};
-
-struct PyramidInfo
-{
-    bool valid = false;
-    bool tiled = false;         // level 0 是否原生分块
-    bool hasReduced = false;    // 是否存在缩略层
-    bool multiPage = false;     // 顶层是否有多个同尺寸「完整页」（多页 TIFF，不接管）
-    bool hasIcc = false;        // 带 ICC 的 TIFF 暂不接管瓦片路径
-    int width = 0;
-    int height = 0;
-    int tileW = 0;
-    int tileH = 0;
-    QVector<PyramidLevel> levels;   // 按面积降序；levels[0] 为全分辨率
-    QString error;
-
-    QSize size() const { return QSize(width, height); }
-};
-
-namespace PyramidMath {
-
-inline constexpr quint64 kMinPixels = 64000000ULL;
-
-// 选「每个层像素最接近 1 个屏幕像素」的一层：100% 必用 L0。
-inline int chooseLevel(const QVector<PyramidLevel> &levels, int sourceWidth, qreal viewScale)
-{
-    if (levels.isEmpty() || sourceWidth <= 0 || viewScale <= 0.0) {
-        return 0;
-    }
-    int chosen = 0;
-    qreal bestScore = std::numeric_limits<qreal>::max();
-    for (int i = 0; i < levels.size(); ++i) {
-        const qreal ratio = viewScale * qreal(sourceWidth) / qreal(levels.at(i).width);
-        if (ratio <= 0.0) {
-            continue;
-        }
-        const qreal score = std::abs(std::log2(ratio));
-        if (score < bestScore - 1e-6) {
-            bestScore = score;
-            chosen = i;
-        }
-    }
-    return chosen;
-}
-
-struct TileSpan
-{
-    int tx0 = 0;
-    int ty0 = 0;
-    int tx1 = -1;
-    int ty1 = -1;
-};
-
-// 视口（原图像素坐标）命中的瓦片行列；边界瓦片必须包含，且不越界。
-inline TileSpan visibleTileSpan(const PyramidLevel &level, const QRectF &exposed,
-                                const QSize &sourceSize)
-{
-    TileSpan span;
-    if (level.width <= 0 || level.height <= 0 || level.tileW <= 0 || level.tileH <= 0
-        || sourceSize.isEmpty() || exposed.isEmpty()) {
-        return span;
-    }
-    const qreal sx = qreal(sourceSize.width()) / qreal(level.width);
-    const qreal sy = qreal(sourceSize.height()) / qreal(level.height);
-    const QRectF levelRect(exposed.left() / sx, exposed.top() / sy,
-                           exposed.width() / sx, exposed.height() / sy);
-    const int tilesX = (level.width + level.tileW - 1) / level.tileW;
-    const int tilesY = (level.height + level.tileH - 1) / level.tileH;
-    span.tx0 = qBound(0, int(std::floor(levelRect.left() / level.tileW)), tilesX - 1);
-    span.ty0 = qBound(0, int(std::floor(levelRect.top() / level.tileH)), tilesY - 1);
-    span.tx1 = qBound(span.tx0, int(std::floor(levelRect.right() / level.tileW)), tilesX - 1);
-    span.ty1 = qBound(span.ty0, int(std::floor(levelRect.bottom() / level.tileH)), tilesY - 1);
-    return span;
-}
-
-inline bool isEligibleInfo(const PyramidInfo &info, bool sampleOk, bool ignoreIcc = false)
-{
-    if (!info.valid || !info.tiled || info.levels.isEmpty() || !sampleOk
-        || info.multiPage || (!ignoreIcc && info.hasIcc)) {
-        return false;
-    }
-    const quint64 pixels = quint64(info.width) * quint64(info.height);
-    return DecodeLimits::exceeds(info.size()) || pixels >= kMinPixels;
-}
-
-// 总览目标尺寸：宽高同时受限，且绝不放大。
-inline QSize overviewTargetSize(const QSize &source, int maxDim)
-{
-    if (!source.isValid() || source.isEmpty() || maxDim <= 0) {
-        return QSize();
-    }
-    QSize out = source;
-    if (out.width() > maxDim || out.height() > maxDim) {
-        out.scale(maxDim, maxDim, Qt::KeepAspectRatio);
-    }
-    return QSize(qMax(1, out.width()), qMax(1, out.height()));
-}
-
-} // namespace PyramidMath
-
-// GUI 线程使用的瓦片 LRU；抽成纯类便于单测，不依赖 libtiff。
-class PyramidTileCache
-{
-public:
-    void insert(quint64 key, const QImage &image, qint64 limit)
-    {
-        if (image.isNull() || m_cache.contains(key)) {
-            return;
-        }
-        m_cache.insert(key, image);
-        m_lru.append(key);
-        m_bytes += qint64(image.sizeInBytes());
-        while (m_bytes > limit && !m_lru.isEmpty()) {
-            const quint64 old = m_lru.takeFirst();
-            const auto it = m_cache.find(old);
-            if (it == m_cache.end()) {
-                continue;
-            }
-            m_bytes -= qint64(it.value().sizeInBytes());
-            m_cache.erase(it);
-        }
-    }
-
-    QImage find(quint64 key)
-    {
-        const auto it = m_cache.find(key);
-        if (it == m_cache.end()) {
-            return QImage();
-        }
-        m_lru.removeOne(key);
-        m_lru.append(key);
-        return it.value();
-    }
-
-    bool contains(quint64 key) const { return m_cache.contains(key); }
-
-    void clear()
-    {
-        m_cache.clear();
-        m_lru.clear();
-        m_bytes = 0;
-    }
-
-    int count() const { return m_cache.size(); }
-    qint64 bytes() const { return m_bytes; }
-
-private:
-    QHash<quint64, QImage> m_cache;
-    QVector<quint64> m_lru;
-    qint64 m_bytes = 0;
-};
-
-class PyramidEngine : public QObject, public std::enable_shared_from_this<PyramidEngine>
+class PyramidEngine : public ITileSource,
+                      public std::enable_shared_from_this<PyramidEngine>
 {
     Q_OBJECT
 public:
@@ -209,7 +54,7 @@ public:
 
     ~PyramidEngine() override;
 
-    const PyramidInfo &info() const { return m_info; }
+    const PyramidInfo &info() const override { return m_info; }
     bool isEligible() const;
     bool isEligibleIgnoringIcc() const;
 
@@ -220,17 +65,16 @@ public:
     QImage readTile(int level, int tx, int ty) const;
 
     // GUI 线程调用：命中缓存直接返回；未命中则排队并返回空图。
-    QImage cachedTile(int level, int tx, int ty);
+    QImage cachedTile(int level, int tx, int ty) override;
     void requestTile(int level, int tx, int ty);
     // 当前视口使用的层：换层时丢弃未开始的旧请求，旧层结果不再缓存/触发重绘。
-    void setActiveLevel(int level);
-    void setTileRequestsEnabled(bool enabled);
+    void setActiveLevel(int level) override;
+    void setTileRequestsEnabled(bool enabled) override;
     void clearCache();
-    qint64 cacheBytes() const { return m_cache.bytes(); }
+    qint64 cacheBytes() const override { return m_cache.bytes(); }
+    qint64 trimTileCache(qint64 needBytes) override;
 
-signals:
-    void tileReady(int level, int tx, int ty);
-    void tileFailed(int level, int tx, int ty);
+    // tileReady/tileFailed 信号已移到基类 ITileSource，本类删除重复声明。
 
 private:
     explicit PyramidEngine(QObject *parent = nullptr);
@@ -240,6 +84,8 @@ private:
     bool readCurrentLevel(PyramidLevel *level) const;
     void insertTile(quint64 key, const QImage &image);
     void pumpTileQueue();
+    // K5：m_cache.bytes() 是唯一权威，变更后用 delta 回填账本桶。
+    void syncLedgerBytes();
 
     static quint64 tileKey(int level, int tx, int ty);
 
@@ -259,6 +105,7 @@ private:
 
     // 瓦片缓存只在 GUI 线程访问（cachedTile / insertTile）。
     PyramidTileCache m_cache;
+    qint64 m_accountedBytes = 0;   // 已记入账本的瓦片字节
     QSet<quint64> m_inflight;      // 实际正在读的块（每引擎最多 1 个）
     QList<TileRequest> m_pending;  // 待读栈：最新视口先读，满时丢最旧
     QSet<quint64> m_queued;        // 待读去重

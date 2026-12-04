@@ -14,6 +14,7 @@
 #include <QVariant>
 #include <QVector>
 
+#include <atomic>
 #include <memory>
 #include <optional>
 
@@ -30,6 +31,9 @@ class ImageCanvas;
 class PanoChip;
 class ImageCache;
 class PyramidEngine;
+class ITileSource;
+namespace RegionProvider { struct PngFacts; }
+namespace TileStore { struct Key; struct Manifest; }
 class DirectoryLoader;
 class SettingsDialog;
 class MetadataPanel;
@@ -94,6 +98,8 @@ public:
     // （config/restore_last_file，默认关）时调用——命令行显式指定优先于会话恢复。
     void restoreSession();
     void openSettings() { onSettings(); }   // 调试/自动化：直接打开设置对话框
+    // P1：退出前显式取消首建 Heavy；不等待，由 main 在事件循环结束后 shutdown 收尾。
+    void cancelBackgroundBuild();
     void setZoomMode(int mode);             // 调试/自动化 + 菜单共用：0原始/1适合窗口/2适合宽度
     void runSmokeCommand(const QString &cmd); // 调试/自动化：--smoke 单命令驱动（P0 冒烟）
     // 换肤落点：设置页开着时只装到主窗口（设置页是它的子窗口，跟着一起换），
@@ -377,7 +383,10 @@ private:
     // 确认=回绕到另一端继续；取消=留在当前图片。幻灯片到边界先暂停，
     // 确认后恢复、取消后停止。单图目录/空目录不弹。返回 true=已回绕。
     bool askEdgeWrap(bool forward);
-    void showImage(const QImage &image, const QString &path, bool preview = false);
+    // fitAfter=false：装图后不再由 applyCurrentZoom 做一次适配（切源保视口时
+    // installTiled 已恢复用户视图，再 fit 会覆盖）。默认 true 保持所有旧调用点。
+    void showImage(const QImage &image, const QString &path, bool preview = false,
+                   bool fitAfter = true);
     // 「顶端菜单隐藏时显示文件名 (Shift+TAB)」：画布顶部居中浮层，3s 后淡出。
     void showNameOverlay();
     // 批次03 #10：设置页把开关刚打开时运行态要先于写盘生效（此路径不再回读
@@ -605,14 +614,38 @@ private:
     ImageCanvas *m_canvas = nullptr;
     ImageCache *m_cache = nullptr;
     // S3a：原生分块 TIFF 瓦片模式（只对达到阈值的 tiled TIFF 生效）
-    std::shared_ptr<PyramidEngine> m_pyramid;
+    std::shared_ptr<ITileSource> m_pyramid;   // K3：TIFF 或 PNG 瓦片源（基类句柄）
     QString m_pyramidPath;
     quint64 m_pyramidToken = 0;
     QString m_iccFallbackPath;   // 带 ICC 的 TIFF：已提示并回退普通解码
     quint64 m_pyramidProbeToken = 0;
     QString m_pyramidProbePath;
+    // K3 T4：PNG 首建在飞取消令牌 + 建层标志（都是 GUI 线程读写，
+    // atomic 只为 worker lambda 安全捕获；zoom 门据此抑制整图解）。
+    std::shared_ptr<std::atomic<bool>> m_pngCancel;
+    bool m_pngBuilding = false;
+    bool m_closing = false;   // closeEvent 已接受：所有晚到 GUI 回投一律丢弃
+    bool m_tileL0FallbackDone = false;   // L0 缺失时每会话仅 1 次整图回退
+    bool m_pngL0Complete = false;        // 当前瓦片源 L0 是否全量落盘
     bool pyramidActive() const;
+    bool tileManagedActive() const;
     QSize currentImageLogicalSize() const;
+    void openPngTiled(const QString &path, const QSize &previewSize,
+                      bool preempt, bool deferFull,
+                      const RegionProvider::PngFacts &facts, quint64 token);
+    // 命中 manifest / 首建完成后统一装源：读 overview、切源保视口、视口预热。
+    // A9：warm 完成（或 250ms 兜底）后才 setPendingTiled + showImage。
+    // storeLoadMs/overviewMs >=0 时由命中分支传入，warm 回投后打 tile-store-hit。
+    void installPngTile(const QString &path, const TileStore::Key &key,
+                        const TileStore::Manifest &manifest, int seq, bool warm,
+                        qint64 storeLoadMs = -1, qint64 overviewMs = -1);
+    // A9：按 showImage 的 fitAfter 分支预测本次装图落定后的有效倍率。warm 必须先于
+    // showImage，不能拿当前画布（上一张图）的场景坐标算层/块；返回 <=0 表示无法预测。
+    qreal projectedTileZoom(const QString &path, const QSize &sourceSize) const;
+    // A11：打开完成 / 建层完成后 2s、每 10 分钟，统一延迟到后台做 pruneTo。
+    // 多次触发由同一个 singleShot 合并；目录遍历绝不进打开路径/读块路径。
+    void scheduleTileStoreMaintenance();
+    qint64 evictTiles(qint64 needBytes);   // 账本瓦片淘汰器（GUI 线程）
     void startPyramidProbe(const QString &path, const QSize &previewSize, bool preempt,
                            bool deferFull, quint64 token);
     void startPyramidLoad(const QString &path, const std::shared_ptr<PyramidEngine> &engine);
@@ -782,6 +815,9 @@ private:
     bool m_perfSampling = true;   // 与 HUD 开关一致；关闭时 perfBeginLoad 不取时
     bool m_perfOneShot = false;   // 关闭采样时的「重新测速」一次性采集
     ImagePerf::Snapshot m_perfSnapshot;
+    // 瓦片库维护：2s 单次防抖 + 10 分钟周期，均只在后台车道 pruneTo。
+    QTimer *m_tilePruneTimer = nullptr;
+    QTimer *m_tilePeriodicPruneTimer = nullptr;
     QLabel *m_loadStatus = nullptr;      // 浮动状态标签（页码旁 / 空状态共用文案）
     QImage m_sourceImage;      // 文件原始像素，不做任何旋转/翻转/效果（「不旋转」的基准）
     QImage m_currentImage;
