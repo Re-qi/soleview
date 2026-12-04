@@ -5096,8 +5096,9 @@ void MainWindow::openPngTiled(const QString &path, const QSize &previewSize,
     // 在 GUI 线程创建回投桥，保证 invokeMethod 投到 GUI 事件循环而不是 Heavy 线程。
     PngBuildBridge *bridge = pngBuildBridge();
     auto *watcher = new QFutureWatcher<bool>(this);
+    const int pngColorType = facts.colorType;
     connect(watcher, &QFutureWatcher<bool>::finished, this,
-            [this, watcher, token, path, key, seq, errPtr, cancel]() {
+            [this, watcher, token, path, key, seq, errPtr, cancel, pngColorType]() {
         watcher->deleteLater();
         if (m_closing || token != m_pyramidProbeToken || path != m_currentPath) {
             return;
@@ -5114,7 +5115,7 @@ void MainWindow::openPngTiled(const QString &path, const QSize &previewSize,
                 auto *timer = new QTimer(this);
                 auto elapsed = std::make_shared<int>(0);
                 connect(timer, &QTimer::timeout, this,
-                        [this, timer, elapsed, token, path, key, seq]() {
+                        [this, timer, elapsed, token, path, key, seq, pngColorType]() {
                     *elapsed += 300;
                     if (m_closing || token != m_pyramidProbeToken || path != m_currentPath) {
                         timer->stop();
@@ -5122,7 +5123,10 @@ void MainWindow::openPngTiled(const QString &path, const QSize &previewSize,
                         return;
                     }
                     TileStore::Manifest polled;
-                    const bool ready = TileStore::load(key, &polled) && polled.complete;
+                    // 与命中分支 staleAlphaHit 同口径：RGBA 旧缓存未验 alpha 不算就绪，
+                    // 继续轮询，等对端重建写出 alphaChecked=true 或超时回落。
+                    const bool ready = TileStore::load(key, &polled)
+                                       && TileStore::manifestReadyForHit(polled, pngColorType);
                     if (ready || *elapsed >= 20000) {
                         timer->stop();
                         timer->deleteLater();

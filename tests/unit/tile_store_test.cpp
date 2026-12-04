@@ -397,6 +397,50 @@ int main()
         CHECK(r.alphaChecked);
     }
 
+    // P2-2：命中判据统一——RGBA(colorType=6) 旧缓存未验 alpha 不算就绪；
+    // 非 RGBA 只看 complete（busy 轮询复用同一口径）。
+    {
+        TileStore::Manifest ready;
+        ready.complete = true;
+        ready.alphaChecked = false;
+        CHECK(!TileStore::manifestReadyForHit(ready, 6));   // RGBA 未验 → 未就绪
+        ready.alphaChecked = true;
+        CHECK(TileStore::manifestReadyForHit(ready, 6));
+        ready.alphaChecked = false;
+        CHECK(TileStore::manifestReadyForHit(ready, 2));    // RGB 不看 alphaChecked
+        CHECK(TileStore::manifestReadyForHit(ready, 0));    // 灰度同样
+        ready.complete = false;
+        CHECK(!TileStore::manifestReadyForHit(ready, 2));   // 未完成一律未就绪
+    }
+
+    // P2-1：quarantineStore 改名成功后立即回收，不留 .stale-build-* 垃圾目录；
+    // 目录本就不存在时仍是幂等成功。
+    {
+        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/quarantine"));
+        const auto key = makeKey(QStringLiteral("D:/x/quarantine.png"), 960, 97);
+        TileStore::Manifest m;
+        m.key = key;
+        m.source = QSize(300, 300);
+        m.complete = true;
+        CHECK(TileStore::writeManifest(key, m));
+        CHECK(TileStore::writeTile(key, 0, 0, 0, solid(256, 256, 5, 6, 7)));
+        const QString store = TileStore::storeDir(key);
+        CHECK(QDir(store).exists());
+        CHECK(TileStore::quarantineStore(key));
+        CHECK(!QDir(store).exists());
+        const QString prefix = QFileInfo(store).fileName() + QStringLiteral(".stale-build-");
+        bool residue = false;
+        const QFileInfoList subs = QDir(TileStore::rootDir())
+                                       .entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
+        for (const QFileInfo &fi : subs) {
+            if (fi.fileName().startsWith(prefix)) {
+                residue = true;
+            }
+        }
+        CHECK(!residue);
+        CHECK(TileStore::quarantineStore(key));   // 已不存在：幂等 true
+    }
+
     // K5 修复：prune 删除时持跨进程建层锁；锁占用只能跳过，释放后才回收。
     {
         TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/prunelock"));
@@ -484,6 +528,35 @@ int main()
         CHECK(QDir(TileStore::locksDir()).exists());
         CHECK(!QDir(victimDir).exists());
         CHECK(TileStore::dirBytes(victim) == 0);
+    }
+
+    // P2-5：SOLEVIEW_TILE_ROOT 指向自定义/测试根时，启动清理不得误删 env 根的
+    // 上级 overview 或兄弟目录；setRootOverride 的测试根仍照常清理（用例 8/生命周期）。
+    {
+        TileStore::setRootOverride(QString());
+        QTemporaryDir envDir;
+        CHECK(envDir.isValid());
+        const QString envRoot = envDir.path() + QStringLiteral("/tiles/v1");
+        CHECK(QDir().mkpath(envRoot));
+        const QString legacy = envDir.path() + QStringLiteral("/overview");
+        const QString sibling = envDir.path() + QStringLiteral("/v0");
+        const QString tilesSibling = envDir.path() + QStringLiteral("/tiles/v2");
+        CHECK(QDir().mkpath(legacy + QStringLiteral("/legacy")));
+        CHECK(QDir().mkpath(sibling));
+        CHECK(QDir().mkpath(tilesSibling));
+
+        qputenv("SOLEVIEW_TILE_ROOT", envRoot.toLocal8Bit());
+        CHECK(TileStore::rootDir() == envRoot);
+        CHECK(TileStore::sweepLegacyOverview() == 0);   // env 根：跳过
+        CHECK(TileStore::sweepOldVersions() == 0);      // env 根：跳过
+        CHECK(QDir(legacy).exists());
+        CHECK(QDir(sibling).exists());
+        CHECK(QDir(tilesSibling).exists());
+        qunsetenv("SOLEVIEW_TILE_ROOT");
+
+        // env 根撤掉后 override 仍为空，rootDir 回到默认真源（此处只验证不等于 env 根，
+        // 绝不触发真正的启动 sweep）。
+        CHECK(TileStore::rootDir() != envRoot);
     }
 
     TileStore::setRootOverride(QString());

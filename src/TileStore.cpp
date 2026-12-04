@@ -184,6 +184,15 @@ void setRootOverride(const QString &dir)
     g_rootOverride = dir;
 }
 
+// 当前根是否来自 SOLEVIEW_TILE_ROOT 环境变量（而非默认真源或测试 override）。
+// 启动清理只对默认真源生效：env 根常用于验收/回归，指向哪里都不该被清根连坐。
+namespace {
+bool rootFromEnvironment()
+{
+    return g_rootOverride.isEmpty() && !qgetenv("SOLEVIEW_TILE_ROOT").isEmpty();
+}
+} // namespace
+
 QString locksDir()
 {
     return rootDir() + QStringLiteral("/.locks");
@@ -209,6 +218,13 @@ QString tilePath(const Key &key, int level, int tx, int ty)
 bool hasInvalidMarker(const Key &key)
 {
     return key.valid() && QFile::exists(invalidMarkerPath(key));
+}
+
+bool manifestReadyForHit(const Manifest &m, int pngColorType)
+{
+    // RGBA（PNG colorType=6）必须已验 alpha：旧版本缓存没有 alphaChecked 字段，
+    // 不能当成就绪命中，否则会把不透明旧块装到透明图上。
+    return m.complete && !(pngColorType == 6 && !m.alphaChecked);
 }
 
 bool markInvalid(const Key &key, qint64 expectedBuiltAt, QString *err)
@@ -257,7 +273,14 @@ bool quarantineStore(const Key &key)
     }
     const QString stale = dir + QStringLiteral(".stale-build-%1")
                                     .arg(QDateTime::currentMSecsSinceEpoch());
-    return QDir().rename(dir, stale);
+    if (!QDir().rename(dir, stale)) {
+        return false;
+    }
+    // 改名成功即尝试回收：刚改名的目录没有 manifest，prune 的 LRU 会拿目录 mtime
+    // 兜底把它当成「最近使用」，容量压力下反而先挤掉正常缓存。删不掉就忽略，
+    // 留给后续 prune / 清空；返回值仍是改名结果，失败语义不变。
+    QDir(stale).removeRecursively();
+    return true;
 }
 
 bool load(const Key &key, Manifest *out)
@@ -733,6 +756,11 @@ void pruneTo(qint64 capBytes)
 
 int sweepLegacyOverview()
 {
+    // SOLEVIEW_TILE_ROOT 指到自定义/测试目录时，根的上级可能是用户真实目录，
+    // 启动清理绝不能顺着 env 根去删别人的 overview。setRootOverride 的测试根不受影响。
+    if (rootFromEnvironment()) {
+        return 0;
+    }
     const QString tilesDir = QFileInfo(rootDir()).absolutePath();
     const QString baseDir = QFileInfo(tilesDir).absolutePath();
     const QString legacy = baseDir + QStringLiteral("/overview");
@@ -744,6 +772,10 @@ int sweepLegacyOverview()
 
 int sweepOldVersions()
 {
+    // 同上：env 根的兄弟目录不属于本应用，禁止在启动清理里误删。
+    if (rootFromEnvironment()) {
+        return 0;
+    }
     const QDir root(rootDir());
     const QString parentPath = QFileInfo(root.absolutePath()).absolutePath();
     const QDir parent(parentPath);

@@ -17,6 +17,7 @@
 #include <QGuiApplication>
 #include <QImage>
 #include <QImageReader>
+#include <QLockFile>
 #include <QTemporaryDir>
 
 #include <atomic>
@@ -71,6 +72,15 @@ QString makeSplitPng(const QString &dir, const QString &name, int w, int h, int 
     return src.save(path, "PNG") ? path : QString();
 }
 
+// 不透明 RGBA（colorType=6，alpha 全 255）：仍是瓦片候选，且不得因 alpha 回落。
+QString makeOpaqueRgbaPng(const QString &dir, const QString &name, int w, int h)
+{
+    QImage src(w, h, QImage::Format_ARGB32);
+    src.fill(QColor(180, 40, 30, 255));
+    const QString path = dir + QLatin1Char('/') + name;
+    return src.save(path, "PNG") ? path : QString();
+}
+
 TileStore::Key keyFor(const QString &path)
 {
     const QFileInfo fi(path);
@@ -85,6 +95,12 @@ TileStore::Key keyFor(const QString &path)
 struct HookReset
 {
     ~HookReset() { TileBuilder::setTestHook({}); }
+};
+
+// 首遍失败注入复位 RAII：空串即恢复默认（零影响）。
+struct FirstPassReset
+{
+    ~FirstPassReset() { TileBuilder::setTestFirstPassError(QString()); }
 };
 
 } // namespace
@@ -723,6 +739,50 @@ int main(int argc, char **argv)
             const QImage l0tail = TileStore::readTile(m, 0, 0, 7, nullptr);
             CHECK(!l0tail.isNull());
             CHECK(l0tail.pixelColor(0, 0) == QColor(20, 60, 220));
+        }
+        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/v1"));
+    }
+
+    // P2-3/P2-4：RGBA 首遍非取消失败必须安全回落（不 strip alpha 落不透明瓦片），
+    // 且 BuildGuard 持锁删除后锁已释放，同一 key 可立即重新取锁。
+    {
+        FirstPassReset firstPassReset;
+        QTemporaryDir gapDir;
+        CHECK(gapDir.isValid());
+        TileStore::setRootOverride(gapDir.path() + QStringLiteral("/tiles/firstpass"));
+        const QString src = makeOpaqueRgbaPng(gapDir.path(), QStringLiteral("rgba.png"), 600, 400);
+        CHECK(!src.isEmpty());
+        if (!src.isEmpty()) {
+            const RegionProvider::PngFacts facts = RegionProvider::probeFacts(src);
+            CHECK(facts.valid);
+            CHECK(facts.colorType == 6);   // 走 RGBA 分支
+
+            const TileStore::Key k = keyFor(src);
+            const QString store = TileStore::storeDir(k);
+
+            TileBuilder::setTestFirstPassError(QStringLiteral("alloc failed"));
+            QString gapErr;
+            CHECK(!TileBuilder::build(src, nullptr, &gapErr));
+            CHECK(gapErr.startsWith(QStringLiteral("overview-first-pass-failed")));
+            TileStore::Manifest notBuilt;
+            CHECK(!TileStore::load(k, &notBuilt) || !notBuilt.complete);
+            CHECK(!QDir(store).exists());   // 半成品已清，绝不留下不透明瓦片
+
+            // P2-4：失败清理完成后跨进程锁已释放，可立即重新取同一把锁。
+            CHECK(QDir().mkpath(TileStore::locksDir()));
+            QLockFile lock(TileStore::locksDir() + QLatin1Char('/')
+                           + QFileInfo(store).fileName() + QStringLiteral(".lock"));
+            CHECK(lock.tryLock());
+            lock.unlock();
+
+            // 撤掉注入后正常建成，alphaChecked 必须为 true（首遍确实验过 alpha）。
+            TileBuilder::setTestFirstPassError(QString());
+            QString okErr;
+            CHECK(TileBuilder::build(src, nullptr, &okErr));
+            TileStore::Manifest built;
+            CHECK(TileStore::load(k, &built));
+            CHECK(built.complete);
+            CHECK(built.alphaChecked);
         }
         TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/v1"));
     }
