@@ -330,6 +330,10 @@
             <source>以 360° 查看</source>
             <translation>View in 360°</translation>
         </message>
+        <message>
+            <source>打开…</source>
+            <translation>Open…</translation>
+        </message>
     </context>
         <context>
         <name>BatchConvertDialog</name>
@@ -2052,6 +2056,18 @@
             <translation>The image is too large: it exceeds the decodable size (max 30000 pixels per side, 100 million pixels in total). Shrink it with another tool before opening.</translation>
         </message>
     <message><source>当前格式不支持无损旋转保存，仅保留预览</source><translation>This format does not support lossless rotation save; preview only</translation></message><message><source>已无损保存回原文件</source><translation>Saved back to the original file losslessly</translation></message><message><source>无损保存失败：%1</source><translation>Lossless save failed: %1</translation></message>
+        <message>
+            <source>复制</source>
+            <translation>Copy</translation>
+        </message>
+        <message>
+            <source>信息</source>
+            <translation>Info</translation>
+        </message>
+        <message>
+            <source>设置</source>
+            <translation>Settings</translation>
+        </message>
     </context>
         <context>
         <name>MetadataPanel</name>

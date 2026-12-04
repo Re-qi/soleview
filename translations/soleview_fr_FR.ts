@@ -330,6 +330,10 @@
             <source>以 360° 查看</source>
             <translation>Afficher en 360°</translation>
         </message>
+        <message>
+            <source>打开…</source>
+            <translation>Ouvrir…</translation>
+        </message>
     </context>
         <context>
         <name>BatchConvertDialog</name>
@@ -2052,6 +2056,18 @@
             <translation>L'image est trop grande : elle dépasse la taille décodable (30000 pixels par côté, 100 millions de pixels au total). Réduisez-la avec un autre outil avant de l'ouvrir.</translation>
         </message>
     <message><source>当前格式不支持无损旋转保存，仅保留预览</source><translation>Ce format ne prend pas en charge l'enregistrement sans perte de rotation ; aperçu uniquement</translation></message><message><source>已无损保存回原文件</source><translation>Enregistré sans perte dans le fichier d'origine</translation></message><message><source>无损保存失败：%1</source><translation>Échec de l'enregistrement sans perte : %1</translation></message>
+        <message>
+            <source>复制</source>
+            <translation>Copier</translation>
+        </message>
+        <message>
+            <source>信息</source>
+            <translation>Infos</translation>
+        </message>
+        <message>
+            <source>设置</source>
+            <translation>Réglages</translation>
+        </message>
     </context>
         <context>
         <name>MetadataPanel</name>

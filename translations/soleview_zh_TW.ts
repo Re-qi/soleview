@@ -330,6 +330,10 @@
             <source>以 360° 查看</source>
             <translation>以 360° 檢視</translation>
         </message>
+        <message>
+            <source>打开…</source>
+            <translation>開啟…</translation>
+        </message>
     </context>
         <context>
         <name>BatchConvertDialog</name>
@@ -2052,6 +2056,18 @@
             <translation>圖片過大，超出可解碼尺寸（單邊上限 30000 像素、總量上限 1 億像素），請先用其他工具縮小後再開啟</translation>
         </message>
     <message><source>当前格式不支持无损旋转保存，仅保留预览</source><translation>此格式不支援無損旋轉儲存，僅保留預覽</translation></message><message><source>已无损保存回原文件</source><translation>已無損儲存回原始檔案</translation></message><message><source>无损保存失败：%1</source><translation>無損儲存失敗：%1</translation></message>
+        <message>
+            <source>复制</source>
+            <translation>複製</translation>
+        </message>
+        <message>
+            <source>信息</source>
+            <translation>資訊</translation>
+        </message>
+        <message>
+            <source>设置</source>
+            <translation>設定</translation>
+        </message>
     </context>
         <context>
         <name>MetadataPanel</name>

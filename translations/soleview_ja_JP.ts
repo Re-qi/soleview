@@ -330,6 +330,10 @@
             <source>以 360° 查看</source>
             <translation>360° で表示</translation>
         </message>
+        <message>
+            <source>打开…</source>
+            <translation>開く…</translation>
+        </message>
     </context>
         <context>
         <name>BatchConvertDialog</name>
@@ -2052,6 +2056,18 @@
             <translation>画像が大きすぎます。デコード可能なサイズ（1 辺 30000 ピクセル、合計 1 億ピクセルまで）を超えています。ほかのツールで縮小してから開いてください。</translation>
         </message>
     <message><source>当前格式不支持无损旋转保存，仅保留预览</source><translation>この形式はロスレス回転保存に対応していません。プレビューのみ保持します</translation></message><message><source>已无损保存回原文件</source><translation>元のファイルにロスレスで保存しました</translation></message><message><source>无损保存失败：%1</source><translation>ロスレス保存に失敗しました：%1</translation></message>
+        <message>
+            <source>复制</source>
+            <translation>コピー</translation>
+        </message>
+        <message>
+            <source>信息</source>
+            <translation>情報</translation>
+        </message>
+        <message>
+            <source>设置</source>
+            <translation>設定</translation>
+        </message>
     </context>
         <context>
         <name>MetadataPanel</name>
