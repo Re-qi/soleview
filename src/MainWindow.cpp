@@ -8967,6 +8967,52 @@ void MainWindow::runSmokeCommand(const QString &cmd)
     else if (c == QLatin1String("deactivate")) {
         onActivationChanged(false);
     }
+    // #68 验收探针：关闭当前可见设置窗（含 --smoke settings 创建的未登记实例），
+    // 便于随后 settingshudcheck 观察 HUD 是否保留。仅 --smoke 路径可达。
+    else if (c == QLatin1String("settingsclose")) {
+        SettingsDialog *dlg = qobject_cast<SettingsDialog *>(m_settingsDlg.data());
+        if (!dlg || !dlg->isVisible()) {
+            const QWidgetList tops = QApplication::topLevelWidgets();
+            for (QWidget *top : tops) {
+                if (auto *candidate = qobject_cast<SettingsDialog *>(top)) {
+                    if (candidate->isVisible()) {
+                        dlg = candidate;
+                        break;
+                    }
+                }
+            }
+        }
+        if (dlg) {
+            dlg->close();
+        }
+    }
+    // #68 验收探针：在设置窗激活后调用真实 onActivationChanged(false)，
+    // 落盘「是否识别为应用内顶层窗 + HUD/菜单勾选态」。只读观察，不改产品行为。
+    else if (c.startsWith(QLatin1String("settingshudcheck"))) {
+        const QString prefix = QStringLiteral("settingshudcheck:");
+        const QString out = c.startsWith(prefix) ? c.mid(prefix.size()).trimmed()
+                                                 : QStringLiteral("Temp/settings-hud-probe.txt");
+        const bool inApp = appInternalWindowActive();
+        // 只在设置窗确实激活时合成一次 ActivationChange(false)；关闭设置后
+        // 主窗是真的 active，强行合成会人为制造失活（探针自身污染验收）。
+        if (inApp) {
+            onActivationChanged(false);
+        }
+        QFile f(out);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            QTextStream ts(&f);
+            QWidget *aw = QApplication::activeWindow();
+            ts << "inAppTopLevel=" << (inApp ? 1 : 0)
+               << " hud=" << (m_metadata && m_metadata->isVisible()
+                              && !m_metadata->isClosing() ? 1 : 0)
+               << " menuhud=" << (actToggleMeta && actToggleMeta->isChecked() ? 1 : 0)
+               << " activeWindow=" << (aw ? QString::fromLatin1(aw->metaObject()->className())
+                                          : QStringLiteral("null"))
+               << " settingsVisible=" << (m_settingsDlg && m_settingsDlg->isVisible() ? 1 : 0)
+               << " popup=" << (QApplication::activePopupWidget() ? 1 : 0)
+               << '\n';
+        }
+    }
     // 验收探针：真实 Tab 语义（PSD→图层面板路由 / 普通图→HUD 开关）
     else if (c == QLatin1String("tab")) {
         onTabPressed();
@@ -13591,12 +13637,45 @@ void MainWindow::onTabPressed()
     }
 }
 
+// #68：判断失活是否由「本应用内另一个顶层窗」造成。
+// Qt/Windows 下非模态无边框 Dialog 激活时 activeWindow() 可能短暂为 null，
+// 故三重识别：① activeWindow() 非空且不是本窗（且没有弹层菜单）；
+// ② m_settingsDlg 可见且激活（onSettings 正常路径）；
+// ③ 扫描 topLevelWidgets 找激活的 SettingsDialog（--smoke settings 路径不写 m_settingsDlg）。
+// 切到别的程序时 activeWindow() 为 null、上述兜底也都不成立 → false。
+bool MainWindow::appInternalWindowActive() const
+{
+    if (QWidget *aw = QApplication::activeWindow()) {
+        if (aw != this && !QApplication::activePopupWidget()) {
+            return true;
+        }
+    }
+    if (m_settingsDlg && m_settingsDlg->isVisible() && m_settingsDlg->isActiveWindow()) {
+        return true;
+    }
+    const QWidgetList tops = QApplication::topLevelWidgets();
+    for (QWidget *top : tops) {
+        if (top != this && top->isVisible() && top->isActiveWindow()
+            && qobject_cast<const SettingsDialog *>(top)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // 应用激活状态变化：失活时立即收起信息 HUD 并清理可见状态（菜单勾选同步、
 // 无动画）；回到前台不自动恢复，必须由用户再次按 Tab 打开。
+// #68：应用内对话框（设置窗）激活时直接返回，HUD 保持可见（被设置窗遮挡正常），
+// 关闭设置后仍在原位；真正失活（切到别的程序）仍走原 hideNow 路径。
 void MainWindow::onActivationChanged(bool active)
 {
-    if (!active && m_metadata && m_metadata->isVisible() && !m_metadata->isClosing()) {
-        m_metadata->hideNow();
+    if (!active) {
+        if (appInternalWindowActive()) {
+            return;
+        }
+        if (m_metadata && m_metadata->isVisible() && !m_metadata->isClosing()) {
+            m_metadata->hideNow();
+        }
     }
 }
 
