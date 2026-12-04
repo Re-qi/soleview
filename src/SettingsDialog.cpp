@@ -8,6 +8,7 @@
 #include "DirectoryLoader.h"
 #include "LanguageRuntime.h"
 #include "PanoExtension.h"
+#include "TileStore.h"
 
 #include "sole_config_keys.h"
 
@@ -4406,6 +4407,42 @@ void SettingsDialog::buildImageProcPage(QWidget *page)
         auto *mb = new QLabel(tr("MB"), parts.row);
         mb->setObjectName(QStringLiteral("rowUnit"));
         parts.controls->addWidget(mb, 0, Qt::AlignVCenter);
+    }
+    // K5/C11（A11）：大图缓存占用 + 清除。只清磁盘瓦片，绝不触碰
+    // ImageCanvas / ImageCache → 当前画面像素不变；失败只用行内文案，不弹模态框。
+    {
+        SettingRowParts parts = addSettingRow(
+            sec, tr("大图缓存"),
+            tr("PNG 磁盘瓦片占用；清除只删缓存文件，不改变当前画面"));
+        auto *usage = new QLabel(parts.row);
+        usage->setObjectName(QStringLiteral("rowTag"));
+        usage->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        const auto refreshUsage = [this, usage](bool clearFailed) {
+            const qint64 bytes = TileStore::totalBytes();
+            QString text;
+            if (bytes >= (qint64(1) << 30)) {
+                text = tr("%1 GiB").arg(double(bytes) / double(qint64(1) << 30), 0, 'f', 2);
+            } else if (bytes >= (qint64(1) << 20)) {
+                text = tr("%1 MB").arg(double(bytes) / double(qint64(1) << 20), 0, 'f', 1);
+            } else if (bytes >= 1024) {
+                text = tr("%1 KB").arg(double(bytes) / 1024.0, 0, 'f', 0);
+            } else {
+                text = tr("%1 B").arg(bytes);
+            }
+            if (clearFailed && bytes > 0) {
+                text = tr("%1 · 部分文件未能清除").arg(text);
+            }
+            usage->setText(text);
+            usage->setToolTip(tr("实际占用 %1 字节").arg(bytes));
+        };
+        refreshUsage(false);
+        parts.controls->addWidget(usage, 0, Qt::AlignVCenter);
+        auto *clear = addButton(parts.row, tr("清除"));
+        connect(clear, &QPushButton::clicked, this, [this, refreshUsage]() {
+            TileStore::wipeAll();
+            refreshUsage(true);   // 有残留只在行内提示，绝不弹错误框
+        });
+        parts.controls->addWidget(clear, 0, Qt::AlignVCenter);
     }
     auto *previewMode = addSwitchRow(sec, tr("先显示低品质图片以加速渲染"), QString(),
                                      "imageproc/preview_mode", false, true);
