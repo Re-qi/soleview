@@ -61,6 +61,10 @@ int main()
                                             active, false));
     CHECK(DirWatchPolicy::acceptChangeEvent(active, QStringLiteral("\\\\server\\share\\pics"),
                                             false));
+    // 尾分隔符差异也认同一处（纯字符串 cleanPath，不触发任何 stat）。
+    CHECK(DirWatchPolicy::acceptChangeEvent(active + QStringLiteral("/"), active, false));
+    CHECK(DirWatchPolicy::sameWatchDir(QStringLiteral("C:/Pics"), QStringLiteral("c:\\pics")));
+    CHECK(!DirWatchPolicy::sameWatchDir(QStringLiteral("C:/pics"), QStringLiteral("C:/pics2")));
 
     if (g_failures == 0) {
         std::printf("dir-watch.pure: PASS\n");

@@ -4402,8 +4402,10 @@ void MainWindow::openFile(const QString &path, bool transient)
 
     // #53：要打开的目录换了，先撤销旧的网络监视。否则旧目录的迟到事件会在新图
     // 打开期间驱动一次无关重扫，把新目录的列表冲掉。同一目录内打开保留监视。
+    // 比较用纯字符串键（同 DirWatchPolicy）：不能在这里走 GetLongPathNameW，
+    // 掉线的网络盘上那一次调用同样会阻塞 GUI 线程。
     const QString targetDir = QFileInfo(path).absolutePath();
-    if (m_uncWatchDir.isEmpty() || !PathNormalize::samePath(targetDir, m_uncWatchDir)) {
+    if (m_uncWatchDir.isEmpty() || !DirWatchPolicy::sameWatchDir(targetDir, m_uncWatchDir)) {
         stopUncDirectoryWatch();
     }
 
@@ -4976,7 +4978,13 @@ void MainWindow::loadAsync(const QString &path, bool preempt)
     const bool deferFull = !preempt && Config::instance().decodeViewportScaled();
     // K3 T4 分派点（§6.1）：PNG 白名单 + 尺寸阈值，全部用现成 API。
     // 任一条件不满足 → 落到 requestFull，与 dae7c95 逐字节一致。
-    const RegionProvider::PngFacts facts = RegionProvider::probeFacts(path);
+    // #53：probeFacts 会 open 文件读 33 字节 PNG 头——网络路径上这就是一次 GUI
+    // 线程的 SMB 读，掉线时正好卡在这里。UNC 直接跳过瓦片分派，落普通解码车道
+    // （解码在后台线程），与 startPreviewDecode 的 UNC 取舍同源。
+    RegionProvider::PngFacts facts;
+    if (!PathNormalize::isUncPath(path)) {
+        facts = RegionProvider::probeFacts(path);
+    }
     const QSize factsSize(facts.w, facts.h);
     if (!ArchiveStore::isEntryPath(path)
         && Config::instance().tileStore()
