@@ -304,7 +304,9 @@ public:
     explicit DockStyleCard(QWidget *parent = nullptr) : QWidget(parent)
     {
         setCursor(Qt::PointingHandCursor);
-        setMinimumSize(150, 120);
+        // 120px 按中文单行说明定高；英文说明会折成两行（如 "long track and
+        // large thumb"），底部降部会被卡片边框裁掉。增高 12px 给两行留呼吸位。
+        setMinimumSize(150, 132);
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         setAttribute(Qt::WA_Hover);
     }
@@ -483,6 +485,42 @@ QString dockKeyLabel(const QString &key)
     return key;
 }
 
+// #69：「适合 / 100%」是文字胶囊，不再和「无边框查看」共用 frame 图标。
+// 预览条与可用区共用同一段绘制，深浅主题都走 UiStyle::dockPreview 令牌。
+void drawDockZoomCapsule(QPainter &p, const QRectF &r, const QString &text)
+{
+    p.save();
+    p.setPen(Qt::NoPen);
+    p.setBrush(UiStyle::dockPreview::capsuleBg());
+    p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 6, 6);
+    p.setFont(UiStyle::font(9));
+    p.setPen(UiStyle::dockPreview::capsuleInk());
+    p.drawText(r, Qt::AlignCenter, text);
+    p.restore();
+}
+
+QPixmap dockZoomCapsulePixmap(const QString &text)
+{
+    QPixmap pm(56, 20);
+    pm.fill(Qt::transparent);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    drawDockZoomCapsule(p, QRectF(0, 0, pm.width(), pm.height()), text);
+    return pm;
+}
+
+// 分隔线单独摆放：可用区里画成竖线，和普通功能按钮的方框图标明显区分。
+QPixmap dockSeparatorPixmap(const QColor &ink)
+{
+    QPixmap pm(20, 20);
+    pm.fill(Qt::transparent);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setPen(QPen(ink, 1.5, Qt::SolidLine, Qt::RoundCap));
+    p.drawLine(QPointF(10, 3), QPointF(10, 17));
+    return pm;
+}
+
 namespace {
 constexpr int kDockBtn = 30;
 constexpr int kDockGap = 3;
@@ -516,10 +554,9 @@ int dockEntryWidth(const QString &key)
     if (key == QLatin1String(DockLayout::Key::Pager))
         return kDockBtn * 2 + 8 + 40;   // 预览里滑条画 40px 示意
     if (key == QLatin1String(DockLayout::Key::ZoomValue))
-        return 52;
+        return 56;   // 文字胶囊宽度（与 dockZoomCapsulePixmap 一致）
     return kDockBtn;
 }
-void dockDragIcon(QDrag *drag);   // 前置声明，预览与可用区共用（未使用，保留接口）
 } // namespace
 
 // 预览条：一条横向工具栏，图标按钮 + 竖分隔线 + 翻页组。
@@ -528,7 +565,6 @@ class DockPreviewBar : public QWidget
 public:
     QStringList keys;
     std::function<void(const QStringList &)> onChanged;
-    std::function<bool()> overPalette;   // 拖动结束时是否落在可用区（用于移除）
     QScrollArea *scrollHost = nullptr;
 
     explicit DockPreviewBar(QWidget *parent = nullptr) : QWidget(parent)
@@ -577,7 +613,8 @@ protected:
             const int w = dockEntryWidth(key);
             const QRect cell(x, (height() - kDockBtn) / 2, w, kDockBtn);
             if (key == QLatin1String(DockLayout::Key::Separator)) {
-                p.setPen(QPen(QColor(255, 255, 255, 34), 1));
+                // 竖线走语义令牌：浅色下不再隐身（#80 排查 §19）。
+                p.setPen(QPen(UiStyle::dockPreview::separator(), 1.5));
                 p.drawLine(QPointF(cell.center().x() + 0.5, cell.top() + 5),
                            QPointF(cell.center().x() + 0.5, cell.bottom() - 5));
                 x += w + kDockGap;
@@ -595,16 +632,28 @@ protected:
                 p.drawRoundedRect(QRectF(cell).adjusted(1, 1, -1, -1), 7, 7);
             }
             if (key == QLatin1String(DockLayout::Key::Pager)) {
-                AppIcon::paint(p, QStringLiteral("chevron-left"),
-                               QRectF(cell.left(), cell.top(), kDockBtn, kDockBtn), ink);
-                AppIcon::paint(p, QStringLiteral("chevron-right"),
-                               QRectF(cell.right() - kDockBtn, cell.top(), kDockBtn, kDockBtn), ink);
-                p.setPen(QPen(QColor(255, 255, 255, 60), 3, Qt::SolidLine, Qt::RoundCap));
-                p.drawLine(QPointF(cell.left() + kDockBtn + 6, cell.center().y()),
-                           QPointF(cell.right() - kDockBtn - 6, cell.center().y()));
+                // 实机底栏用 18px 图标；这里不能用 30px 命中缺失的 24 档资源，
+                // 否则翻页箭头静默消失，只剩一条裸横线（#80 排查现象 1）。
+                const QRectF left(cell.left(), cell.center().y() - 9, 18, 18);
+                const QRectF right(cell.right() - 18, cell.center().y() - 9, 18, 18);
+                AppIcon::paint(p, QStringLiteral("chevron-left"), left, ink);
+                AppIcon::paint(p, QStringLiteral("chevron-right"), right, ink);
+                const qreal trackL = cell.left() + kDockBtn + 6;
+                const qreal trackR = cell.right() - kDockBtn - 6;
+                const QRectF track(trackL, cell.center().y() - 1.5, trackR - trackL, 3);
+                p.setPen(Qt::NoPen);
+                p.setBrush(UiStyle::dockPreview::track());
+                p.drawRoundedRect(track, 1.5, 1.5);
+                p.setBrush(UiStyle::dockPreview::thumb());
+                p.drawEllipse(QPointF(trackL + track.width() * 0.35, track.center().y()), 5, 5);
             } else if (key == QLatin1String(DockLayout::Key::Lock)) {
-                AppIcon::paint(p, QStringLiteral("lock-open"),
-                               QRectF(cell.left() + 6, cell.top() + 6, 18, 18), ink);
+                const bool locked = Config::instance().dockLocked();
+                AppIcon::paint(p, QLatin1String(locked ? "lock-closed" : "lock-open"),
+                               QRectF(cell.left() + 6, cell.top() + 6, 18, 18), ink,
+                               locked ? AppIcon::Style::Filled : AppIcon::Style::Regular);
+            } else if (key == QLatin1String(DockLayout::Key::ZoomValue)) {
+                drawDockZoomCapsule(p, QRectF(cell.left(), cell.center().y() - 10, w, 20),
+                                    dockKeyLabel(key));
             } else {
                 const QString id = DockLayout::iconId(key);
                 if (!id.isEmpty())
@@ -617,12 +666,21 @@ protected:
 
     void mousePressEvent(QMouseEvent *e) override
     {
+        if (e->button() != Qt::LeftButton)
+            return;
         pressed = indexAt(e->position().toPoint());
         if (pressed >= 0) {
             focused = pressed;
             update();
         }
         pressPos = e->position().toPoint();
+    }
+
+    void mouseReleaseEvent(QMouseEvent *event) override
+    {
+        if (event->button() == Qt::LeftButton)
+            pressed = -1;
+        QWidget::mouseReleaseEvent(event);
     }
 
     void keyPressEvent(QKeyEvent *event) override
@@ -665,7 +723,8 @@ protected:
                                    dockKeyLabel(keys.at(idx)), this);
             update();
         }
-        if (pressed >= 0 && (pos - pressPos).manhattanLength() >= QApplication::startDragDistance()) {
+        if (pressed >= 0 && (e->buttons() & Qt::LeftButton)
+            && (pos - pressPos).manhattanLength() >= QApplication::startDragDistance()) {
             const int sourceIndex = pressed;
             const QString key = keys.value(sourceIndex);
             // 锁固定在末端，不允许拖走。
@@ -679,23 +738,19 @@ protected:
             mime->setData(QLatin1String(kDockMime),
                           DockLayout::makeDragPayload(key, sourceIndex).toUtf8());
             drag->setMimeData(mime);
-            drag->setPixmap(AppIcon::pixmap(DockLayout::iconId(key).isEmpty()
-                                                ? QStringLiteral("dots") : DockLayout::iconId(key),
-                                            18, QColor(230, 231, 234), AppIcon::Style::Regular, 2.0));
-            pressed = -1;
-            const Qt::DropAction act = drag->exec(Qt::MoveAction, Qt::MoveAction);
-            // 只有真正落在可用区（落点被接受）才移除；按 Esc 取消时即使光标
-            // 还在可用区上方也不能删（原来的 IgnoreAction 分支会误删）。
-            // 翻页组不通过「删除再补入」离开原位（sanitize 会把它补到锁前，造成漂移）。
-            if (act == Qt::MoveAction && overPalette && overPalette()
-                && key != QLatin1String(DockLayout::Key::Pager)) {
-                // 拖回可用区 = 只移除被拖走的这一条（分隔线可重复）。
-                const QStringList next = DockLayout::removeAt(keys, sourceIndex, key);
-                if (next != keys && onChanged)
-                    onChanged(next);
+            const QColor ink(230, 231, 234);
+            if (key == QLatin1String(DockLayout::Key::Separator)) {
+                drag->setPixmap(dockSeparatorPixmap(ink));
+            } else if (key == QLatin1String(DockLayout::Key::ZoomValue)) {
+                drag->setPixmap(dockZoomCapsulePixmap(dockKeyLabel(key)));
             } else {
-                update();
+                const QString id = DockLayout::iconId(key);
+                drag->setPixmap(AppIcon::pixmap(id.isEmpty() ? QStringLiteral("dots") : id,
+                                               18, ink, AppIcon::Style::Regular, 2.0));
             }
+            pressed = -1;
+            drag->exec(Qt::MoveAction, Qt::MoveAction);
+            update();
         }
     }
 
@@ -792,6 +847,7 @@ public:
     explicit DockPaletteButton(QWidget *parent = nullptr) : QToolButton(parent)
     {
         setAutoRaise(true);
+        setFocusPolicy(Qt::StrongFocus);
         setCursor(Qt::OpenHandCursor);
         setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
         setIconSize(QSize(20, 20));
@@ -802,10 +858,25 @@ public:
 protected:
     void mouseDoubleClickEvent(QMouseEvent *e) override
     {
-        if (onActivate)
+        if (e->button() == Qt::LeftButton && onActivate) {
             onActivate(key);
+            e->accept();
+            return;
+        }
         QToolButton::mouseDoubleClickEvent(e);
     }
+    void keyPressEvent(QKeyEvent *e) override
+    {
+        if (onActivate && (e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter
+                           || e->key() == Qt::Key_Space)) {
+            if (!e->isAutoRepeat())
+                onActivate(key);
+            e->accept();
+            return;
+        }
+        QToolButton::keyPressEvent(e);
+    }
+
     void mousePressEvent(QMouseEvent *e) override
     {
         pressPos = e->position().toPoint();
@@ -815,8 +886,11 @@ protected:
     {
         if (e->buttons() & Qt::LeftButton
             && (e->position().toPoint() - pressPos).manhattanLength() >= QApplication::startDragDistance()) {
+            setDown(false);
             if (onDragStart)
                 onDragStart(key);
+            e->accept();
+            return;
         }
         QToolButton::mouseMoveEvent(e);
     }
@@ -824,12 +898,11 @@ private:
     QPoint pressPos;
 };
 
-// 可用区容器：只负责接住「预览条拖回」的合法落点（实际移除由拖动源按下标做）。
+// 可用区容器：在确认接受预览条的放置事件后，按源下标移除单个条目。
 class DockPaletteGrid : public QWidget
 {
 public:
     DockPreviewBar *preview = nullptr;
-    bool draggingOver = false;
 
     explicit DockPaletteGrid(QWidget *parent = nullptr) : QWidget(parent)
     {
@@ -839,22 +912,29 @@ public:
 protected:
     void dragEnterEvent(QDragEnterEvent *e) override
     {
-        if (acceptsPreviewMove(e)) {
-            draggingOver = true;
-            e->acceptProposedAction();
-        } else {
-            e->ignore();
-        }
-    }
-    void dragLeaveEvent(QDragLeaveEvent *) override { draggingOver = false; }
-    void dropEvent(QDropEvent *e) override
-    {
-        // 移除动作由拖动源按下标处理（#80）：分隔线可重复，不能在这里按 key 全删。
-        draggingOver = false;
         if (acceptsPreviewMove(e))
             e->acceptProposedAction();
         else
             e->ignore();
+    }
+    void dragMoveEvent(QDragMoveEvent *e) override
+    {
+        if (acceptsPreviewMove(e))
+            e->acceptProposedAction();
+        else
+            e->ignore();
+    }
+    void dropEvent(QDropEvent *e) override
+    {
+        if (!acceptsPreviewMove(e) || !preview->onChanged) {
+            e->ignore();
+            return;
+        }
+        const DockLayout::DragPayload drag = dockMimePayload(e->mimeData());
+        const QStringList next = DockLayout::removeAt(preview->keys, drag.sourceIndex, drag.key);
+        e->acceptProposedAction();
+        if (next != preview->keys)
+            preview->onChanged(next);
     }
 
 private:
@@ -3939,9 +4019,10 @@ void SettingsDialog::buildAppearancePage(QWidget *page)
     connect(m_dockStyleCombo, &QComboBox::currentIndexChanged, this,
             [this]() { refreshDockStyleCards(); });
 
-    // —— #9 工具栏按钮：上方横向预览，下方可用按钮区 ——
-    // 拖动改顺序、拖回可用区移除、双击可用按钮加到末尾；恢复默认一键回出厂序。
-    // 顺序变化即时下发到运行态并按现有设置流程写盘，取消/关闭由基线回滚。
+    // —— #9 / #69 工具栏按钮：上方横向预览，下方可用区 ——
+    // #69 定稿：可用区只列「尚未在当前布局中」的动作；分隔线是独立布局元素，
+    // 用竖线形态单独摆放、可反复添加。每次布局变化（拖入 / 拖回 / 双击 / 恢复默认）
+    // 都重建下方列表，保证上下不再出现同一项。
     {
         QWidget *toolSec = beginSection(page, tr("工具栏按钮"));
         QWidget *toolCard = groupCard(toolSec);
@@ -3976,6 +4057,7 @@ void SettingsDialog::buildAppearancePage(QWidget *page)
         hintRow->setSpacing(8);
         auto *hint = new QLabel(tr("点工具栏上的按钮可查看名称；拖回下方可用区即移除。"), toolHost);
         hint->setObjectName(QStringLiteral("setNote"));
+        hint->setWordWrap(true);
         hintRow->addWidget(hint, 1);
         auto *reset = new QPushButton(tr("恢复默认"), toolHost);
         reset->setObjectName(QStringLiteral("genNeutral"));
@@ -3983,6 +4065,11 @@ void SettingsDialog::buildAppearancePage(QWidget *page)
         reset->setFixedHeight(kGenCtrlH);
         hintRow->addWidget(reset, 0, Qt::AlignVCenter);
         toolHostLay->addLayout(hintRow);
+        // 固定控件/条件动作的三点提示：避免把「不在可用区」误判为缺失。
+        auto *tip = new QLabel(tr("双击下方按钮也可添加；翻页与滑条、底栏锁为固定控件；无损保存仅在旋转后条件显示。"), toolHost);
+        tip->setObjectName(QStringLiteral("setNote"));
+        tip->setWordWrap(true);
+        toolHostLay->addWidget(tip);
         if (toolLay)
             toolLay->addWidget(toolHost);
 
@@ -3991,35 +4078,29 @@ void SettingsDialog::buildAppearancePage(QWidget *page)
         auto *palLay = qobject_cast<QVBoxLayout *>(palCard->layout());
         auto *grid = new DockPaletteGrid(palCard);
         grid->preview = static_cast<DockPreviewBar *>(m_dockPreview);
-        auto *gridLay = new QGridLayout(grid);
-        gridLay->setContentsMargins(kGenRowPadX, 8, kGenRowPadX, 10);
-        gridLay->setHorizontalSpacing(4);
-        gridLay->setVerticalSpacing(4);
-        const QColor iconInk(QString::fromLatin1(UiStyle::pick("#d7d9dc", "#26282a")));
-        int col = 0;
-        int row = 0;
-        for (const QString &key : DockLayout::paletteOrder()) {
+        auto *gridRootLay = new QVBoxLayout(grid);
+        gridRootLay->setContentsMargins(kGenRowPadX, 8, kGenRowPadX, 10);
+        gridRootLay->setSpacing(6);
+        auto makePaletteButton = [this, grid](const QString &key) {
             auto *btn = new DockPaletteButton(grid);
             btn->key = key;
             btn->setText(dockKeyLabel(key));
-            if (key == QLatin1String(DockLayout::Key::Separator)) {
-                QPixmap pm(20, 20);
-                pm.fill(Qt::transparent);
-                QPainter pp(&pm);
-                pp.setPen(QPen(iconInk, 1));
-                pp.drawLine(3, 10, 17, 10);
-                btn->setIcon(QIcon(pm));
-            } else {
-                btn->setIcon(AppIcon::icon(DockLayout::iconId(key), iconInk, 20));
-            }
-            btn->onDragStart = [this, iconInk](const QString &k) {
+            if (key == QLatin1String(DockLayout::Key::ZoomValue))
+                btn->setIconSize(QSize(56, 20));
+            btn->onDragStart = [this](const QString &k) {
+                const QColor iconInk(QString::fromLatin1(UiStyle::pick("#d7d9dc", "#26282a")));
                 auto *drag = new QDrag(this);
                 auto *mime = new QMimeData;
                 mime->setData(QLatin1String(kDockMime), DockLayout::makeDragPayload(k).toUtf8());
                 drag->setMimeData(mime);
-                drag->setPixmap(AppIcon::pixmap(DockLayout::iconId(k).isEmpty()
-                                                    ? QStringLiteral("dots") : DockLayout::iconId(k),
-                                                18, iconInk, AppIcon::Style::Regular, 2.0));
+                if (k == QLatin1String(DockLayout::Key::Separator)) {
+                    drag->setPixmap(dockSeparatorPixmap(iconInk));
+                } else if (k == QLatin1String(DockLayout::Key::ZoomValue)) {
+                    drag->setPixmap(dockZoomCapsulePixmap(dockKeyLabel(k)));
+                } else {
+                    drag->setPixmap(AppIcon::pixmap(DockLayout::iconId(k), 18, iconInk,
+                                                    AppIcon::Style::Regular, 2.0));
+                }
                 drag->exec(Qt::CopyAction, Qt::CopyAction);
             };
             btn->onActivate = [this](const QString &k) {
@@ -4037,19 +4118,59 @@ void SettingsDialog::buildAppearancePage(QWidget *page)
                 }
                 applyDockLayout(next, true);
             };
-            gridLay->addWidget(btn, row, col);
-            if (++col >= 4) {
-                col = 0;
-                ++row;
+            return btn;
+        };
+
+        // 分隔线独立位：普通功能按钮网格之外的单独一行，竖线形态、始终可添加。
+        auto *sepRow = new QHBoxLayout;
+        sepRow->setContentsMargins(0, 0, 0, 0);
+        sepRow->setSpacing(8);
+        auto *sepBtn = makePaletteButton(QString::fromLatin1(DockLayout::Key::Separator));
+        sepBtn->setMinimumWidth(56);
+        sepRow->addWidget(sepBtn);
+        sepRow->addStretch(1);
+        gridRootLay->addLayout(sepRow);
+
+        auto *gridLay = new QGridLayout;
+        gridLay->setContentsMargins(0, 0, 0, 0);
+        gridLay->setHorizontalSpacing(4);
+        gridLay->setVerticalSpacing(4);
+        gridRootLay->addLayout(gridLay);
+
+        // 按钮按语义键复用：放置事件可能发生在 QDrag::exec 或双击处理期间。
+        QVector<DockPaletteButton *> paletteButtons;
+        for (const QString &key : DockLayout::availablePalette({}))
+            paletteButtons.append(makePaletteButton(key));
+
+        auto rebuildPalette = [this, gridLay, paletteButtons, sepBtn, lastInk = QColor()]() mutable {
+            const QColor ink(QString::fromLatin1(UiStyle::pick("#d7d9dc", "#26282a")));
+            const bool themeChanged = ink != lastInk;
+            if (themeChanged) {
+                lastInk = ink;
+                sepBtn->setIcon(QIcon(dockSeparatorPixmap(ink)));
             }
-        }
+            const QStringList available = DockLayout::availablePalette(m_dockKeys);
+            int index = 0;
+            for (DockPaletteButton *btn : paletteButtons) {
+                if (themeChanged) {
+                    if (btn->key == QLatin1String(DockLayout::Key::ZoomValue))
+                        btn->setIcon(QIcon(dockZoomCapsulePixmap(btn->text())));
+                    else
+                        btn->setIcon(AppIcon::icon(DockLayout::iconId(btn->key), ink, 20));
+                }
+                gridLay->removeWidget(btn);
+                const bool visible = available.contains(btn->key);
+                btn->setVisible(visible);
+                if (visible) {
+                    gridLay->addWidget(btn, index / 4, index % 4);
+                    ++index;
+                }
+            }
+        };
+        m_rebuildDockPalette = std::move(rebuildPalette);
         if (palLay)
             palLay->addWidget(grid);
 
-        static_cast<DockPreviewBar *>(m_dockPreview)->overPalette = [grid]() {
-            return grid->draggingOver
-                   || grid->rect().contains(grid->mapFromGlobal(QCursor::pos()));
-        };
         static_cast<DockPreviewBar *>(m_dockPreview)->onChanged = [this](const QStringList &keys) {
             applyDockLayout(keys, true);
         };
@@ -4065,6 +4186,7 @@ void SettingsDialog::buildAppearancePage(QWidget *page)
         if (DockLayout::isDefault(m_dockKeys))
             m_dockKeys = DockLayout::defaultOrder();
         static_cast<DockPreviewBar *>(m_dockPreview)->setKeys(m_dockKeys);
+        m_rebuildDockPalette();
     }
 
     // —— 主题 ——
@@ -4252,6 +4374,9 @@ void SettingsDialog::refreshDialogStyle()
     setStyleSheet(UiStyle::dialogQss() + extraQss());
     if (m_refreshAppMenuStyle) {
         m_refreshAppMenuStyle();
+    }
+    if (m_rebuildDockPalette) {
+        m_rebuildDockPalette();
     }
     update();
 }
@@ -8347,12 +8472,16 @@ void SettingsDialog::applyDockLayout(const QStringList &keys, bool persist)
             clean = DockLayout::defaultOrder();
         m_dockKeys = clean;
         static_cast<DockPreviewBar *>(m_dockPreview)->setKeys(clean);
+        if (m_rebuildDockPalette)
+            m_rebuildDockPalette();
         QMessageBox::warning(this, tr("设置"),
                              tr("底栏按钮布局未能即时生效：%1（已恢复原值）").arg(error));
         return;
     }
     m_dockKeys = clean;
     static_cast<DockPreviewBar *>(m_dockPreview)->setKeys(clean);
+    if (m_rebuildDockPalette)
+        m_rebuildDockPalette();
     if (!persist)
         return;
     if (DockLayout::isDefault(clean)) {
@@ -8537,6 +8666,8 @@ void SettingsDialog::rollbackImgProcBaseline()
                 baseKeys = DockLayout::defaultOrder();
             m_dockKeys = baseKeys;
             static_cast<DockPreviewBar *>(m_dockPreview)->setKeys(baseKeys);
+            if (m_rebuildDockPalette)
+                m_rebuildDockPalette();
         }
         for (LiveCheck &item : m_liveChecks) {
             if (key != QString::fromLatin1(item.key))
