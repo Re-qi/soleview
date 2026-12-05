@@ -32,6 +32,9 @@ if(PkgConfig_FOUND)
     pkg_check_modules(OPENEXR QUIET IMPORTED_TARGET OpenEXR)
     # S3a：直接挂安装包已随附的 libtiff-6.dll（qtiff 插件同源），零新增 DLL
     pkg_check_modules(LIBTIFF QUIET IMPORTED_TARGET libtiff-4)
+    # D3-1 M2：超大 JPEG 流式建层。动态链接复用包内已有的 libjpeg-8.dll
+    # （qjpeg/qtiff 已依赖），零新增 DLL、不改 NSI。
+    pkg_check_modules(LIBJPEG QUIET IMPORTED_TARGET libjpeg)
     # RAR4/RAR5 直读（候选 #41）：libarchive 可选，缺失时 RarArchive 退化为明确拒绝。
     pkg_check_modules(LIBARCHIVE QUIET IMPORTED_TARGET libarchive)
     # 大图全览降采样（#73 / #25 阶段一）：libpng 逐行读，缺失时 RegionProvider
@@ -360,6 +363,13 @@ else()
     message(FATAL_ERROR "S3a requires libtiff-4 via pkg-config (MSYS2 mingw-w64-libtiff)")
 endif()
 
+if(LIBJPEG_FOUND)
+    target_link_libraries(soleview PRIVATE PkgConfig::LIBJPEG)
+    target_compile_definitions(soleview PRIVATE HAS_LIBJPEG=1)
+else()
+    message(FATAL_ERROR "D3-1 M2 requires libjpeg via pkg-config (MSYS2 mingw-w64-libjpeg-turbo)")
+endif()
+
 # Windows 需要子系统 GUI；Qt 应用建议加 high-DPI 属性
 if(WIN32)
     set_target_properties(soleview PROPERTIES
@@ -606,6 +616,10 @@ if(BUILD_TESTING)
         target_compile_definitions(soleview-pngfacts-test PRIVATE ${SOLEVIEW_PNG_DEFS})
         target_link_libraries(soleview-pngfacts-test PRIVATE ${SOLEVIEW_PNG_LIBS})
     endif()
+    if(LIBJPEG_FOUND)
+        target_link_libraries(soleview-pngfacts-test PRIVATE PkgConfig::LIBJPEG)
+        target_compile_definitions(soleview-pngfacts-test PRIVATE HAS_LIBJPEG=1)
+    endif()
     add_test(NAME pngfacts.pure COMMAND soleview-pngfacts-test)
     soleview_reset_integrity_label(soleview-pngfacts-test)
 
@@ -628,8 +642,38 @@ if(BUILD_TESTING)
         target_compile_definitions(soleview-tilebuild-test PRIVATE ${SOLEVIEW_PNG_DEFS})
         target_link_libraries(soleview-tilebuild-test PRIVATE ${SOLEVIEW_PNG_LIBS})
     endif()
+    if(LIBJPEG_FOUND)
+        target_link_libraries(soleview-tilebuild-test PRIVATE PkgConfig::LIBJPEG)
+        target_compile_definitions(soleview-tilebuild-test PRIVATE HAS_LIBJPEG=1)
+    endif()
     add_test(NAME tilebuild.pure COMMAND soleview-tilebuild-test)
     soleview_reset_integrity_label(soleview-tilebuild-test)
+
+    # #25 D3-1 M2：JPEG/BMP 行源 + 逐带 ICC→sRGB 端到端（小图，字节级比对）。
+    add_executable(soleview-tilerowpump-test
+        tests/unit/tile_row_pump_test.cpp
+        src/TileRowPump.cpp
+        src/RegionProvider.cpp
+        src/TileBuilder.cpp
+        src/TileStore.cpp
+        src/MemoryBudgetLedger.cpp
+        src/DecodeService.cpp
+        src/DisplayFrame.cpp
+        src/ExifParser.cpp
+        src/ToneMap.cpp)
+    target_include_directories(soleview-tilerowpump-test PRIVATE src)
+    target_link_libraries(soleview-tilerowpump-test PRIVATE Qt6::Gui Qt6::Concurrent Qt6::Network)
+    if(LIBPNG_FOUND)
+        target_include_directories(soleview-tilerowpump-test PRIVATE ${LIBPNG_INCLUDE_DIRS})
+        target_compile_definitions(soleview-tilerowpump-test PRIVATE ${SOLEVIEW_PNG_DEFS})
+        target_link_libraries(soleview-tilerowpump-test PRIVATE ${SOLEVIEW_PNG_LIBS})
+    endif()
+    if(LIBJPEG_FOUND)
+        target_link_libraries(soleview-tilerowpump-test PRIVATE PkgConfig::LIBJPEG)
+        target_compile_definitions(soleview-tilerowpump-test PRIVATE HAS_LIBJPEG=1)
+    endif()
+    add_test(NAME tilerowpump.pure COMMAND soleview-tilerowpump-test)
+    soleview_reset_integrity_label(soleview-tilerowpump-test)
 
     # #50：异步删除纯逻辑（提示文案映射 / 防重复状态机 / 延迟 env），不依赖 COM。
     add_executable(soleview-async-trash-test
@@ -1157,6 +1201,10 @@ if(BUILD_TESTING)
         target_include_directories(soleview-imagecache-test PRIVATE ${LIBPNG_INCLUDE_DIRS})
         target_compile_definitions(soleview-imagecache-test PRIVATE ${SOLEVIEW_PNG_DEFS})
         target_link_libraries(soleview-imagecache-test PRIVATE ${SOLEVIEW_PNG_LIBS})
+    endif()
+    if(LIBJPEG_FOUND)
+        target_link_libraries(soleview-imagecache-test PRIVATE PkgConfig::LIBJPEG)
+        target_compile_definitions(soleview-imagecache-test PRIVATE HAS_LIBJPEG=1)
     endif()
     if(WIN32)
         target_link_libraries(soleview-imagecache-test PRIVATE windowscodecs gdiplus)

@@ -1,10 +1,14 @@
 #pragma once
 
-// #25 K2b：PNG 流式建层。一次 inflate 同时产出全览与多级瓦片，不整图驻留。
+// #25 K2b：流式建层（PNG/JPEG/BMP）。一次解码同时产出全览与多级瓦片，不整图驻留。
 //
 // 入口只有一个：build()。失败原因写 err（"not-eligible" / "budget" / "cancelled" /
 // 具体 IO 错误）。已完整建好的图直接返回 true（命中），不重复解码。
 // 线程契约：在后台车道调用；内部会 reserveInFlight 并在所有出口释放。
+//
+// useIcc：当前「使用 ICC」开关。带非 sRGB ICC 的 JPEG 只有开启时才进瓦片并逐带
+// 转 sRGB；关闭时 probe 直接回落整图（避免误命中转换过的瓦片缓存）。PNG 第一刀
+// 的 !hasIcc 规则不随它变化。
 
 #include "TileStore.h"
 
@@ -26,7 +30,8 @@ constexpr int kMaxLevels = 6;
 using OverviewHandler = std::function<void(const QImage &)>;
 
 bool build(const QString &path, const std::atomic<bool> *cancel = nullptr,
-           QString *err = nullptr, OverviewHandler onOverview = {});
+           QString *err = nullptr, OverviewHandler onOverview = {},
+           bool useIcc = true);
 
 // 纯函数：按源尺寸算层数（最小边缩到 ~350px 即停，至少 1 层）。
 int levelCountFor(const QSize &source);

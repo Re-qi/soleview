@@ -1,12 +1,12 @@
 #pragma once
 
-// #25 D3-1 M1：统一流式行源（短方案 §5）。
+// #25 D3-1：统一流式行源（短方案 §5）。
 //
 // 所有「流式建层」格式的唯一出口：只吐紧密排列的行带（RGB888 或 RGBA8888），
-// 不认识 TileStore、不认识 QWidget。M2/M3 新增 JpegRowPump/BmpRowPump/
-// TiffStripRowPump 时不再复制第三条解码管线。
+// 不认识 TileStore、不认识 QWidget。M1 落地 PNG，M2 增 JPEG/BMP，
+// M3 的 TiffStripRowPump 同样挂在这里，不再复制第三条解码管线。
 //
-// 线程契约：在后台车道创建与读取；open() 只读文件头，readRows() 逐行 inflate。
+// 线程契约：在后台车道创建与读取；open() 只读文件头，readRows() 逐行解码。
 
 #include <QColorSpace>
 #include <QSize>
@@ -19,6 +19,15 @@ namespace TileRowPump {
 // 与 RegionProvider/TileBuilder 共用的行带高度（256 行）。
 constexpr int kBandRows = 256;
 
+// 探测结果里格式只用于选行源与命中判据，不参与像素口径。
+enum class Format
+{
+    Unknown = 0,
+    Png,
+    Jpeg,
+    Bmp
+};
+
 class RowPump
 {
 public:
@@ -29,7 +38,7 @@ public:
 
     virtual QSize size() const = 0;
 
-    // 源色彩空间；无效 == sRGB 直通（M1 的 PNG 仍由 tileEligible 排除 ICC）。
+    // 源色彩空间；无效 == sRGB 直通（PNG 第一刀仍由 tileEligible 排除 ICC）。
     virtual QColorSpace colorSpace() const { return QColorSpace(); }
 
     // 行带每像素字节数：3=RGB888，4=RGBA8888（内存序 R,G,B,A）。
@@ -61,6 +70,115 @@ public:
     int channels() const override;
     int readRows(int want, uchar *dst, QString *err) override;
     bool alphaSeen() const override;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
+};
+
+// —— M2：JPEG / BMP 头事实与资格（纯函数，单测直接构造 facts 断言） ——
+
+// JPEG 白名单只看头：baseline、1/3 分量、Orientation==1、非算术编码。
+// hasIcc 只表示「存在可解析且非 sRGB 的 ICC」；useIcc==false 时带这种 ICC 的图
+// 必须回落整图，避免关闭 ICC 的视图误命中按 sRGB 转换过的瓦片缓存。
+struct JpegFacts
+{
+    bool valid = false;
+    int width = 0;
+    int height = 0;
+    int components = 0;        // 1=灰度，3=YCbCr/RGB；其余（CMYK/YCCK）回落
+    bool progressive = false;  // jpeg_has_multiple_scans（系数缓冲不可流式）
+    bool arithmetic = false;   // arith_code
+    int colorSpace = 0;        // libjpeg J_COLOR_SPACE（JCS_GRAYSCALE/YCbCr/RGB）
+    int orientation = 1;       // EXIF 0x0112；无 EXIF 或读不到按 1
+    bool hasIcc = false;       // 可解析且 != sRGB
+    QColorSpace icc;
+};
+
+// BMP 白名单事实。headerSize>=108 时额外检查 V4/V5 的 alpha 掩码与色彩空间标记。
+struct BmpFacts
+{
+    bool valid = false;
+    int width = 0;
+    int height = 0;            // 绝对值
+    bool topDown = false;      // 原始高度 < 0
+    int bitsPerPixel = 0;
+    quint32 compression = 0;   // 只接受 BI_RGB(0)
+    quint32 headerSize = 0;
+    quint32 colorsUsed = 0;
+    bool hasAlphaMask = false;
+    bool nonSrgbColorSpace = false;
+    bool embeddedJpegPng = false;
+    qint64 pixelOffset = 0;
+};
+
+bool jpegTileEligible(const JpegFacts &facts, bool useIcc);
+bool bmpTileEligible(const BmpFacts &facts);
+
+JpegFacts probeJpeg(const QString &path);
+BmpFacts probeBmp(const QString &path);
+
+// 统一探测入口（M2）：按扩展名 + 文件头判格式，返回资格与命中判据所需信息。
+// useIcc 即当前「使用 ICC」开关；PNG 第一刀的 !hasIcc 规则不随它变化。
+struct SourceInfo
+{
+    bool valid = false;        // 文件头可解析
+    bool eligible = false;     // 可走流式瓦片
+    Format format = Format::Unknown;
+    int width = 0;
+    int height = 0;
+    int requiredChannels = 3;  // 0=PNG 动态判定；JPEG/BMP 静态 3
+    int pngColorType = 0;      // 仅 PNG
+    bool hasNonSrgbIcc = false;
+    QColorSpace colorSpace;    // JPEG 的 ICC；PNG/BMP 无效
+    QString reason;            // eligible=false 时的短原因（调试/探针）
+
+    QSize size() const { return QSize(width, height); }
+};
+
+SourceInfo probe(const QString &path, bool useIcc);
+
+// —— M2：JPEG（libjpeg-turbo）与 BMP（QFile 原生按行）行源 ——
+
+class JpegRowPump : public RowPump
+{
+public:
+    explicit JpegRowPump(const QString &path);
+    ~JpegRowPump() override;
+
+    JpegRowPump(const JpegRowPump &) = delete;
+    JpegRowPump &operator=(const JpegRowPump &) = delete;
+
+    bool open(QString *err) override;
+    QSize size() const override;
+    QColorSpace colorSpace() const override;
+    int channels() const override;
+    int readRows(int want, uchar *dst, QString *err) override;
+
+    // open() 后可用：头事实（资格由 probe()/TileBuilder 再判一次）。
+    const JpegFacts &facts() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
+};
+
+class BmpRowPump : public RowPump
+{
+public:
+    explicit BmpRowPump(const QString &path);
+    ~BmpRowPump() override;
+
+    BmpRowPump(const BmpRowPump &) = delete;
+    BmpRowPump &operator=(const BmpRowPump &) = delete;
+
+    bool open(QString *err) override;
+    QSize size() const override;
+    QColorSpace colorSpace() const override;
+    int channels() const override;
+    int readRows(int want, uchar *dst, QString *err) override;
+
+    const BmpFacts &facts() const;
 
 private:
     struct Impl;

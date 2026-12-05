@@ -1,9 +1,24 @@
 #include "TileRowPump.h"
 
+#include "RegionProvider.h"
+
 #include <QFile>
+#include <QFileInfo>
+#include <QVector>
+
+#include <algorithm>
+#include <csetjmp>
+#include <cstring>
+#include <limits>
+#include <vector>
 
 #ifdef HAS_LIBPNG
 #include <png.h>
+#endif
+
+#ifdef HAS_LIBJPEG
+#include <jpeglib.h>
+#include <jerror.h>
 #endif
 
 namespace TileRowPump {
@@ -37,6 +52,132 @@ void pngErrorCallback(png_structp png, png_const_charp msg)
 }
 
 #endif   // HAS_LIBPNG
+
+// —— 小端读取（BMP / EXIF） ——
+quint16 le16(const uchar *p)
+{
+    return quint16(p[0]) | (quint16(p[1]) << 8);
+}
+
+quint32 le32(const uchar *p)
+{
+    return quint32(p[0]) | (quint32(p[1]) << 8) | (quint32(p[2]) << 16)
+           | (quint32(p[3]) << 24);
+}
+
+// EXIF APP1 里找 Orientation(0x0112)。无 EXIF / 解析不了 / 值不在 1..8 一律按 1。
+int exifOrientation(const uchar *data, quint32 len)
+{
+    if (!data || len < 14 || std::memcmp(data, "Exif\0\0", 6) != 0) {
+        return 1;
+    }
+    const uchar *t = data + 6;
+    const quint32 n = len - 6;
+    if (n < 8) {
+        return 1;
+    }
+    bool little = false;
+    if (t[0] == 'I' && t[1] == 'I') {
+        little = true;
+    } else if (t[0] == 'M' && t[1] == 'M') {
+        little = false;
+    } else {
+        return 1;
+    }
+    auto rd16 = [&](quint32 off) -> quint32 {
+        if (off + 2 > n) return 0;
+        return little ? (quint32(t[off]) | (quint32(t[off + 1]) << 8))
+                      : ((quint32(t[off]) << 8) | quint32(t[off + 1]));
+    };
+    auto rd32 = [&](quint32 off) -> quint32 {
+        if (off + 4 > n) return 0;
+        return little ? (quint32(t[off]) | (quint32(t[off + 1]) << 8)
+                        | (quint32(t[off + 2]) << 16) | (quint32(t[off + 3]) << 24))
+                      : ((quint32(t[off]) << 24) | (quint32(t[off + 1]) << 16)
+                         | (quint32(t[off + 2]) << 8) | quint32(t[off + 3]));
+    };
+    if (rd16(2) != 42) {
+        return 1;
+    }
+    const quint32 ifd = rd32(4);
+    if (ifd + 2 > n) {
+        return 1;
+    }
+    const quint32 count = rd16(ifd);
+    for (quint32 i = 0; i < count; ++i) {
+        const quint32 e = ifd + 2 + i * 12;
+        if (e + 12 > n) {
+            break;
+        }
+        if (rd16(e) == 0x0112) {
+            const quint32 type = rd16(e + 2);
+            const quint32 value = rd16(e + 8);
+            if (type == 3 && value >= 1 && value <= 8) {
+                return int(value);
+            }
+            break;
+        }
+    }
+    return 1;
+}
+
+// —— BMP 头解析（probe 与 BmpRowPump 共用，file 需已打开且指向文件头） ——
+bool parseBmpHeader(QFile &file, BmpFacts *out)
+{
+    const QByteArray head = file.read(14 + 124);
+    if (head.size() < 14 + 40) {
+        return false;
+    }
+    const uchar *p = reinterpret_cast<const uchar *>(head.constData());
+    if (p[0] != 'B' || p[1] != 'M') {
+        return false;
+    }
+    BmpFacts f;
+    f.pixelOffset = qint64(le32(p + 10));
+    f.headerSize = le32(p + 14);
+    if (f.headerSize < 40 || f.headerSize > 124 || head.size() < int(14 + f.headerSize)) {
+        return false;
+    }
+    const qint32 w = qint32(le32(p + 18));
+    const qint32 hRaw = qint32(le32(p + 22));
+    if (w <= 0 || hRaw == 0 || hRaw == std::numeric_limits<qint32>::min()) {
+        return false;
+    }
+    f.width = int(w);
+    f.height = int(hRaw < 0 ? -hRaw : hRaw);
+    f.topDown = hRaw < 0;
+    f.bitsPerPixel = int(le16(p + 28));
+    f.compression = le32(p + 30);
+    f.colorsUsed = le32(p + 46);
+    if (f.compression == 4 || f.compression == 5) {
+        f.embeddedJpegPng = true;   // BI_JPEG / BI_PNG
+    }
+    // BITMAPV4HEADER/BITMAPV5HEADER：alpha 掩码与色彩空间标记。
+    if (f.headerSize >= 108) {
+        const quint32 alphaMask = le32(p + 14 + 52);
+        const quint32 csType = le32(p + 14 + 56);
+        bool nonDefaultEndpoints = false;
+        for (int off = 60; off <= 92; off += 4) {
+            if (le32(p + 14 + off) != 0) {
+                nonDefaultEndpoints = true;
+                break;
+            }
+        }
+        for (int off = 96; off <= 104; off += 4) {
+            if (le32(p + 14 + off) != 0) {
+                nonDefaultEndpoints = true;
+                break;
+            }
+        }
+        f.hasAlphaMask = alphaMask != 0;
+        // 1=LCS_sRGB；0=LCS_CALIBRATED_RGB，只有端点/伽马全缺省时才视作 sRGB。
+        f.nonSrgbColorSpace = (csType != 0 && csType != 1)
+                              || (csType == 0 && nonDefaultEndpoints);
+    }
+    f.valid = true;
+    *out = f;
+    return true;
+}
 
 } // namespace
 
@@ -237,6 +378,642 @@ int PngRowPump::readRows(int want, uchar *dst, QString *err)
 bool PngRowPump::alphaSeen() const
 {
     return m_impl->alphaSeen;
+}
+
+// ======================= M2：JPEG / BMP =======================
+
+namespace {
+
+#ifdef HAS_LIBJPEG
+
+constexpr int kJpegBufferBytes = 65536;
+
+struct JpegErrorMgr
+{
+    jpeg_error_mgr pub;
+    jmp_buf jump;
+};
+
+struct JpegIo
+{
+    jpeg_source_mgr pub;
+    QFile *file = nullptr;
+    JOCTET *buffer = nullptr;
+    bool eoiInserted = false;
+};
+
+void jpegErrorExit(j_common_ptr cinfo)
+{
+    auto *e = reinterpret_cast<JpegErrorMgr *>(cinfo->err);
+    longjmp(e->jump, 1);
+}
+
+void jpegSilentMessage(j_common_ptr cinfo)
+{
+    Q_UNUSED(cinfo);
+}
+
+boolean jpegFillInput(j_decompress_ptr cinfo)
+{
+    auto *io = reinterpret_cast<JpegIo *>(cinfo->src);
+    qint64 n = 0;
+    if (io->file && io->file->isOpen()) {
+        n = io->file->read(reinterpret_cast<char *>(io->buffer), kJpegBufferBytes);
+        if (n < 0) {
+            n = 0;
+        }
+    }
+    if (n == 0) {
+        // 扫描行没读完就 EOF：给一次伪 EOI 让解码器退出。行数不足由
+        // TileBuilder 的 rowsL0 != height / incomplete-levels 兜底回落整图。
+        io->buffer[0] = 0xFF;
+        io->buffer[1] = JPEG_EOI;
+        io->pub.next_input_byte = io->buffer;
+        io->pub.bytes_in_buffer = 2;
+        io->eoiInserted = true;
+        return TRUE;
+    }
+    io->pub.next_input_byte = io->buffer;
+    io->pub.bytes_in_buffer = size_t(n);
+    return TRUE;
+}
+
+void jpegSkipInput(j_decompress_ptr cinfo, long numBytes)
+{
+    auto *io = reinterpret_cast<JpegIo *>(cinfo->src);
+    if (numBytes <= 0) {
+        return;
+    }
+    if (size_t(numBytes) <= io->pub.bytes_in_buffer) {
+        io->pub.next_input_byte += numBytes;
+        io->pub.bytes_in_buffer -= size_t(numBytes);
+        return;
+    }
+    const qint64 remaining = qint64(numBytes) - qint64(io->pub.bytes_in_buffer);
+    io->pub.bytes_in_buffer = 0;
+    io->pub.next_input_byte = io->buffer;
+    if (io->file) {
+        io->file->seek(io->file->pos() + remaining);
+    }
+}
+
+void jpegTermSource(j_decompress_ptr cinfo)
+{
+    Q_UNUSED(cinfo);
+}
+
+// APP2 ICC_PROFILE 分片按 sequence 拼接；缺片/超限返回空（按无 ICC 直通）。
+QByteArray iccProfileFromMarkers(j_decompress_ptr cinfo)
+{
+    QVector<QByteArray> chunks;
+    int total = 0;
+    for (jpeg_saved_marker_ptr m = cinfo->marker_list; m; m = m->next) {
+        if (m->marker != JPEG_APP0 + 2 || m->data_length < 14) {
+            continue;
+        }
+        if (std::memcmp(m->data, "ICC_PROFILE\0", 12) != 0) {
+            continue;
+        }
+        const int seq = m->data[12];
+        const int count = m->data[13];
+        if (seq < 1 || count < 1 || seq > count) {
+            continue;
+        }
+        if (total == 0) {
+            total = count;
+            chunks.resize(total);
+        }
+        if (count != total) {
+            continue;
+        }
+        chunks[seq - 1] = QByteArray(reinterpret_cast<const char *>(m->data + 14),
+                                     int(m->data_length) - 14);
+    }
+    if (total <= 0) {
+        return QByteArray();
+    }
+    QByteArray out;
+    for (const QByteArray &c : chunks) {
+        if (c.isEmpty()) {
+            return QByteArray();   // 缺片：宁可直通，不拼半张 profile
+        }
+        out.append(c);
+    }
+    if (out.size() > (8 << 20)) {
+        return QByteArray();
+    }
+    return out;
+}
+
+int orientationFromMarkers(j_decompress_ptr cinfo)
+{
+    for (jpeg_saved_marker_ptr m = cinfo->marker_list; m; m = m->next) {
+        if (m->marker == JPEG_APP0 + 1 && m->data_length >= 6
+            && std::memcmp(m->data, "Exif\0\0", 6) == 0) {
+            return exifOrientation(m->data, m->data_length);
+        }
+    }
+    return 1;
+}
+
+#else   // !HAS_LIBJPEG
+
+struct JpegErrorMgr
+{
+    jmp_buf jump;
+};
+
+struct JpegIo
+{
+    QFile *file = nullptr;
+};
+
+#endif   // HAS_LIBJPEG
+
+} // namespace
+
+struct JpegRowPump::Impl
+{
+    QFile file;
+    QSize size;
+    QColorSpace colorSpace;
+    JpegFacts facts;
+    bool failed = false;
+    int rowsRead = 0;
+#ifdef HAS_LIBJPEG
+    jpeg_decompress_struct cinfo{};
+    JpegErrorMgr err{};
+    JpegIo io{};
+    std::vector<JOCTET> buffer;
+    bool created = false;
+#endif
+};
+
+JpegRowPump::JpegRowPump(const QString &path)
+    : m_impl(std::make_unique<Impl>())
+{
+    m_impl->file.setFileName(path);
+}
+
+JpegRowPump::~JpegRowPump()
+{
+#ifdef HAS_LIBJPEG
+    if (m_impl->created) {
+        jpeg_destroy_decompress(&m_impl->cinfo);
+    }
+#endif
+}
+
+bool JpegRowPump::open(QString *err)
+{
+#ifdef HAS_LIBJPEG
+    Impl *d = m_impl.get();
+    if (!d->file.open(QIODevice::ReadOnly)) {
+        d->failed = true;
+        if (err) *err = QStringLiteral("open failed");
+        return false;
+    }
+    d->buffer.resize(kJpegBufferBytes);
+    d->io.file = &d->file;
+    d->io.buffer = d->buffer.data();
+    d->io.pub.init_source = [](j_decompress_ptr) {};
+    d->io.pub.fill_input_buffer = jpegFillInput;
+    d->io.pub.skip_input_data = jpegSkipInput;
+    d->io.pub.resync_to_restart = jpeg_resync_to_restart;
+    d->io.pub.term_source = jpegTermSource;
+
+    d->cinfo.err = jpeg_std_error(&d->err.pub);
+    d->err.pub.error_exit = jpegErrorExit;
+    d->err.pub.output_message = jpegSilentMessage;
+    if (setjmp(d->err.jump)) {
+        d->failed = true;
+        if (err) *err = QStringLiteral("libjpeg error");
+        return false;
+    }
+    jpeg_create_decompress(&d->cinfo);
+    d->created = true;
+    // APP1=EXIF Orientation，APP2=ICC_PROFILE；都必须在上面的 read_header 前登记。
+    jpeg_save_markers(&d->cinfo, JPEG_APP0 + 1, 0xFFFF);
+    jpeg_save_markers(&d->cinfo, JPEG_APP0 + 2, 0xFFFF);
+    d->cinfo.src = &d->io.pub;
+    jpeg_read_header(&d->cinfo, TRUE);
+
+    JpegFacts &f = d->facts;
+    f.valid = true;
+    f.width = int(d->cinfo.image_width);
+    f.height = int(d->cinfo.image_height);
+    f.components = int(d->cinfo.num_components);
+    f.progressive = jpeg_has_multiple_scans(&d->cinfo) != FALSE;
+    f.arithmetic = d->cinfo.arith_code != FALSE;
+    f.colorSpace = int(d->cinfo.jpeg_color_space);
+    f.orientation = orientationFromMarkers(&d->cinfo);
+    const QByteArray icc = iccProfileFromMarkers(&d->cinfo);
+    if (!icc.isEmpty()) {
+        const QColorSpace cs = QColorSpace::fromIccProfile(icc);
+        // 无效 / == sRGB 都按 DisplayFrame 同口径直通：不转换也不设色彩空间。
+        if (cs.isValid() && cs != QColorSpace::SRgb) {
+            f.hasIcc = true;
+            f.icc = cs;
+            d->colorSpace = cs;
+        }
+    }
+
+    // 结构性白名单（与 ICC/Orientation 策略无关，进得越早越安全）：
+    // progressive/算术编码不可流式，CMYK/YCCK 无法按 JCS_RGB 直接出 3 通道。
+    if (f.progressive || f.arithmetic) {
+        d->failed = true;
+        if (err) {
+            *err = QString::fromLatin1(f.progressive ? "progressive jpeg" : "arithmetic jpeg");
+        }
+        return false;
+    }
+    if (f.components != 1 && f.components != 3) {
+        d->failed = true;
+        if (err) *err = QStringLiteral("unsupported jpeg components");
+        return false;
+    }
+    if (d->cinfo.jpeg_color_space != JCS_GRAYSCALE && d->cinfo.jpeg_color_space != JCS_RGB
+        && d->cinfo.jpeg_color_space != JCS_YCbCr) {
+        d->failed = true;
+        if (err) *err = QStringLiteral("unsupported jpeg colorspace");
+        return false;
+    }
+    d->cinfo.out_color_space = JCS_RGB;
+    jpeg_start_decompress(&d->cinfo);
+    if (d->cinfo.output_components != 3) {
+        d->failed = true;
+        if (err) *err = QStringLiteral("jpeg output is not rgb");
+        return false;
+    }
+    d->size = QSize(int(d->cinfo.output_width), int(d->cinfo.output_height));
+    return true;
+#else
+    Q_UNUSED(err);
+    m_impl->failed = true;
+    return false;
+#endif
+}
+
+QSize JpegRowPump::size() const
+{
+    return m_impl->size;
+}
+
+QColorSpace JpegRowPump::colorSpace() const
+{
+    return m_impl->colorSpace;
+}
+
+int JpegRowPump::channels() const
+{
+    return 3;
+}
+
+int JpegRowPump::readRows(int want, uchar *dst, QString *err)
+{
+#ifdef HAS_LIBJPEG
+    Impl *d = m_impl.get();
+    if (!dst || want <= 0) {
+        return 0;
+    }
+    if (d->failed) {
+        if (err) *err = QStringLiteral("pump not open");
+        return -1;
+    }
+    if (d->rowsRead >= d->size.height()) {
+        return 0;
+    }
+    if (setjmp(d->err.jump)) {
+        d->failed = true;
+        if (err) *err = QStringLiteral("libjpeg error");
+        return -1;
+    }
+    const int width = d->size.width();
+    const int height = d->size.height();
+    int n = 0;
+    for (; n < want && d->rowsRead < height; ++n) {
+        JSAMPROW row = dst + size_t(n) * size_t(width) * 3;
+        if (jpeg_read_scanlines(&d->cinfo, &row, 1) != 1) {
+            break;   // 截断/挂起：按 EOF 处理，交由上层行数校验回落
+        }
+        ++d->rowsRead;
+    }
+    if (d->rowsRead >= height && !d->io.eoiInserted) {
+        jpeg_finish_decompress(&d->cinfo);
+    }
+    return n;
+#else
+    Q_UNUSED(want);
+    Q_UNUSED(dst);
+    Q_UNUSED(err);
+    return -1;
+#endif
+}
+
+const JpegFacts &JpegRowPump::facts() const
+{
+    return m_impl->facts;
+}
+
+struct BmpRowPump::Impl
+{
+    QFile file;
+    QSize size;
+    BmpFacts facts;
+    int stride = 0;
+    QVector<QRgb> palette;
+    int rowsRead = 0;
+    bool failed = false;
+    std::vector<uchar> block;
+};
+
+BmpRowPump::BmpRowPump(const QString &path)
+    : m_impl(std::make_unique<Impl>())
+{
+    m_impl->file.setFileName(path);
+}
+
+BmpRowPump::~BmpRowPump() = default;
+
+bool BmpRowPump::open(QString *err)
+{
+    Impl *d = m_impl.get();
+    if (!d->file.open(QIODevice::ReadOnly)) {
+        d->failed = true;
+        if (err) *err = QStringLiteral("open failed");
+        return false;
+    }
+    BmpFacts f;
+    if (!parseBmpHeader(d->file, &f) || !bmpTileEligible(f)) {
+        d->failed = true;
+        if (err) *err = QStringLiteral("unsupported bmp");
+        return false;
+    }
+    d->facts = f;
+    d->stride = int(((qint64(f.bitsPerPixel) * qint64(f.width) + 31) / 32) * 4);
+    const qint64 dataBytes = qint64(d->stride) * qint64(f.height);
+    if (f.pixelOffset <= 0 || f.pixelOffset + dataBytes > d->file.size()) {
+        d->failed = true;
+        if (err) *err = QStringLiteral("bmp truncated");
+        return false;
+    }
+    if (f.bitsPerPixel <= 8) {
+        const int count = f.colorsUsed > 0
+                              ? int(qMin<quint32>(f.colorsUsed, 256))
+                              : (1 << f.bitsPerPixel);
+        const qint64 paletteOffset = 14 + qint64(f.headerSize);
+        d->palette.resize(count);
+        if (!d->file.seek(paletteOffset)) {
+            d->failed = true;
+            if (err) *err = QStringLiteral("bmp palette seek");
+            return false;
+        }
+        QByteArray entries = d->file.read(qint64(count) * 4);
+        if (entries.size() < count * 4) {
+            d->failed = true;
+            if (err) *err = QStringLiteral("bmp palette short");
+            return false;
+        }
+        const uchar *p = reinterpret_cast<const uchar *>(entries.constData());
+        for (int i = 0; i < count; ++i) {
+            d->palette[i] = qRgb(p[i * 4 + 2], p[i * 4 + 1], p[i * 4 + 0]);
+        }
+    }
+    d->size = QSize(f.width, f.height);
+    return true;
+}
+
+QSize BmpRowPump::size() const
+{
+    return m_impl->size;
+}
+
+QColorSpace BmpRowPump::colorSpace() const
+{
+    return QColorSpace();   // 非 sRGB 标记的 BMP 已在 probe 阶段回落
+}
+
+int BmpRowPump::channels() const
+{
+    return 3;
+}
+
+int BmpRowPump::readRows(int want, uchar *dst, QString *err)
+{
+    Impl *d = m_impl.get();
+    if (!dst || want <= 0) {
+        return 0;
+    }
+    if (d->failed) {
+        if (err) *err = QStringLiteral("pump not open");
+        return -1;
+    }
+    const int height = d->size.height();
+    if (d->rowsRead >= height) {
+        return 0;
+    }
+    const int n = qMin(want, height - d->rowsRead);
+    const int stride = d->stride;
+    const qint64 blockBytes = qint64(n) * qint64(stride);
+    // bottom-up 的「输出行 y0..y0+n-1」在文件里是连续的一段（自下而上），
+    // 一次 seek + 一次 read 整带读入，再按行反序；绝不逐行 seek。
+    const qint64 blockStart = d->facts.topDown
+                                  ? d->facts.pixelOffset + qint64(d->rowsRead) * stride
+                                  : d->facts.pixelOffset
+                                        + qint64(height - (d->rowsRead + n)) * stride;
+    d->block.resize(size_t(blockBytes));
+    if (!d->file.seek(blockStart)
+        || d->file.read(reinterpret_cast<char *>(d->block.data()), blockBytes) != blockBytes) {
+        d->failed = true;
+        if (err) *err = QStringLiteral("bmp read short");
+        return -1;
+    }
+    const int width = d->size.width();
+    const int bpp = d->facts.bitsPerPixel;
+    for (int i = 0; i < n; ++i) {
+        const uchar *src = d->block.data()
+                           + size_t(d->facts.topDown ? i : (n - 1 - i)) * size_t(stride);
+        uchar *out = dst + size_t(i) * size_t(width) * 3;
+        if (bpp == 24) {
+            for (int x = 0; x < width; ++x) {
+                const uchar *p = src + size_t(x) * 3;
+                out[size_t(x) * 3 + 0] = p[2];
+                out[size_t(x) * 3 + 1] = p[1];
+                out[size_t(x) * 3 + 2] = p[0];
+            }
+        } else if (bpp == 32) {
+            // 第 4 字节按 Windows 惯例一律忽略（即使非 255 也视作不透明）。
+            for (int x = 0; x < width; ++x) {
+                const uchar *p = src + size_t(x) * 4;
+                out[size_t(x) * 3 + 0] = p[2];
+                out[size_t(x) * 3 + 1] = p[1];
+                out[size_t(x) * 3 + 2] = p[0];
+            }
+        } else if (bpp == 8) {
+            for (int x = 0; x < width; ++x) {
+                const QRgb c = d->palette.at(src[x]);
+                out[size_t(x) * 3 + 0] = uchar(qRed(c));
+                out[size_t(x) * 3 + 1] = uchar(qGreen(c));
+                out[size_t(x) * 3 + 2] = uchar(qBlue(c));
+            }
+        } else if (bpp == 4) {
+            for (int x = 0; x < width; ++x) {
+                const uchar byte = src[x >> 1];
+                const int idx = (x & 1) ? int(byte & 0x0F) : int(byte >> 4);
+                const QRgb c = d->palette.at(idx);
+                out[size_t(x) * 3 + 0] = uchar(qRed(c));
+                out[size_t(x) * 3 + 1] = uchar(qGreen(c));
+                out[size_t(x) * 3 + 2] = uchar(qBlue(c));
+            }
+        } else {   // 1bpp：bit7 是行内第一个像素
+            for (int x = 0; x < width; ++x) {
+                const uchar byte = src[x >> 3];
+                const int idx = (byte >> (7 - (x & 7))) & 1;
+                const QRgb c = d->palette.at(idx);
+                out[size_t(x) * 3 + 0] = uchar(qRed(c));
+                out[size_t(x) * 3 + 1] = uchar(qGreen(c));
+                out[size_t(x) * 3 + 2] = uchar(qBlue(c));
+            }
+        }
+    }
+    d->rowsRead += n;
+    return n;
+}
+
+const BmpFacts &BmpRowPump::facts() const
+{
+    return m_impl->facts;
+}
+
+// —— 资格纯函数 ——
+
+bool jpegTileEligible(const JpegFacts &facts, bool useIcc)
+{
+    if (!facts.valid) {
+        return false;
+    }
+    if (facts.progressive || facts.arithmetic) {
+        return false;
+    }
+    if (facts.components != 1 && facts.components != 3) {
+        return false;   // CMYK / YCCK
+    }
+    if (facts.orientation != 1) {
+        return false;   // 90°/180° 无法流式，旋转属于显示层另一刀
+    }
+    // 带非 sRGB ICC 的图只在用户开启 ICC 时进瓦片：关闭 ICC 的视图必须回落
+    // 整图，绝不能命中按 sRGB 转换过的瓦片缓存。
+    if (facts.hasIcc && !useIcc) {
+        return false;
+    }
+    return true;
+}
+
+bool bmpTileEligible(const BmpFacts &facts)
+{
+    if (!facts.valid) {
+        return false;
+    }
+    if (facts.compression != 0 || facts.embeddedJpegPng) {
+        return false;   // BI_RLE4/RLE8、BI_BITFIELDS、内嵌 JPEG/PNG
+    }
+    if (facts.hasAlphaMask || facts.nonSrgbColorSpace) {
+        return false;   // V4/V5 带 alpha 掩码或非 sRGB 标记
+    }
+    switch (facts.bitsPerPixel) {
+    case 1:
+    case 4:
+    case 8:
+    case 24:
+    case 32:
+        return true;
+    default:
+        return false;
+    }
+}
+
+JpegFacts probeJpeg(const QString &path)
+{
+    JpegRowPump pump(path);
+    QString err;
+    pump.open(&err);   // 失败也可能是结构性白名单拒绝，facts 仍然可信
+    return pump.facts();
+}
+
+BmpFacts probeBmp(const QString &path)
+{
+    BmpFacts facts;
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        return facts;
+    }
+    parseBmpHeader(file, &facts);
+    return facts;
+}
+
+SourceInfo probe(const QString &path, bool useIcc)
+{
+    SourceInfo info;
+    const QString suffix = QFileInfo(path).suffix().toLower();
+    if (suffix == QLatin1String("png")) {
+        const RegionProvider::PngFacts f = RegionProvider::probeFacts(path);
+        info.format = Format::Png;
+        info.valid = f.valid;
+        info.width = f.w;
+        info.height = f.h;
+        info.pngColorType = f.colorType;
+        info.requiredChannels = 0;   // 首遍实测 alpha 后才定 3/4
+        info.eligible = f.valid && RegionProvider::tileEligible(f);
+        if (!info.eligible) {
+            info.reason = QStringLiteral("png-not-eligible");
+        }
+        return info;
+    }
+    if (suffix == QLatin1String("jpg") || suffix == QLatin1String("jpeg")
+        || suffix == QLatin1String("jpe")) {
+        const JpegFacts f = probeJpeg(path);
+        info.format = Format::Jpeg;
+        info.valid = f.valid;
+        info.width = f.width;
+        info.height = f.height;
+        info.requiredChannels = 3;
+        info.hasNonSrgbIcc = f.hasIcc;
+        info.colorSpace = f.icc;
+        info.eligible = jpegTileEligible(f, useIcc);
+        if (!info.eligible) {
+            if (!f.valid) {
+                info.reason = QStringLiteral("jpeg-header-invalid");
+            } else if (f.progressive) {
+                info.reason = QStringLiteral("jpeg-progressive");
+            } else if (f.arithmetic) {
+                info.reason = QStringLiteral("jpeg-arithmetic");
+            } else if (f.components != 1 && f.components != 3) {
+                info.reason = QStringLiteral("jpeg-cmyk");
+            } else if (f.orientation != 1) {
+                info.reason = QStringLiteral("jpeg-orientation");
+            } else if (f.hasIcc && !useIcc) {
+                info.reason = QStringLiteral("jpeg-icc-disabled");
+            } else {
+                info.reason = QStringLiteral("jpeg-not-eligible");
+            }
+        }
+        return info;
+    }
+    if (suffix == QLatin1String("bmp")) {
+        const BmpFacts f = probeBmp(path);
+        info.format = Format::Bmp;
+        info.valid = f.valid;
+        info.width = f.width;
+        info.height = f.height;
+        info.requiredChannels = 3;
+        info.eligible = bmpTileEligible(f);
+        if (!info.eligible) {
+            info.reason = f.valid ? QStringLiteral("bmp-not-eligible")
+                                  : QStringLiteral("bmp-header-invalid");
+        }
+        return info;
+    }
+    return info;
 }
 
 } // namespace TileRowPump

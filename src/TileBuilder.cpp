@@ -1,8 +1,10 @@
 #include "TileBuilder.h"
 
+#include "DecodeLimits.h"
 #include "DecodeService.h"
 #include "MemoryBudgetLedger.h"
 #include "RegionProvider.h"
+#include "TileRowPump.h"
 #include "TileStore.h"
 
 #include <QDateTime>
@@ -20,6 +22,7 @@
 
 #include <functional>
 #include <cstring>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -206,6 +209,7 @@ public:
 
     // 首遍实测到 alpha<255 → 建 4ch RGBA 瓦片；否则 3ch（不透明图零膨胀）。
     bool wantsAlpha() const override { return m_channels == 4; }
+    int channels() const { return m_channels; }
 
     void onBandReady(int level, int bandRows, const uchar *band, int width) override
     {
@@ -386,6 +390,111 @@ private:
     QString m_err;
 };
 
+// 全览目标尺寸：与 RegionProvider::clampTarget 同口径（2048 框、等比、不放大）。
+QSize overviewTarget(const QSize &src, const QSize &maxSize)
+{
+    QSize box = maxSize;
+    if (!box.isValid() || box.width() <= 0 || box.height() <= 0) {
+        box = QSize(2048, qMax(1, int(qint64(src.height()) * 2048 / qMax(1, src.width()))));
+    }
+    if (src.width() <= box.width() && src.height() <= box.height()) {
+        return src;
+    }
+    QSize target = src;
+    target.scale(box, Qt::KeepAspectRatio);
+    return (target.width() > 0 && target.height() > 0) ? target : src;
+}
+
+// 提交一次建层：校验每层行数 → overview 落盘（可选）→ 单图上限 → complete manifest。
+// 调用方负责失败时持锁清理（guard.removeOnExit）。sink 内部的 finish() 也在这里做，
+// PNG/JPEG/BMP 三条路径共用同一提交口径。
+bool commitBuild(const TileStore::Key &key, const QSize &src, int levels, Sink *sink,
+                 const QImage &overview, int channels, qint64 imageCap, QString *err)
+{
+    if (sink->failed()) {
+        if (err) *err = sink->error();
+        return false;
+    }
+    sink->finish();
+    if (sink->failed()) {
+        if (err) *err = sink->error();
+        return false;
+    }
+    const int rowsL0 = sink->writtenRowsL0();
+    if (rowsL0 <= 0) {
+        if (err) *err = QStringLiteral("no-rows");
+        return false;
+    }
+    // 奇数高度/残带必须在每层补齐；缺行时宁可回落整图，也不写 complete=1 的残缺金字塔。
+    if (rowsL0 != src.height() || !sink->completeLevels()) {
+        if (err) *err = QStringLiteral("incomplete-levels");
+        return false;
+    }
+
+    TileStore::Manifest m;
+    m.key = key;
+    m.source = src;
+    for (int l = 0; l < levels; ++l) {
+        TileStore::LevelDesc d;
+        d.width = levelSize(src, l).width();
+        d.height = levelSize(src, l).height();
+        d.cols = (d.width + kTile - 1) / kTile;
+        d.rows = (d.height + kTile - 1) / kTile;
+        m.levels.append(d);
+    }
+    m.complete = true;
+    m.l0Complete = true;
+    m.alphaChecked = true;   // 首遍已实测 alpha / JPEG·BMP 静态无 alpha，都可信
+    m.channels = channels;
+    m.rowsDoneL0 = rowsL0;
+    m.builtAt = QDateTime::currentSecsSinceEpoch();
+    m.lastUsed = m.builtAt;
+
+    // 全览垫底帧：先落盘并验证，最后才写 complete manifest。
+    // complete=1 是唯一的提交点，绝不出现「宣告完整却没有 overview.png」的目录。
+    if (!overview.isNull()) {
+        const QString dir = TileStore::storeDir(key);
+        const QString tmp = dir + QStringLiteral("/overview.png.tmp");
+        const QString finalPath = dir + QStringLiteral("/overview.png");
+        if (!overview.save(tmp, "PNG")) {
+            if (err) *err = QStringLiteral("overview-save-failed");
+            return false;
+        }
+        if (!QFile::rename(tmp, finalPath)) {
+            if (err) *err = QStringLiteral("overview-rename-failed");
+            return false;
+        }
+        const QFileInfo oi(finalPath);
+        if (!oi.isFile() || oi.size() <= 0) {
+            if (err) *err = QStringLiteral("overview-empty");
+            return false;
+        }
+        QImageReader reader(finalPath);
+        if (!reader.canRead() || reader.read().isNull()) {
+            if (err) *err = QStringLiteral("overview-unreadable");
+            return false;
+        }
+    }
+    // overview 为空时保持原有降级：跳过保存、仍写 complete manifest；
+    // 首屏可由瓦片补齐，这不算失败（QA 勿按失败用例判定）。
+
+    // rename 之后再统计，避免漏算 overview.png 体积。
+    m.bytes = TileStore::dirBytes(key);
+
+    // Q2 单图上限：只丢 L0 行目录（降采样层与 overview 保留，fit 仍清晰），
+    // 超限时把该图标为 l0=0，100% 走设计允许的一次整图回退，不出错页。
+    if (!enforceImageCap(key, imageCap, &m, src)) {
+        if (err) *err = QStringLiteral("cap-manifest-failed");
+        return false;
+    }
+
+    TileStore::clearInvalid(key);   // 重建成功：撤掉旧代墓碑，让 complete=1 重新可命中
+    if (!TileStore::writeManifest(key, m, err)) {
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int levelCountFor(const QSize &source)
@@ -481,14 +590,18 @@ bool enforceImageCap(const TileStore::Key &key, qint64 capBytes,
 }
 
 bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
-           OverviewHandler onOverview)
+           OverviewHandler onOverview, bool useIcc)
 {
     if (err) {
         err->clear();
     }
-    const auto facts = RegionProvider::probeFacts(path);
-    if (!RegionProvider::tileEligible(facts)) {
-        if (err) *err = QStringLiteral("not-eligible");
+    // 统一探测：PNG 第一刀规则不变；JPEG/BMP 按 M2 白名单与 ICC 开关判定。
+    const TileRowPump::SourceInfo info = TileRowPump::probe(path, useIcc);
+    if (!info.eligible) {
+        if (err) {
+            *err = info.reason.isEmpty() ? QStringLiteral("not-eligible")
+                                         : QStringLiteral("not-eligible: %1").arg(info.reason);
+        }
         return false;
     }
     const QFileInfo fi(path);
@@ -501,7 +614,13 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
         return false;
     }
 
-    const QSize src(facts.w, facts.h);
+    const QSize src = info.size();
+    // 分派层已用 DecodeLimits 拦截过；这里再兜一层，保证任何调用方都不会把
+    // 32768×32768 1-bit BMP（10.7 亿像素）送进建层。
+    if (DecodeLimits::exceeds(src)) {
+        if (err) *err = QStringLiteral("too-large");
+        return false;
+    }
     const int levels = levelCountFor(src);
 
     qint64 imageCap = 0;
@@ -515,8 +634,8 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
         imageCap = perImageCapBytes(fi.size(), src);
     }
 
-    // PNG 动态判定（0）：首遍实测 alpha 后 channels∈{3,4}；其它源静态 3ch。
-    const int requiredChannels = facts.colorType == 6 ? 0 : 3;
+    // PNG 动态判定（0）：首遍实测 alpha 后 channels∈{3,4}；JPEG/BMP 静态 3ch。
+    const int requiredChannels = info.requiredChannels;
 
     // ① 无锁命中快路径：manifest 完整直接跳过整个解码。
     //    绝不在命中前取锁，避免给 A9「跨进程重开 <300 ms」热路径新增锁文件 IO。
@@ -561,7 +680,7 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
     }
     // 带墓碑/旧 RGBA 未验缓存先整体让位；否则旧 overview.png 会让这次重建的 rename 失败。
     if (!TileStore::quarantineInvalid(key)
-        || (facts.colorType == 6 && !TileStore::quarantineStore(key))) {
+        || (info.pngColorType == 6 && !TileStore::quarantineStore(key))) {
         if (err) *err = QStringLiteral("invalid-quarantine");
         return false;
     }
@@ -589,156 +708,174 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
         budgetGuard.bytes = reserve;
     }
 
-    // K3 方案 A（用户拍板 / §12.3）：第一遍无 sink 轻量读（sink=nullptr 时
-    // RegionProvider 的带分配与 flushBand 全跳过，只剩 inflate + 降采样）。
-    // 一解出就立即 onOverview 回投首屏（Heavy 线程，Queued 由调用方做），
-    // 不等第二遍的 4500 块落盘。ReserveGuard 两遍串行单 guard，reserve/release
-    // 各一次；cancel 两遍共用。
-    QImage overview1;
-    QString ovErr1;
-    bool alpha1 = false;
-    overview1 = RegionProvider::readOverview(path, QSize(2048, 2048), &ovErr1, nullptr,
-                                             &alpha1);
-    if (!testFirstPassError.isEmpty()) {
-        // 仅供 QA 注入首遍非取消失败的确定性钩子（默认空，生产零影响）。
-        overview1 = QImage();
-        ovErr1 = testFirstPassError;
-        alpha1 = false;
-    }
-    // 透明 PNG 走 4 B/px RGBA 瓦片（M1）；首遍没发现 alpha 的不透明图仍 3 B/px。
-    // 首遍一解出 alpha<255 就定下 channels=4，第二遍带 sink 保留 alpha 落盘。
-    const int channels = alpha1 ? 4 : 3;
-    if (overview1.isNull() && ovErr1 == QLatin1String("cancelled")) {
-        guard.removeOnExit();
-        if (err) *err = QStringLiteral("cancelled");
-        return false;
-    }
-    // 首遍非取消原因失败时 alpha 结论不可靠：RGBA 若继续走第二遍会 strip alpha，
-    // 以 alphaChecked=true 落成不透明瓦片。宁可回落整图，绝不误标。
-    if (facts.colorType == 6 && overview1.isNull()) {
-        guard.removeOnExit();
-        if (err) {
-            *err = ovErr1.isEmpty()
-                       ? QStringLiteral("overview-first-pass-failed")
-                       : QStringLiteral("overview-first-pass-failed: %1").arg(ovErr1);
+    // —— PNG：两遍（首遍出全览并实测 alpha，第二遍带 sink 建层）——
+    if (info.format == TileRowPump::Format::Png) {
+        // K3 方案 A（用户拍板 / §12.3）：第一遍无 sink 轻量读（sink=nullptr 时
+        // RegionProvider 的带分配与 flushBand 全跳过，只剩 inflate + 降采样）。
+        // 一解出就立即 onOverview 回投首屏（Heavy 线程，Queued 由调用方做），
+        // 不等第二遍的 4500 块落盘。ReserveGuard 两遍串行单 guard，reserve/release
+        // 各一次；cancel 两遍共用。
+        QImage overview1;
+        QString ovErr1;
+        bool alpha1 = false;
+        overview1 = RegionProvider::readOverview(path, QSize(2048, 2048), &ovErr1, nullptr,
+                                                 &alpha1);
+        if (!testFirstPassError.isEmpty()) {
+            // 仅供 QA 注入首遍非取消失败的确定性钩子（默认空，生产零影响）。
+            overview1 = QImage();
+            ovErr1 = testFirstPassError;
+            alpha1 = false;
         }
-        return false;
-    }
-    // 其它错误不直接失败：落回第二遍带 sink 路径保 A8（overview 缺失时降级跳过落盘）。
-    if (onOverview && !overview1.isNull() && !(cancel && cancel->load())) {
-        onOverview(overview1);
+        // 透明 PNG 走 4 B/px RGBA 瓦片（M1）；首遍没发现 alpha 的不透明图仍 3 B/px。
+        // 首遍一解出 alpha<255 就定下 channels=4，第二遍带 sink 保留 alpha 落盘。
+        const int channels = alpha1 ? 4 : 3;
+        if (overview1.isNull() && ovErr1 == QLatin1String("cancelled")) {
+            guard.removeOnExit();
+            if (err) *err = QStringLiteral("cancelled");
+            return false;
+        }
+        // 首遍非取消原因失败时 alpha 结论不可靠：RGBA 若继续走第二遍会 strip alpha，
+        // 以 alphaChecked=true 落成不透明瓦片。宁可回落整图，绝不误标。
+        if (info.pngColorType == 6 && overview1.isNull()) {
+            guard.removeOnExit();
+            if (err) {
+                *err = ovErr1.isEmpty()
+                           ? QStringLiteral("overview-first-pass-failed")
+                           : QStringLiteral("overview-first-pass-failed: %1").arg(ovErr1);
+            }
+            return false;
+        }
+        // 其它错误不直接失败：落回第二遍带 sink 路径保 A8（overview 缺失时降级跳过落盘）。
+        if (onOverview && !overview1.isNull() && !(cancel && cancel->load())) {
+            onOverview(overview1);
+        }
+
+        // 第二遍原样重建 Sink + 带 sink 的 readOverview（单遍 inflate 建层）。
+        Sink sink(key, src, levels, cancel, channels);
+        QString ovErr;
+        const QImage overview2 = RegionProvider::readOverview(path, QSize(2048, 2048),
+                                                              &ovErr, &sink);
+        if (overview2.isNull() && ovErr == QLatin1String("cancelled")) {
+            guard.removeOnExit();   // 取消：不留半成品（guard 持锁删除后再解锁）
+            if (err) *err = QStringLiteral("cancelled");
+            return false;
+        }
+        // overview1 已回投首屏；overview.png 用 overview1 落盘，保证首屏帧与
+        // 缓存垫底帧完全一致；第二遍的 overview2 只用于校验带 sink 路径成功。
+        if (!commitBuild(key, src, levels, &sink, overview1, channels, imageCap, err)) {
+            guard.removeOnExit();
+            return false;
+        }
+        return true;
     }
 
-    // 第二遍原样重建 Sink + 带 sink 的 readOverview（单遍 inflate 建层）。
-    Sink sink(key, src, levels, cancel, channels);
-    QString ovErr;
-    const QImage overview2 = RegionProvider::readOverview(path, QSize(2048, 2048),
-                                                          &ovErr, &sink);
-    if (overview2.isNull() && ovErr == QLatin1String("cancelled")) {
-        guard.removeOnExit();   // 取消：不留半成品（guard 持锁删除后再解锁）
+    // —— JPEG / BMP：一遍流式建层（不读两遍文件，不产生整图分配）——
+    std::unique_ptr<TileRowPump::RowPump> pumpOwner;
+    if (info.format == TileRowPump::Format::Jpeg) {
+        pumpOwner = std::make_unique<TileRowPump::JpegRowPump>(path);
+    } else {
+        pumpOwner = std::make_unique<TileRowPump::BmpRowPump>(path);
+    }
+    TileRowPump::RowPump *pump = pumpOwner.get();
+    QString pumpOpenErr;
+    if (!pump->open(&pumpOpenErr)) {
+        guard.removeOnExit();
+        if (err) *err = pumpOpenErr.isEmpty() ? QStringLiteral("pump-open-failed") : pumpOpenErr;
+        return false;
+    }
+    if (pump->size() != src || pump->channels() != 3) {
+        guard.removeOnExit();
+        if (err) *err = QStringLiteral("pump-size-mismatch");
+        return false;
+    }
+
+    const int width = src.width();
+    const int height = src.height();
+    const QColorSpace cs = pump->colorSpace();
+    const bool convertBands = useIcc && cs.isValid() && cs != QColorSpace::SRgb;
+    const QSize target = overviewTarget(src, QSize(2048, 2048));
+    QImage overview(target, QImage::Format_RGB32);
+    const int outW = target.width();
+    const int outH = target.height();
+    int outRow = 0;
+
+    Sink sink(key, src, levels, cancel, 3);
+    std::vector<uchar> band(size_t(width) * size_t(TileRowPump::kBandRows) * 3);
+    int rowsRead = 0;
+    bool cancelled = false;
+    QString readErr;
+    while (rowsRead < height) {
+        if (cancel && cancel->load()) {
+            cancelled = true;
+            break;
+        }
+        const int n = pump->readRows(TileRowPump::kBandRows, band.data(), &readErr);
+        if (n < 0) {
+            guard.removeOnExit();
+            if (err) *err = readErr.isEmpty() ? QStringLiteral("pump-read-failed") : readErr;
+            return false;
+        }
+        if (n == 0) {
+            break;   // EOF：由下面的行数校验决定是否回落
+        }
+        // 逐带 ICC→sRGB：与 DisplayFrame::convertToSrgb 同一个 Qt 调用，
+        // 保证瓦片像素与普通显示路径一致。QImage 只是行带包装，转换后拷回。
+        if (convertBands) {
+            QImage view(band.data(), width, n, width * 3, QImage::Format_RGB888);
+            view.setColorSpace(cs);
+            QImage converted = view;
+            converted.convertToColorSpace(QColorSpace::SRgb);
+            const int rowBytes = width * 3;
+            for (int y = 0; y < n; ++y) {
+                std::memcpy(band.data() + size_t(y) * size_t(rowBytes),
+                            converted.constScanLine(y), size_t(rowBytes));
+            }
+        }
+        // 同一遍里抽样 overview（判据与 RegionProvider 的 PNG 路径一致）。
+        if (!overview.isNull()) {
+            for (int y = 0; y < n && outRow < outH; ++y) {
+                const qint64 gy = qint64(rowsRead + y);
+                if (gy != qint64(outRow) * qint64(height) / qint64(outH)) {
+                    continue;
+                }
+                QRgb *line = reinterpret_cast<QRgb *>(overview.scanLine(outRow));
+                const uchar *rowp = band.data() + size_t(y) * size_t(width) * 3;
+                for (int x = 0; x < outW; ++x) {
+                    const qint64 sx = qint64(x) * qint64(width) / qint64(outW);
+                    const uchar *p = rowp + size_t(sx) * 3;
+                    line[x] = qRgb(p[0], p[1], p[2]);
+                }
+                ++outRow;
+            }
+        }
+        sink.onBandReady(0, n, band.data(), width);
+        rowsRead += n;
+        if (sink.isCancelled()) {
+            cancelled = true;
+            break;
+        }
+    }
+    if (cancelled) {
+        guard.removeOnExit();
         if (err) *err = QStringLiteral("cancelled");
         return false;
     }
-    // overview1 已回投首屏；overview.png 用 overview1 落盘，保证首屏帧与
-    // 缓存垫底帧完全一致；第二遍的 overview2 只用于校验带 sink 路径成功。
-    if (sink.failed()) {
-        guard.removeOnExit();
-        if (err) *err = sink.error();
-        return false;
-    }
-    sink.finish();
-    if (sink.failed()) {
-        guard.removeOnExit();
-        if (err) *err = sink.error();
-        return false;
-    }
-    const int rowsL0 = sink.writtenRowsL0();
-    if (rowsL0 <= 0) {
-        guard.removeOnExit();
-        if (err) *err = QStringLiteral("no-rows");
-        return false;
-    }
-    // 奇数高度/残带必须在每层补齐；缺行时宁可回落整图，也不写 complete=1 的残缺金字塔。
-    if (rowsL0 != src.height() || !sink.completeLevels()) {
+    if (rowsRead != height) {
         guard.removeOnExit();
         if (err) *err = QStringLiteral("incomplete-levels");
         return false;
     }
-
-    TileStore::Manifest m;
-    m.key = key;
-    m.source = src;
-    for (int l = 0; l < levels; ++l) {
-        TileStore::LevelDesc d;
-        d.width = levelSize(src, l).width();
-        d.height = levelSize(src, l).height();
-        d.cols = (d.width + kTile - 1) / kTile;
-        d.rows = (d.height + kTile - 1) / kTile;
-        m.levels.append(d);
+    if (!overview.isNull() && outRow == outH) {
+        overview.setText(QStringLiteral("soleview/sourceWidth"), QString::number(width));
+        overview.setText(QStringLiteral("soleview/sourceHeight"), QString::number(height));
+        if (onOverview && !(cancel && cancel->load())) {
+            onOverview(overview);
+        }
+    } else {
+        // 采样判据被破坏/分配失败：按 A8 降级跳过 overview 落盘，仍可写 complete 瓦片。
+        overview = QImage();
     }
-    m.complete = true;
-    m.l0Complete = true;
-    m.alphaChecked = true;   // 首遍已实测 alpha（true/false 都可信）
-    m.channels = channels;
-    m.rowsDoneL0 = rowsL0;
-    m.builtAt = QDateTime::currentSecsSinceEpoch();
-    m.lastUsed = m.builtAt;
-
-    // 全览垫底帧：先落盘并验证，最后才写 complete manifest。
-    // complete=1 是唯一的提交点，绝不出现「宣告完整却没有 overview.png」的目录。
-    if (!overview1.isNull()) {
-        const QString dir = TileStore::storeDir(key);
-        const QString tmp = dir + QStringLiteral("/overview.png.tmp");
-        const QString finalPath = dir + QStringLiteral("/overview.png");
-        if (!overview1.save(tmp, "PNG")) {
-            guard.removeOnExit();
-            if (err) {
-                *err = QStringLiteral("overview-save-failed");
-            }
-            return false;
-        }
-        if (!QFile::rename(tmp, finalPath)) {
-            guard.removeOnExit();
-            if (err) {
-                *err = QStringLiteral("overview-rename-failed");
-            }
-            return false;
-        }
-        const QFileInfo oi(finalPath);
-        if (!oi.isFile() || oi.size() <= 0) {
-            guard.removeOnExit();
-            if (err) {
-                *err = QStringLiteral("overview-empty");
-            }
-            return false;
-        }
-        QImageReader reader(finalPath);
-        if (!reader.canRead() || reader.read().isNull()) {
-            guard.removeOnExit();
-            if (err) {
-                *err = QStringLiteral("overview-unreadable");
-            }
-            return false;
-        }
-    }
-    // overview 为空时保持原有降级：跳过保存、仍写 complete manifest；
-    // 首屏可由瓦片补齐，这不算失败（QA 勿按失败用例判定）。
-
-    // rename 之后再统计，避免漏算 overview.png 体积。
-    m.bytes = TileStore::dirBytes(key);
-
-    // Q2 单图上限：只丢 L0 行目录（降采样层与 overview 保留，fit 仍清晰），
-    // 超限时把该图标为 l0=0，100% 走设计允许的一次整图回退，不出错页。
-    if (!enforceImageCap(key, imageCap, &m, src)) {
-        guard.removeOnExit();
-        if (err) {
-            *err = QStringLiteral("cap-manifest-failed");
-        }
-        return false;
-    }
-
-    TileStore::clearInvalid(key);   // 重建成功：撤掉旧代墓碑，让 complete=1 重新可命中
-    if (!TileStore::writeManifest(key, m, err)) {
+    if (!commitBuild(key, src, levels, &sink, overview, 3, imageCap, err)) {
         guard.removeOnExit();
         return false;
     }

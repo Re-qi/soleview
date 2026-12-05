@@ -33,7 +33,7 @@ class PanoChip;
 class ImageCache;
 class PyramidEngine;
 class ITileSource;
-namespace RegionProvider { struct PngFacts; }
+namespace TileRowPump { struct SourceInfo; }
 namespace TileStore { struct Key; struct Manifest; }
 class DirectoryLoader;
 class UncDirectoryWatcher;
@@ -653,10 +653,10 @@ private:
     bool pyramidActive() const;
     bool tileManagedActive() const;
     QSize currentImageLogicalSize() const;
-    // 瓦片分派统一入口（PNG 先行，M2/M3 的 JPEG/BMP/条带 TIFF 共用同一装源路径）。
+    // 瓦片分派统一入口（PNG/JPEG/BMP 共用同一装源路径）。
     void openTiledStore(const QString &path, const QSize &previewSize,
                         bool preempt, bool deferFull,
-                        const RegionProvider::PngFacts &facts, quint64 token);
+                        const TileRowPump::SourceInfo &info, bool useIcc, quint64 token);
     // 命中 manifest / 首建完成后统一装源：读 overview、切源保视口、视口预热。
     // A9：warm 完成（或 250ms 兜底）后才 setPendingTiled + showImage。
     // storeLoadMs/overviewMs >=0 时由命中分支传入，warm 回投后打 tile-store-hit。

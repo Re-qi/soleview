@@ -118,6 +118,7 @@
 #include "PyramidEngine.h"
 #include "RegionProvider.h"
 #include "TileBuilder.h"
+#include "TileRowPump.h"
 #include "TileStore.h"
 #include "TileStoreSource.h"
 #include "MenuCatalog.h"
@@ -4982,24 +4983,22 @@ void MainWindow::loadAsync(const QString &path, bool preempt)
     // S1.5：顺序翻页（preempt=false）先只出视口档预览，不排全量；停手 260ms
     // 或切 100%/放大后由 showImage/zoomChanged 再请求全分辨率。显式跳转仍全量。
     const bool deferFull = !preempt && Config::instance().decodeViewportScaled();
-    // K3 T4 分派点（§6.1）：PNG 白名单 + 尺寸阈值，全部用现成 API。
+    // K3 T4 分派点（§6.1）：PNG/JPEG/BMP 白名单 + 尺寸阈值。
     // 任一条件不满足 → 落到 requestFull，与 dae7c95 逐字节一致。
-    // #53：probeFacts 会 open 文件读 33 字节 PNG 头——网络路径上这就是一次 GUI
-    // 线程的 SMB 读，掉线时正好卡在这里。UNC 直接跳过瓦片分派，落普通解码车道
-    // （解码在后台线程），与 startPreviewDecode 的 UNC 取舍同源。
-    RegionProvider::PngFacts facts;
+    // #53：probe 会 open 文件读头——网络路径上这就是一次 GUI 线程的 SMB 读，
+    // 掉线时正好卡在这里。UNC 直接跳过瓦片分派，落普通解码车道（解码在后台线程）。
+    const bool useIcc = Config::instance().imageIcc();
+    TileRowPump::SourceInfo tileInfo;
     if (!PathNormalize::isUncPath(path)) {
-        facts = RegionProvider::probeFacts(path);
+        tileInfo = TileRowPump::probe(path, useIcc);
     }
-    const QSize factsSize(facts.w, facts.h);
+    const QSize factsSize = tileInfo.size();
     if (!ArchiveStore::isEntryPath(path)
         && Config::instance().tileStore()
-        && RegionProvider::supportsOverview(path)
-        && facts.valid
-        && RegionProvider::tileEligible(facts)
+        && tileInfo.eligible
         && RegionProvider::wantsOverview(factsSize, previewSize)
         && !DecodeLimits::exceeds(factsSize)) {
-        openTiledStore(path, previewSize, preempt, deferFull, facts, probeToken);
+        openTiledStore(path, previewSize, preempt, deferFull, tileInfo, useIcc, probeToken);
         return;
     }
     // S3a：TIFF 的打开/目录扫描/首块试解不能压在 GUI 线程（UNC/OneDrive 会卡）。
@@ -5184,11 +5183,12 @@ bool MainWindow::tileManagedActive() const
 }
 
 // K3 T4：大图瓦片分派统一入口（§6.2 双状态机）；M1 起同时服务透明 PNG 的
-// 4 B/px RGBA 瓦片，M2/M3 的 JPEG/BMP/条带 TIFF 只换行源，不改这里。
+// 4 B/px RGBA 瓦片，M2 起 JPEG/BMP 只换行源，装源/命中/回退路径完全共用。
 // token 与 path 双重校验：切图后所有迟到的 onOverview / finished 一律丢弃。
 void MainWindow::openTiledStore(const QString &path, const QSize &previewSize,
                                 bool preempt, bool deferFull,
-                                const RegionProvider::PngFacts &facts, quint64 token)
+                                const TileRowPump::SourceInfo &info, bool useIcc,
+                                quint64 token)
 {
     Q_UNUSED(preempt);
     Q_UNUSED(deferFull);
@@ -5218,17 +5218,20 @@ void MainWindow::openTiledStore(const QString &path, const QSize &previewSize,
     bool hit = false;
     bool loaded = TileStore::load(key, &manifest);
     // 命中判据统一走 TileStore::manifestReadyForHit：PNG 通道数未知（0），要求
-    // alphaChecked 且 channels∈{3,4}；旧版本 RGB 缓存没有 alphaChecked 必须重验。
-    hit = loaded && TileStore::manifestReadyForHit(manifest, /*requiredChannels=*/0);
+    // alphaChecked 且 channels∈{3,4}；JPEG/BMP 静态 3。旧版本 RGB 缓存没有
+    // alphaChecked 必须重验。
+    const int requiredChannels = info.requiredChannels;
+    hit = loaded && TileStore::manifestReadyForHit(manifest, requiredChannels);
     const bool staleAlphaHit = loaded && !hit && manifest.complete
-                               && facts.colorType == 6 && !manifest.alphaChecked;
+                               && info.format == TileRowPump::Format::Png
+                               && info.pngColorType == 6 && !manifest.alphaChecked;
     const qint64 hitLoadMs = tileLoadClock.elapsed();
     const int seq = PerfProbe::currentSeq();
     if (staleAlphaHit) {
         PerfProbe::mark(seq, "tile-store-stale-alpha", "rebuild");
     }
     PerfProbe::mark(seq, "tile-open",
-                    QStringLiteral("%1x%2 hit=%3").arg(facts.w).arg(facts.h)
+                    QStringLiteral("%1x%2 hit=%3").arg(info.width).arg(info.height)
                         .arg(hit ? 1 : 0).toUtf8().constData());
 
     if (hit) {
@@ -5275,7 +5278,7 @@ void MainWindow::openTiledStore(const QString &path, const QSize &previewSize,
     PngBuildBridge *bridge = pngBuildBridge();
     auto *watcher = new QFutureWatcher<bool>(this);
     connect(watcher, &QFutureWatcher<bool>::finished, this,
-            [this, watcher, token, path, key, seq, errPtr, cancel]() {
+            [this, watcher, token, path, key, seq, errPtr, cancel, requiredChannels]() {
         watcher->deleteLater();
         if (m_closing || token != m_pyramidProbeToken || path != m_currentPath) {
             return;
@@ -5292,7 +5295,7 @@ void MainWindow::openTiledStore(const QString &path, const QSize &previewSize,
                 auto *timer = new QTimer(this);
                 auto elapsed = std::make_shared<int>(0);
                 connect(timer, &QTimer::timeout, this,
-                        [this, timer, elapsed, token, path, key, seq]() {
+                        [this, timer, elapsed, token, path, key, seq, requiredChannels]() {
                     *elapsed += 300;
                     if (m_closing || token != m_pyramidProbeToken || path != m_currentPath) {
                         timer->stop();
@@ -5304,7 +5307,7 @@ void MainWindow::openTiledStore(const QString &path, const QSize &previewSize,
                     // 继续轮询，等对端重建写出 alphaChecked=true 或超时回落。
                     const bool ready = TileStore::load(key, &polled)
                                        && TileStore::manifestReadyForHit(
-                                              polled, /*requiredChannels=*/0);
+                                              polled, requiredChannels);
                     if (ready || *elapsed >= 20000) {
                         timer->stop();
                         timer->deleteLater();
@@ -5333,10 +5336,17 @@ void MainWindow::openTiledStore(const QString &path, const QSize &previewSize,
             m_cache->requestFull(path, m_lastPreviewSize, true, false);
             return;
         }
+        // 首建完成的可观测证据：levels + L0 是否全量（超单图上限时 l0=0）。
+        PerfProbe::mark(seq, "tile-build",
+                        QStringLiteral("levels=%1 l0=%2 channels=%3")
+                            .arg(built.levels.size())
+                            .arg(built.l0Complete ? 1 : 0)
+                            .arg(built.channels)
+                            .toUtf8().constData());
         installPngTile(path, key, built, seq, /*warm=*/true);
     });
     watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::Heavy,
-        [bridge, path, token, cancel, errPtr, guard = QPointer<MainWindow>(this)]() -> bool {
+        [bridge, path, token, cancel, errPtr, useIcc, guard = QPointer<MainWindow>(this)]() -> bool {
             // onOverview 运行在 Heavy 车道：只做 queued 回投，禁止触碰 QWidget。
             return TileBuilder::build(path, cancel.get(), errPtr.get(),
                 [bridge, guard, path, token](const QImage &overview) {
@@ -5351,7 +5361,7 @@ void MainWindow::openTiledStore(const QString &path, const QSize &previewSize,
                 guard->m_cache->setTileManaged(path, false);   // overview 帧不是瓦片源
                 guard->showImage(overview, path, /*preview=*/false);
             }, Qt::QueuedConnection);
-        });
+        }, useIcc);
     }));
 }
 
