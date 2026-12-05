@@ -985,6 +985,7 @@ bool TiffStripRowPump::open(QString *err)
     uint16_t planar = 1;
     uint16_t sampleFormat = 1;
     uint32_t rowsPerStrip = 0;
+    uint16_t orient = 1;
     TIFFGetFieldDefaulted(d->tif, TIFFTAG_BITSPERSAMPLE, &bps);
     TIFFGetFieldDefaulted(d->tif, TIFFTAG_SAMPLESPERPIXEL, &spp);
     TIFFGetFieldDefaulted(d->tif, TIFFTAG_COMPRESSION, &compression);
@@ -992,6 +993,14 @@ bool TiffStripRowPump::open(QString *err)
     TIFFGetFieldDefaulted(d->tif, TIFFTAG_PLANARCONFIG, &planar);
     TIFFGetFieldDefaulted(d->tif, TIFFTAG_SAMPLEFORMAT, &sampleFormat);
     TIFFGetFieldDefaulted(d->tif, TIFFTAG_ROWSPERSTRIP, &rowsPerStrip);
+    // 兜底：条带流式路径用 TIFFReadScanline 原样读、不做旋转，任何非 TOPLEFT(1) 一律拒绝，
+    // 与 QImageReader 的自动转向口径保持一致（覆盖 TileBuilder::build 直连路径）。
+    TIFFGetFieldDefaulted(d->tif, TIFFTAG_ORIENTATION, &orient);
+    if (orient != 1) {
+        d->failed = true;
+        if (err) *err = QStringLiteral("tiff-orientation");
+        return false;
+    }
     if (bps != 8 || planar != PLANARCONFIG_CONTIG || sampleFormat != SAMPLEFORMAT_UINT
         || photometric != PHOTOMETRIC_RGB) {
         d->failed = true;
@@ -1251,6 +1260,7 @@ static bool readTiffStripInfo(const QString &path, PyramidInfo *out)
     uint16_t planar = 1;
     uint16_t sf = 1;
     uint32_t rps = 0;
+    uint16_t orient = 1;
     TIFFGetFieldDefaulted(tif, TIFFTAG_BITSPERSAMPLE, &bps);
     TIFFGetFieldDefaulted(tif, TIFFTAG_SAMPLESPERPIXEL, &spp);
     TIFFGetFieldDefaulted(tif, TIFFTAG_COMPRESSION, &comp);
@@ -1258,6 +1268,7 @@ static bool readTiffStripInfo(const QString &path, PyramidInfo *out)
     TIFFGetFieldDefaulted(tif, TIFFTAG_PLANARCONFIG, &planar);
     TIFFGetFieldDefaulted(tif, TIFFTAG_SAMPLEFORMAT, &sf);
     TIFFGetFieldDefaulted(tif, TIFFTAG_ROWSPERSTRIP, &rps);
+    TIFFGetFieldDefaulted(tif, TIFFTAG_ORIENTATION, &orient);
     pi.bitsPerSample = int(bps);
     pi.samplesPerPixel = int(spp);
     pi.compression = int(comp);
@@ -1265,6 +1276,7 @@ static bool readTiffStripInfo(const QString &path, PyramidInfo *out)
     pi.planarConfig = int(planar);
     pi.sampleFormat = int(sf);
     pi.rowsPerStrip = int(rps);
+    pi.orientation = orient;
     uint16_t extraCount = 0;
     uint16_t *extra = nullptr;
     if (TIFFGetField(tif, TIFFTAG_EXTRASAMPLES, &extraCount, &extra)

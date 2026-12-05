@@ -43,6 +43,7 @@ struct PyramidLevel
     int sampleFormat = 0;    // TIFFTAG_SAMPLEFORMAT
     int extraSamples = -1;   // TIFFTAG_EXTRASAMPLES 首项；-1 = 未申明
     int rowsPerStrip = 0;    // TIFFTAG_ROWSPERSTRIP
+    int orientation = 1;     // TIFFTAG_ORIENTATION；1 = ORIENTATION_TOPLEFT（无标签默认）
 };
 
 struct PyramidInfo
@@ -68,6 +69,9 @@ struct PyramidInfo
     int sampleFormat = 0;
     int extraSamples = -1;
     int rowsPerStrip = 0;
+    // TIFFTAG_ORIENTATION：仅 ORIENTATION_TOPLEFT(1) 可流式接管；2..8 回落整图，
+    // 避免 libtiff 原样读与 QImageReader(setAutoTransform) 自动转向口径不一致。
+    uint16_t orientation = 1;
 
     QString error;
 
@@ -166,6 +170,11 @@ inline bool stripTileEligible(const PyramidInfo &info, bool useIcc)
         return false;                    // SEPARATE 无法按扫描行交错取值
     }
     if (info.sampleFormat != 1) {       // SAMPLEFORMAT_UINT
+        return false;
+    }
+    if (info.orientation != 1) {        // ORIENTATION_TOPLEFT；2..8 需回落整图
+        // libtiff 的 TIFFReadScanline 不转向，而普通解码走 QImageReader 自动旋转；
+        // 两边方向不一致会拼出错误画面，故任何旋转/镜像一律交回整图路径。
         return false;
     }
     // 压缩白名单：NONE(1) / LZW(5) / ADOBE_DEFLATE(8) / PACKBITS(32773) / DEFLATE(32946)

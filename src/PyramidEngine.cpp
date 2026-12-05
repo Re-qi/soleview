@@ -221,6 +221,7 @@ bool PyramidEngine::scanDirectories()
     m_info.sampleFormat = base.sampleFormat;
     m_info.extraSamples = base.extraSamples;
     m_info.rowsPerStrip = base.rowsPerStrip;
+    m_info.orientation = uint16_t(base.orientation);
     m_info.hasIcc = false;
     for (const PyramidLevel &lv : m_info.levels) {
         if (lv.hasIcc) {
@@ -263,6 +264,7 @@ bool PyramidEngine::readCurrentLevel(PyramidLevel *level) const
     uint16_t planarConfig = 1;
     uint16_t sampleFormat = 1;
     uint32_t rowsPerStrip = 0;
+    uint16_t orientation = 1;
     TIFFGetFieldDefaulted(m_tif, TIFFTAG_BITSPERSAMPLE, &bitsPerSample);
     TIFFGetFieldDefaulted(m_tif, TIFFTAG_SAMPLESPERPIXEL, &samplesPerPixel);
     TIFFGetFieldDefaulted(m_tif, TIFFTAG_COMPRESSION, &compression);
@@ -270,6 +272,7 @@ bool PyramidEngine::readCurrentLevel(PyramidLevel *level) const
     TIFFGetFieldDefaulted(m_tif, TIFFTAG_PLANARCONFIG, &planarConfig);
     TIFFGetFieldDefaulted(m_tif, TIFFTAG_SAMPLEFORMAT, &sampleFormat);
     TIFFGetFieldDefaulted(m_tif, TIFFTAG_ROWSPERSTRIP, &rowsPerStrip);
+    TIFFGetFieldDefaulted(m_tif, TIFFTAG_ORIENTATION, &orientation);
     level->bitsPerSample = int(bitsPerSample);
     level->samplesPerPixel = int(samplesPerPixel);
     level->compression = int(compression);
@@ -277,6 +280,7 @@ bool PyramidEngine::readCurrentLevel(PyramidLevel *level) const
     level->planarConfig = int(planarConfig);
     level->sampleFormat = int(sampleFormat);
     level->rowsPerStrip = int(rowsPerStrip);
+    level->orientation = int(orientation);
     uint16_t extraCount = 0;
     uint16_t *extraData = nullptr;
     if (TIFFGetField(m_tif, TIFFTAG_EXTRASAMPLES, &extraCount, &extraData)

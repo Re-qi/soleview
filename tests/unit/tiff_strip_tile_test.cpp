@@ -2,14 +2,15 @@
 //
 // 覆盖：
 //   1) stripTileEligible 纯函数矩阵（tiled/multiPage/16bit/float/CMYK/SEPARATE/
-//      OJPEG/assoc-alpha/hasIcc&&!useIcc 全 false；四压缩 + 8bit RGB/RGBA 全 true）；
+//      OJPEG/assoc-alpha/hasIcc&&!useIcc/Orientation!=1 全 false；四压缩 + 8bit RGB/RGBA 全 true）；
 //   2) 四种压缩 200×150 8bit RGB TIFF 建层后 L0 逐字节等于源；
 //   3) 单条带未压缩（rps==height，奇数高度 300×257）直读旁路：L0 等于源、L1 与常规路径一致；
 //   4) 8bit RGBA（UNASSALPHA）带透明区：channels==4、透明 alpha==0、不透明逐字节正确；
 //   5) 分块（tiled）TIFF：PyramidEngine tiled && isEligible，stripTileEligible false，
 //      probe 拒绝、TileBuilder 不建层（不抢不撞）；
 //   6) 截断/畸形 TIFF：build 返回失败且不写 complete=1 manifest；
-//   7) 16bit TIFF 回落。
+//   7) 16bit TIFF 回落；
+//   8) 带 TIFFTAG_ORIENTATION=6 的条带 TIFF：probe 拒绝、build 不建瓦片（不写 complete=1）。
 //
 // TIFF 夹具在 QTemporaryDir 内用 libtiff + QFile 回调现写，测完随临时目录删除。
 
@@ -115,10 +116,12 @@ TIFF *openWriter(QFile *file, const QString &path, QByteArray *name)
                           twRead, twWrite, twSeek, twClose, twSize, twMap, twUnmap);
 }
 
-// 条带 TIFF：8 或 16 bit；spp 3/4；可选 ICC；compression 任意；rowsPerStrip 指定。
+// 条带 TIFF：8 或 16 bit；spp 3/4；可选 ICC；compression 任意；rowsPerStrip 指定；
+// orientation 缺省 1（TOPLEFT），可写 2..8 验证旋转/镜像回落。
 QString writeStripTiff(const QString &dir, const QString &name, const QImage &img,
                        int compression, int rowsPerStrip, int spp, int extraSamples,
-                       int bitsPerSample = 8, const QByteArray &icc = QByteArray())
+                       int bitsPerSample = 8, const QByteArray &icc = QByteArray(),
+                       int orientation = 1)
 {
     const int w = img.width();
     const int h = img.height();
@@ -138,6 +141,9 @@ QString writeStripTiff(const QString &dir, const QString &name, const QImage &im
     TIFFSetField(tif, TIFFTAG_COMPRESSION, uint16_t(compression));
     TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, uint32_t(rowsPerStrip));
     TIFFSetField(tif, TIFFTAG_SAMPLEFORMAT, uint16_t(SAMPLEFORMAT_UINT));
+    if (orientation != 1) {
+        TIFFSetField(tif, TIFFTAG_ORIENTATION, uint16_t(orientation));
+    }
     if (spp == 4) {
         uint16_t ex = uint16_t(extraSamples);
         TIFFSetField(tif, TIFFTAG_EXTRASAMPLES, uint16_t(1), &ex);
@@ -458,6 +464,18 @@ int main(int argc, char **argv)
             p.samplesPerPixel = 1;
             CHECK(!stripTileEligible(p, true));
         }
+        // Orientation != 1（旋转/镜像）→ false：必须回落整图，避免与 QImageReader 自动转向不一致
+        for (uint16_t orient : {2, 3, 4, 5, 6, 7, 8}) {
+            PyramidInfo p = base;
+            p.orientation = orient;
+            CHECK(!stripTileEligible(p, true));
+        }
+        // 缺省 / 显式 TOPLEFT(1) → true
+        {
+            PyramidInfo p = base;
+            p.orientation = 1;
+            CHECK(stripTileEligible(p, true));
+        }
     }
 
     // ---------- 2. 四种压缩 200×150 RGB：L0 逐字节等于源 ----------
@@ -628,6 +646,28 @@ int main(int argc, char **argv)
             QString err;
             CHECK(!TileBuilder::build(path, nullptr, &err));
             CHECK(err.startsWith(QStringLiteral("not-eligible")));
+        }
+    }
+
+    // ---------- 8. 带 TIFFTAG_ORIENTATION=6 的条带 TIFF：probe 拒绝、build 不建瓦片 ----------
+    {
+        const QImage img = makePattern(200, 150);
+        const QString path = writeStripTiff(tmp.path(), QStringLiteral("orient6.tif"), img,
+                                            5, 32, 3, -1, 8, QByteArray(), 6);
+        CHECK(!path.isEmpty());
+        if (!path.isEmpty()) {
+            const TileRowPump::SourceInfo info = TileRowPump::probe(path, true);
+            CHECK(info.valid);
+            CHECK(info.format == TileRowPump::Format::Tiff);
+            CHECK(!info.eligible);   // Orientation=6 必须回落整图
+
+            QString err;
+            CHECK(!TileBuilder::build(path, nullptr, &err));
+            CHECK(err.startsWith(QStringLiteral("not-eligible")));
+            // 不写 complete=1，也不应产生瓦片目录
+            TileStore::Manifest m;
+            CHECK(!TileStore::load(keyFor(path), &m) || !m.complete);
+            CHECK(!QFileInfo::exists(TileStore::storeDir(keyFor(path))));
         }
     }
 
