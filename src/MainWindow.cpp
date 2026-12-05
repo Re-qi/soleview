@@ -6275,6 +6275,11 @@ QString loadErrorAdvice(LoadErrorCategory category)
                    "请先用其他工具缩小后再打开")
             .arg(DecodeLimits::kMaxDim)
             .arg(DecodeLimits::kMaxPixels);
+    case LoadErrorCategory::ShortMemory:
+        // #76：尺寸没超限，只是这台机器此刻放不下整图。不是文件损坏，别让用户白折腾。
+        return QCoreApplication::translate(
+            "MainWindow",
+            "当前可用内存不足，已跳过整图解码；请关闭其他占用内存的程序后重试");
     case LoadErrorCategory::None:
     default:
         return QString();
@@ -6363,9 +6368,13 @@ void MainWindow::onLoadFailed(const QString &path, const QString &error,
     // 否则会被改写成「libraw 打开失败」这类与文件无关的误导信息。
     if (PsdLoader::isPsdPath(path)) {
         // 派单 §二：文案按类别取，toast 与持久提示同源，不做任何 error 字符串匹配。
-        if (!advice.isEmpty()) {
+        // #76：内存不足时 loader 会给出「约需 X MB / 当前可用内存不足」的精确估算，
+        // 比通用建议更有用，优先呈现；error 为空才退回类别建议。
+        const QString detail =
+            (category == LoadErrorCategory::ShortMemory && !error.isEmpty()) ? error : advice;
+        if (!detail.isEmpty()) {
             const QString text =
-                tr("无法打开 %1：%2").arg(QFileInfo(path).fileName(), advice);
+                tr("无法打开 %1：%2").arg(QFileInfo(path).fileName(), detail);
             showFailure(text);
             m_toast->showMessage(text, Chrome::Toast::Tone::Error);
         } else {
@@ -6405,6 +6414,10 @@ void MainWindow::onLoadFailed(const QString &path, const QString &error,
     if (rawFile) {
         rawErr = rawDisabled ? tr("已在设置中禁用 RAW 解码")
                              : tr("RAW 解码失败");
+    } else if (isHeifPath(path)) {
+        // #76：HEIC/AVIF 只认 libheif，后台 ImageCache 已经解过一轮；送进 libraw
+        // 必然再失败一次，纯空转（12MP 也要读整包）。这里只留诊断，不做兜底。
+        rawErr = tr("HEIC/AVIF 解码失败（未重试 RAW 兜底）");
     } else {
         QImage rawImg = loadRawImage(path, &rawErr, m_hdrTonemap);
         if (!rawImg.isNull()) {
@@ -6431,6 +6444,9 @@ void MainWindow::onLoadFailed(const QString &path, const QString &error,
     QString detail;
     if (rawDisabled) {
         detail = tr("已在设置中禁用 RAW 解码");
+    } else if (category == LoadErrorCategory::ShortMemory && !error.isEmpty()) {
+        // #76：loader 已算出「约需 X MB / 当前可用 Y」——直接用它，别退化成泛泛建议。
+        detail = error;
     } else if (!advice.isEmpty()) {
         detail = advice;
     } else {
@@ -13838,15 +13854,29 @@ void MainWindow::onSaveAs()
     if (out.isEmpty()) {
         return;
     }
+
+    // #52：另存为写出的是已应用旋转/裁剪的像素，EXIF 不能原样照搬——方向归零、
+    // 宽高改成实际尺寸，其余条目保留。必须在 image.save() **之前**从源文件提取
+    // 原始 TIFF：默认保存名往往就是原图本身（out == displayedPath），先 save 会
+    // 把源文件覆写掉，之后再去「读源」只能读到没有 EXIF 的新文件，元数据必然丢失。
+    const QString sourcePath = ArchiveStore::isEntryPath(displayedPath) ? QString() : displayedPath;
+    QByteArray srcTiff;
+    QString extractError;
+    if (SaveMetadata::canPreserveFormats(sourcePath, out)) {
+        srcTiff = SaveMetadata::extractTiffFromFile(sourcePath, &extractError);
+    }
+
     if (image.save(out)) {
-        // #52：另存为写出的是已应用旋转/裁剪的像素，EXIF 不能原样照搬——
-        // 方向归零、宽高改成实际尺寸，其余条目保留。失败不影响已保存的图片。
+        SaveMetadata::Result meta = SaveMetadata::Result::Skipped;
         QString metaError;
-        const SaveMetadata::Result meta =
-            SaveMetadata::preserve(ArchiveStore::isEntryPath(displayedPath) ? QString() : displayedPath,
-                                   out, image.size(), &metaError);
+        if (!extractError.isEmpty()) {
+            meta = SaveMetadata::Result::Failed;   // 读源失败（I/O / 体积上限）
+        } else if (!srcTiff.isEmpty()) {
+            meta = SaveMetadata::injectTiffToFile(srcTiff, out, image.size(), &metaError);
+        }
         if (meta == SaveMetadata::Result::Failed) {
-            m_toast->showMessage(tr("已保存，但元数据未能写入：%1").arg(metaError),
+            const QString reason = extractError.isEmpty() ? metaError : extractError;
+            m_toast->showMessage(tr("已保存，但元数据未能写入：%1").arg(reason),
                                  Chrome::Toast::Tone::Warning);
         } else if (meta == SaveMetadata::Result::Done) {
             m_toast->showMessage(tr("已保存（含元数据）：%1").arg(out), Chrome::Toast::Tone::Success);

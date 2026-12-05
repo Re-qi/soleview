@@ -293,7 +293,11 @@ PsdDocument load(const QString &path, bool withLayerPixels)
                 .arg(rawW).arg(rawH);
         }
         // 尺寸字段全 0 是头部损坏；尺寸合法只是太大 / 内存不够则是门限拒绝，不是文件坏。
-        out.errorCategory = badDims ? LoadErrorCategory::Corrupt : LoadErrorCategory::TooLarge;
+        // 内存不够与尺寸超限也要分开（#76）：TooLarge 让用户去缩图，ShortMemory 让他
+        // 关点程序再来，两者的建议完全不同。
+        out.errorCategory = badDims ? LoadErrorCategory::Corrupt
+                                    : (gate.shortMemory ? LoadErrorCategory::ShortMemory
+                                                        : LoadErrorCategory::TooLarge);
         return out;
     }
     if (bits != 8 && bits != 16 && bits != 32) {
@@ -422,13 +426,11 @@ PsdDocument load(const QString &path, bool withLayerPixels)
             const bool layerDimsOk = (lw64 > 0 && lh64 > 0
                                       && lw64 <= int64_t(kPsdMaxDim) && lh64 <= int64_t(kPsdMaxDim)
                                       && uint64_t(lw64) * uint64_t(lh64) <= kPsdMaxPixels);
-            // 单层像素同样会整层解码：按 8 B/px（通道平面 + QImage）做内存预检。
-            const DecodeLimits::Gate layerGate = layerDimsOk
-                ? DecodeLimits::evaluate(QSize(int(lw64), int(lh64)), 8)
-                : DecodeLimits::Gate{};
-            const bool validLayerSize = layerDimsOk && !layerGate.shortMemory;
-            const int lw = validLayerSize ? int(lw64) : 0;
-            const int lh = validLayerSize ? int(lh64) : 0;
+            // bounds 是元信息，尺寸合法就必须如实保留：withLayerPixels=false（缩略图/
+            // 预读只取元信息）时也要给面板正确的位置与大小，不能因为「本轮不解像素、
+            // 内存预检可能不够」就把 bounds 清零。
+            const int lw = layerDimsOk ? int(lw64) : 0;
+            const int lh = layerDimsOk ? int(lh64) : 0;
             layer.bounds = QRect(int(L->left), int(L->top), lw, lh);
             layer.visible = L->isVisible;
             layer.opacity = int(L->opacity);
@@ -468,24 +470,39 @@ PsdDocument load(const QString &path, bool withLayerPixels)
                     : QCoreApplication::translate("PsdLoader", "；无独立像素或色彩模式不支持");
                 ++noPixel;
             } else if (withLayerPixels) {
-                psd::ExtractLayer(doc, &file, &allocator, L);
-                const void *r = nullptr, *g = nullptr, *b = nullptr, *a = nullptr;
-                for (unsigned c = 0; c < L->channelCount; ++c) {
-                    const psd::Channel &ch = L->channels[c];
-                    switch (ch.type) {
-                    case psd::channelType::R: r = ch.data; break;
-                    case psd::channelType::G: g = ch.data; break;
-                    case psd::channelType::B: b = ch.data; break;
-                    case psd::channelType::TRANSPARENCY_MASK: a = ch.data; break;
-                    default: break;
-                    }
-                }
-                if (r && g && b)
-                    layer.image = makeImage(lw, lh, r, g, b, a, sampleBytes, a != nullptr);
-                if (layer.image.isNull()) {
+                // 单层像素只有真要 ExtractLayer 才整层落内存，预检也只在这一刻做：
+                // 按该层真实的通道口径（planar 通道 + 一张 QImage）估，而不是一刀切 8 B/px，
+                // 也不再把「仅取元信息」的调用一起拒掉。
+                const unsigned chCount = L->channelCount > 0 ? L->channelCount : 4u;
+                const int layerBpp = psdCompositeBytesPerPixel(bits, chCount);
+                const DecodeLimits::Gate layerGate = layerDimsOk
+                    ? DecodeLimits::evaluate(QSize(lw, lh), layerBpp)
+                    : DecodeLimits::Gate{};
+                if (layerGate.shortMemory) {
                     layer.previewable = false;
-                    layer.limitation += QCoreApplication::translate("PsdLoader", "；图层像素解码失败");
+                    layer.limitation += QCoreApplication::translate(
+                        "PsdLoader", "；图层像素内存不足，未解码");
                     ++noPixel;
+                } else {
+                    psd::ExtractLayer(doc, &file, &allocator, L);
+                    const void *r = nullptr, *g = nullptr, *b = nullptr, *a = nullptr;
+                    for (unsigned c = 0; c < L->channelCount; ++c) {
+                        const psd::Channel &ch = L->channels[c];
+                        switch (ch.type) {
+                        case psd::channelType::R: r = ch.data; break;
+                        case psd::channelType::G: g = ch.data; break;
+                        case psd::channelType::B: b = ch.data; break;
+                        case psd::channelType::TRANSPARENCY_MASK: a = ch.data; break;
+                        default: break;
+                        }
+                    }
+                    if (r && g && b)
+                        layer.image = makeImage(lw, lh, r, g, b, a, sampleBytes, a != nullptr);
+                    if (layer.image.isNull()) {
+                        layer.previewable = false;
+                        layer.limitation += QCoreApplication::translate("PsdLoader", "；图层像素解码失败");
+                        ++noPixel;
+                    }
                 }
             } else {
                 layer.previewable = false;   // 仅取元信息，单层预览不可用

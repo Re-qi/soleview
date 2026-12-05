@@ -79,6 +79,49 @@ bool writeBytes(const QTemporaryDir &dir, const QString &name, const QByteArray 
     return true;
 }
 
+// 拼一个「带 1 个 RGB 图层」的 Layer/Mask 段载荷（供 buildPsd 使用）。
+// 图层像素用 RAW（compression=0）平面，方便 withLayerPixels=true 时也能解出来。
+QByteArray buildLayerMaskBytes(int top, int left, int bottom, int right)
+{
+    const int lw = right - left;
+    const int lh = bottom - top;
+    QByteArray body;                        // 图层数 + 图层记录 + 通道数据
+    wrBE16(body, 1);                        // layer count
+    wrBE32(body, quint32(top));
+    wrBE32(body, quint32(left));
+    wrBE32(body, quint32(bottom));
+    wrBE32(body, quint32(right));
+    wrBE16(body, 3);                        // 3 个通道：R/G/B
+    const quint32 channelSize = quint32(2 + lw * lh);   // 压缩字 + 裸平面
+    for (int i = 0; i < 3; ++i) {
+        wrBE16(body, quint16(i));           // 0=R 1=G 2=B
+        wrBE32(body, channelSize);
+    }
+    body.append("8BIM", 4);
+    body.append("norm", 4);
+    body.append(char(255));                 // opacity
+    body.append(char(0));                   // clipping
+    body.append(char(0));                   // flags：可见
+    body.append(char(0));                   // filler
+    // 额外数据：蒙版段长度 0 + 混合范围长度 0 + Pascal 图层名（空名，补齐到 4 字节）
+    wrBE32(body, 12);
+    wrBE32(body, 0);
+    wrBE32(body, 0);
+    body.append(char(0));
+    body.append(QByteArray(3, char(0)));
+    for (int i = 0; i < 3; ++i) {
+        wrBE16(body, 0);                    // compression = RAW
+        const char v = char(i == 0 ? 0x21 : (i == 1 ? 0x42 : 0x63));
+        body.append(QByteArray(lw * lh, v));
+    }
+
+    QByteArray section;
+    wrBE32(section, quint32(body.size()));  // Layer Information 段长度
+    section.append(body);
+    wrBE32(section, 0);                     // 全局图层蒙版信息长度 0
+    return section;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -226,6 +269,42 @@ int main(int argc, char **argv)
         CHECK(doc.canvasSize == QSize(w, h));
         CHECK(!doc.composite.isNull());
         CHECK(doc.composite.size() == QSize(w, h));
+    }
+
+    // 用例 2f（#76）：带图层的 PSD——withLayerPixels=false（只取元信息）时，
+    // layer.bounds 必须保留真实位置与尺寸，不能因为「本轮不解像素」就把 bounds 清零。
+    // 旧实现先按 8 B/px 做内存预检，shortMemory 时把 lw/lh 归零，连 bounds 一起丢了。
+    {
+        const int canvasW = 16, canvasH = 16;
+        const QByteArray layerMask = buildLayerMaskBytes(1 /*top*/, 2 /*left*/,
+                                                         9 /*bottom*/, 8 /*right*/);
+        QByteArray composite;
+        composite.append(QByteArray(canvasW * canvasH, char(0x11)));
+        composite.append(QByteArray(canvasW * canvasH, char(0x22)));
+        composite.append(QByteArray(canvasW * canvasH, char(0x33)));
+        const QByteArray psd = buildPsd(canvasW, canvasH, 3, 8, 3, layerMask, 0, composite);
+        CHECK(writeBytes(dir, QStringLiteral("layered.psd"), psd));
+
+        const PsdDocument metaOnly =
+            PsdLoader::load(dir.path() + QStringLiteral("/layered.psd"), false);
+        CHECK(metaOnly.valid());
+        CHECK(metaOnly.errorCategory == LoadErrorCategory::None);
+        CHECK(metaOnly.layers.size() == 1);
+        const QRect expectedBounds(2, 1, 6, 8);   // left, top, Σwidth, Σheight
+        CHECK(metaOnly.layers[0].bounds == expectedBounds);
+        CHECK(!metaOnly.layers[0].previewable);   // 仅取元信息，单层预览不可用
+        CHECK(metaOnly.layers[0].image.isNull());
+
+        // withLayerPixels=true 时同一层的 bounds 不变，并且能解出 6×8 的像素。
+        const PsdDocument withPixels =
+            PsdLoader::load(dir.path() + QStringLiteral("/layered.psd"), true);
+        CHECK(withPixels.layers.size() == 1);
+        CHECK(withPixels.layers[0].bounds == expectedBounds);
+        CHECK(withPixels.layers[0].previewable);
+        CHECK(withPixels.layers[0].image.size() == QSize(6, 8));
+        CHECK(qRed(withPixels.layers[0].image.pixel(0, 0)) == 0x21);
+        CHECK(qGreen(withPixels.layers[0].image.pixel(0, 0)) == 0x42);
+        CHECK(qBlue(withPixels.layers[0].image.pixel(0, 0)) == 0x63);
     }
 
     // 用例 3：isPsdPath 扩展名边界（大小写 / 别名 / 伪后缀 / 无后缀）。

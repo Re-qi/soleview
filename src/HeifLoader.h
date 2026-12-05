@@ -1,5 +1,7 @@
 #pragma once
 
+#include "LoadError.h"
+
 #include <QImage>
 #include <QString>
 #include <QVector>
@@ -8,8 +10,11 @@
 // 返回空 QImage 表示该文件不是 HEIF/AVIF 或解码失败。
 // toneMapSdr：>8bit 图不抖动截断，改为 ToneMap::Curve16 色调映射后出 8bit
 //（HDR 显示开关）；8bit 图两条路径逐字节相同。
+// categoryOut：失败类别出参（带默认值，既有调用点无需改动）。#76 起门限拒绝
+// 不再统一报 Corrupt——尺寸超限给 TooLarge、可用内存不足给 ShortMemory。
 QImage loadHeifImage(const QString &path, QString *errorOut = nullptr,
-                     bool toneMapSdr = false);
+                     bool toneMapSdr = false,
+                     LoadErrorCategory *categoryOut = nullptr);
 
 // 探测 HEIF/AVIF 文件是否包含多帧图像序列（如 .avifs / .heics / 动态 .avif）。
 bool hasHeifAnimation(const QString &path);

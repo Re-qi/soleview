@@ -6,6 +6,7 @@
 #include <QVector>
 
 #include <algorithm>
+#include <array>
 
 namespace {
 
@@ -88,7 +89,8 @@ void writeSingleValue(QByteArray &t, const Reader &r, int entry, quint16 type, q
 void patchIfd(QByteArray &t, const Reader &r, quint32 ifdOffset, const QSize &size, int depth)
 {
     if (depth > 2) return;
-    if (ifdOffset == 0 || ifdOffset + 2 > quint32(t.size())) return;
+    // 用 quint64 比较：ifdOffset = 0xFFFFFFFF 时 quint32 加法会回绕成 1，等于放行越界读。
+    if (ifdOffset == 0 || quint64(ifdOffset) + 2ULL > quint64(t.size())) return;
     const quint16 n = r.u16(int(ifdOffset));
     if (!r.ok) return;
     if (quint64(ifdOffset) + 2 + quint64(n) * 12ull + 4ull > quint64(t.size())) return;
@@ -116,20 +118,28 @@ void patchIfd(QByteArray &t, const Reader &r, quint32 ifdOffset, const QSize &si
 }
 
 // JPEG 段表：只扫到 SOS/EOI 之前；SOS 之后的压缩数据原样搬。
+// 位置/长度一律用 qsizetype（= QByteArray 的索引类型），避免 int() 截断。
+//
+// 注意 JPEG 允许标记前出现任意多个 0xFF 填充字节（如 FF FF E1）：段起点 start
+// 必须含这些填充字节，而"真实载荷"从 2 字节长度字段之后开始，因此单独记录
+// payloadPos / payloadLen，读取 Exif 时不再硬编码 start + 4 / len + 2。
 struct JpegPart {
-    int start = 0;
-    int len = 0;
+    qsizetype start = 0;       // 段起点（含前导 0xFF 与填充字节）
+    qsizetype len = 0;         // 段总长 = segEnd - start
+    qsizetype payloadPos = 0;  // 紧跟 2 字节长度字段之后的载荷起点
+    qsizetype payloadLen = 0;  // 载荷长度 = len - 2
     quint8 marker = 0;
 };
 
-bool scanJpeg(const QByteArray &d, QVector<JpegPart> *parts, int *tailStart)
+bool scanJpeg(const QByteArray &d, QVector<JpegPart> *parts, qsizetype *tailStart)
 {
     if (d.size() < 4 || quint8(d[0]) != 0xFF || quint8(d[1]) != 0xD8) return false;
-    int p = 2;
+    const quint64 size = quint64(d.size());
+    qsizetype p = 2;
     while (p < d.size()) {
         if (quint8(d[p]) != 0xFF) return false;
-        const int start = p;
-        while (p < d.size() && quint8(d[p]) == 0xFF) ++p;
+        const qsizetype start = p;
+        while (p < d.size() && quint8(d[p]) == 0xFF) ++p;   // 跳过填充的多个 0xFF
         if (p >= d.size()) break;
         const quint8 m = quint8(d[p]);
         ++p;
@@ -138,12 +148,16 @@ bool scanJpeg(const QByteArray &d, QVector<JpegPart> *parts, int *tailStart)
         if (m == 0xD9) { *tailStart = start; return true; }
         if (m == 0x01 || (m >= 0xD0 && m <= 0xD7)) continue;   // 无长度段
 
-        if (p + 2 > d.size()) return false;
-        const int len = int(quint16((quint8(d[p]) << 8) | quint8(d[p + 1])));
-        if (len < 2 || p + len > d.size()) return false;
+        if (quint64(p) + 2ULL > size) return false;
+        const qsizetype len = qsizetype(quint16((quint8(d[p]) << 8) | quint8(d[p + 1])));
+        // quint64 比较：len 来自 2 字节字段，但 p 接近末尾时 p + len 仍可能超出。
+        if (len < 2 || quint64(len) > size - quint64(p)) return false;
+        const qsizetype segEnd = p + len;
         if (m == 0xDA) { *tailStart = start; return true; } // SOS：其后是熵编码数据
-        if (parts) parts->append(JpegPart{start, len + 2, m});
-        p += len;
+        if (parts) {
+            parts->append(JpegPart{start, segEnd - start, p + 2, len - 2, m});
+        }
+        p = segEnd;
     }
     *tailStart = d.size();
     return true;
@@ -151,14 +165,13 @@ bool scanJpeg(const QByteArray &d, QVector<JpegPart> *parts, int *tailStart)
 
 bool isExifApp1(const QByteArray &d, const JpegPart &part)
 {
-    if (part.marker != 0xE1 || part.len < 8) return false;
-    const int dataPos = part.start + 4;
-    return d.mid(dataPos, 6) == QByteArray("Exif\0\0", 6);
+    if (part.marker != 0xE1 || part.payloadLen < 6) return false;
+    return d.mid(part.payloadPos, 6) == QByteArray("Exif\0\0", 6);
 }
 
 struct PngChunk {
-    int start = 0;      // length 字段起点
-    int len = 0;        // length + type + data + crc
+    qsizetype start = 0;   // length 字段起点
+    qsizetype len = 0;     // length + type + data + crc
     QByteArray type;
 };
 
@@ -166,16 +179,22 @@ bool scanPng(const QByteArray &d, QVector<PngChunk> *chunks)
 {
     if (d.size() < 12) return false;
     if (d.left(8) != QByteArray::fromHex("89504e470d0a1a0a")) return false;
-    int p = 8;
-    while (p + 12 <= d.size()) {
+    const quint64 size = quint64(d.size());
+    qsizetype p = 8;
+    while (quint64(p) + 12ULL <= size) {
         const quint32 len = quint32((quint32(quint8(d[p]) << 24)
                                      | (quint32(quint8(d[p + 1]) << 16))
                                      | (quint32(quint8(d[p + 2]) << 8))
                                      | quint32(quint8(d[p + 3]))));
-        if (len > 0x7FFFFFFFu || p + 12 + int(len) > d.size()) return false;
+        // PNG 规范：length 字段必须 ≤ 2^31-1（超过即畸形）。
+        if (len > 0x7FFFFFFFu) return false;
+        // 用 quint64 做边界检查：len = 0x7FFFFFFF 时 p + 12 + int(len) 会溢出成负数，
+        // 旧写法 `p + 12 + int(len) > d.size()` 因此放行，随后 mid() 越界崩溃。
+        const quint64 total = quint64(len) + 12ULL;
+        if (total > size - quint64(p)) return false;
         PngChunk c;
         c.start = p;
-        c.len = 12 + int(len);
+        c.len = qsizetype(total);
         c.type = d.mid(p + 4, 4);
         chunks->append(c);
         p += c.len;
@@ -184,18 +203,22 @@ bool scanPng(const QByteArray &d, QVector<PngChunk> *chunks)
     return false;
 }
 
+std::array<quint32, 256> makeCrc32Table()
+{
+    std::array<quint32, 256> table{};
+    for (quint32 n = 0; n < 256; ++n) {
+        quint32 c = n;
+        for (int k = 0; k < 8; ++k) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+        table[n] = c;
+    }
+    return table;
+}
+
 quint32 crc32Png(const QByteArray &data)
 {
-    static quint32 table[256] = {};
-    static bool ready = false;
-    if (!ready) {
-        for (quint32 n = 0; n < 256; ++n) {
-            quint32 c = n;
-            for (int k = 0; k < 8; ++k) c = (c & 1) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-            table[n] = c;
-        }
-        ready = true;
-    }
+    // C++11 起函数内 static 的初始化是线程安全的（magic static），不再用裸
+    // `static bool ready` 惰性初始化——两个线程同时第一次调用会各写一张表。
+    static const std::array<quint32, 256> table = makeCrc32Table();
     quint32 c = 0xFFFFFFFFu;
     for (int i = 0; i < data.size(); ++i)
         c = table[(c ^ quint32(quint8(data[i]))) & 0xff] ^ (c >> 8);
@@ -220,6 +243,20 @@ QByteArray makePngChunk(const QByteArray &type, const QByteArray &payload)
     return out;
 }
 
+// 「另存为」会整文件读进内存：源与目的都按同一上限保护，避免 GB 级文件被搬运元数据时卡死。
+constexpr qint64 kMaxMetadataFileBytes = 512LL * 1024 * 1024;
+
+bool isJpegSuffix(const QString &path)
+{
+    const QString suffix = QFileInfo(path).suffix().toLower();
+    return suffix == QLatin1String("jpg") || suffix == QLatin1String("jpeg");
+}
+
+bool isPngSuffix(const QString &path)
+{
+    return QFileInfo(path).suffix().toLower() == QLatin1String("png");
+}
+
 }   // namespace
 
 namespace SaveMetadata {
@@ -227,12 +264,12 @@ namespace SaveMetadata {
 QByteArray tiffFromJpeg(const QByteArray &jpeg)
 {
     QVector<JpegPart> parts;
-    int tail = 0;
+    qsizetype tail = 0;
     if (!scanJpeg(jpeg, &parts, &tail)) return {};
     for (const JpegPart &part : parts) {
         if (!isExifApp1(jpeg, part)) continue;
-        const int dataPos = part.start + 4 + 6;   // 跳过 "Exif\0\0"
-        const int end = part.start + part.len;
+        const qsizetype dataPos = part.payloadPos + 6;   // 跳过 "Exif\0\0"
+        const qsizetype end = part.start + part.len;     // 段真实结尾（含填充字节）
         if (end <= dataPos) return {};
         return jpeg.mid(dataPos, end - dataPos);
     }
@@ -245,7 +282,7 @@ QByteArray tiffFromPng(const QByteArray &png)
     if (!scanPng(png, &chunks)) return {};
     for (const PngChunk &c : chunks) {
         if (c.type != QByteArray("eXIf", 4)) continue;
-        const int len = c.len - 12;
+        const qsizetype len = c.len - 12;
         if (len <= 0) return {};
         return png.mid(c.start + 8, len);
     }
@@ -275,7 +312,7 @@ QByteArray patchTiff(const QByteArray &tiff, const QSize &size)
 QByteArray injectJpeg(const QByteArray &jpeg, const QByteArray &tiff)
 {
     QVector<JpegPart> parts;
-    int tail = 0;
+    qsizetype tail = 0;
     if (!scanJpeg(jpeg, &parts, &tail) || tiff.isEmpty()) return jpeg;
     if (tiff.size() + 8 > 0xFFFF) return jpeg;    // APP1 段长度字段放不下
 
@@ -327,32 +364,52 @@ QByteArray injectPng(const QByteArray &png, const QByteArray &tiff)
     return out;
 }
 
-Result preserve(const QString &srcPath, const QString &dstPath, const QSize &savedSize,
-                QString *errorOut)
+bool canPreserveFormats(const QString &srcPath, const QString &dstPath)
+{
+    if (srcPath.isEmpty() || dstPath.isEmpty()) return false;
+    // HEIC/RAW/TIFF 源、TIFF/BMP/WebP 目的本轮不搬运：宁可不动，也不写半份元数据。
+    return (isJpegSuffix(srcPath) || isPngSuffix(srcPath))
+        && (isJpegSuffix(dstPath) || isPngSuffix(dstPath));
+}
+
+QByteArray extractTiffFromFile(const QString &srcPath, QString *errorOut)
 {
     if (errorOut) errorOut->clear();
-    if (srcPath.isEmpty() || dstPath.isEmpty() || !savedSize.isValid()) return Result::Skipped;
-
-    const QString srcSuffix = QFileInfo(srcPath).suffix().toLower();
-    const QString dstSuffix = QFileInfo(dstPath).suffix().toLower();
-    const bool srcJpeg = (srcSuffix == QLatin1String("jpg") || srcSuffix == QLatin1String("jpeg"));
-    const bool srcPng = (srcSuffix == QLatin1String("png"));
-    const bool dstJpeg = (dstSuffix == QLatin1String("jpg") || dstSuffix == QLatin1String("jpeg"));
-    const bool dstPng = (dstSuffix == QLatin1String("png"));
-    // HEIC/RAW/TIFF 源、TIFF/BMP/WebP 目的本轮不搬运：宁可不动，也不写半份元数据。
-    if ((!srcJpeg && !srcPng) || (!dstJpeg && !dstPng)) return Result::Skipped;
+    // 包内条目 / 剪贴板没有磁盘源：没有可搬运的元数据。
+    if (srcPath.isEmpty()) return {};
+    // 显式按源后缀判断（不猜内容）：格式组合不支持时也按「没有元数据」处理。
+    const bool srcJpeg = isJpegSuffix(srcPath);
+    const bool srcPng = isPngSuffix(srcPath);
+    if (!srcJpeg && !srcPng) return {};
 
     QFile src(srcPath);
     if (!src.open(QIODevice::ReadOnly)) {
         if (errorOut) *errorOut = QStringLiteral("无法读取源文件");
-        return Result::Failed;
+        return {};
+    }
+    // 源文件同样要有体积保护：另存为的源可能是几百 MB 的扫描件。
+    if (src.size() > kMaxMetadataFileBytes) {
+        src.close();
+        if (errorOut) *errorOut = QStringLiteral("文件过大，跳过元数据写入");
+        return {};
     }
     const QByteArray srcBytes = src.readAll();
     src.close();
     const QByteArray tiff = srcJpeg ? tiffFromJpeg(srcBytes) : tiffFromPng(srcBytes);
-    if (tiff.isEmpty()) return Result::Skipped;
+    return tiff;
+}
 
-    const QByteArray patched = patchTiff(tiff, savedSize);
+Result injectTiffToFile(const QByteArray &rawTiff, const QString &dstPath,
+                        const QSize &savedSize, QString *errorOut)
+{
+    if (errorOut) errorOut->clear();
+    if (rawTiff.isEmpty() || dstPath.isEmpty() || !savedSize.isValid()) return Result::Skipped;
+
+    const bool dstJpeg = isJpegSuffix(dstPath);
+    const bool dstPng = isPngSuffix(dstPath);
+    if (!dstJpeg && !dstPng) return Result::Skipped;
+
+    const QByteArray patched = patchTiff(rawTiff, savedSize);
     if (patched.isEmpty()) return Result::Skipped;
 
     QFile dstRead(dstPath);
@@ -360,7 +417,7 @@ Result preserve(const QString &srcPath, const QString &dstPath, const QSize &sav
         if (errorOut) *errorOut = QStringLiteral("无法读取已保存文件");
         return Result::Failed;
     }
-    if (dstRead.size() > 512LL * 1024 * 1024) {
+    if (dstRead.size() > kMaxMetadataFileBytes) {
         dstRead.close();
         if (errorOut) *errorOut = QStringLiteral("文件过大，跳过元数据写入");
         return Result::Failed;
@@ -381,6 +438,23 @@ Result preserve(const QString &srcPath, const QString &dstPath, const QSize &sav
         return Result::Failed;
     }
     return Result::Done;
+}
+
+Result preserve(const QString &srcPath, const QString &dstPath, const QSize &savedSize,
+                QString *errorOut)
+{
+    if (errorOut) errorOut->clear();
+    if (!savedSize.isValid() || !canPreserveFormats(srcPath, dstPath)) return Result::Skipped;
+
+    QString extractError;
+    const QByteArray tiff = extractTiffFromFile(srcPath, &extractError);
+    if (!extractError.isEmpty() && tiff.isEmpty()) {
+        if (errorOut) *errorOut = extractError;
+        return Result::Failed;
+    }
+    if (tiff.isEmpty()) return Result::Skipped;
+
+    return injectTiffToFile(tiff, dstPath, savedSize, errorOut);
 }
 
 }   // namespace SaveMetadata
