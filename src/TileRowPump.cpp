@@ -1406,6 +1406,7 @@ SourceInfo probe(const QString &path, bool useIcc)
         info.width = pi.width;
         info.height = pi.height;
         info.requiredChannels = pi.samplesPerPixel == 4 ? 4 : 3;
+        info.multiPage = pi.multiPage;
         info.eligible = PyramidMath::stripTileEligible(pi, useIcc);
         if (!info.eligible) {
             if (pi.tiled) {

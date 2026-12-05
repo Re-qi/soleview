@@ -53,6 +53,33 @@ static QByteArray jpegScan(const QByteArray &data)
     return {};
 }
 
+// 最小合法 classic TIFF（little-endian），IFD0 只放一条 Orientation 记录。
+// 用于覆盖合法方向 / 非法边界值；畸形文件在用例里按需裁剪或改字节。
+static QByteArray makeLeTiff(quint16 orientation)
+{
+    QByteArray t(26, 0);
+    t[0] = 'I'; t[1] = 'I'; t[2] = 42; t[3] = 0;
+    t[4] = 8; t[5] = 0; t[6] = 0; t[7] = 0;          // IFD0 = 8
+    t[8] = 1; t[9] = 0;                               // 1 entry
+    t[10] = 0x12; t[11] = 0x01;                       // tag 0x0112
+    t[12] = 3; t[13] = 0;                             // SHORT
+    t[14] = 1; t[15] = 0; t[16] = 0; t[17] = 0;       // count 1
+    t[18] = char(orientation & 0xFF);
+    t[19] = char((orientation >> 8) & 0xFF);
+    return t;
+}
+
+static QString writeBytes(const QTemporaryDir &dir, const QString &name, const QByteArray &bytes)
+{
+    const QString path = dir.filePath(name);
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        return QString();
+    f.write(bytes);
+    f.close();
+    return path;
+}
+
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
@@ -184,6 +211,94 @@ int main(int argc, char **argv)
 
     // 7. 不存在的文件：干净失败。
     CHECK(!RotateLossless::writeOrientation(dir.path() + QStringLiteral("/nope.jpg"), 6, err));
+
+    // 8. TIFF 方向读取走 IFD0 seek（#25 O-2：不得 readAll 整图）：
+    //    little-endian 头在文件头；big-endian 的 IFD 放在 8 MiB 偏移处仍能读到。
+    {
+        const QString tif = dir.path() + QStringLiteral("/orient-le.tif");
+        QByteArray t(26, 0);
+        t[0] = 'I'; t[1] = 'I'; t[2] = 42; t[3] = 0;
+        t[4] = 8; t[5] = 0; t[6] = 0; t[7] = 0;          // IFD0 = 8
+        t[8] = 1; t[9] = 0;                               // 1 entry
+        t[10] = 0x12; t[11] = 0x01;                       // tag 0x0112
+        t[12] = 3; t[13] = 0;                             // SHORT
+        t[14] = 1; t[15] = 0; t[16] = 0; t[17] = 0;       // count 1
+        t[18] = 6; t[19] = 0; t[20] = 0; t[21] = 0;       // value 6
+        t[22] = 0; t[23] = 0; t[24] = 0; t[25] = 0;       // next IFD
+        QFile f(tif);
+        CHECK(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        CHECK(f.write(t) == t.size());
+        f.close();
+        CHECK(RotateLossless::readOrientation(tif) == 6);
+    }
+    {
+        const QString tif = dir.path() + QStringLiteral("/orient-be-tail.tif");
+        const qint64 ifdOff = 8LL * 1024 * 1024;           // IFD 在 8 MiB 处
+        QByteArray h(8, 0);
+        h[0] = 'M'; h[1] = 'M'; h[2] = 0; h[3] = 42;
+        h[4] = char((ifdOff >> 24) & 0xff); h[5] = char((ifdOff >> 16) & 0xff);
+        h[6] = char((ifdOff >> 8) & 0xff);  h[7] = char(ifdOff & 0xff);
+        QByteArray ifd(18, 0);
+        ifd[0] = 0; ifd[1] = 1;                           // 1 entry
+        ifd[2] = 0x01; ifd[3] = 0x12;                     // tag 0x0112
+        ifd[4] = 0; ifd[5] = 3;                           // SHORT
+        ifd[6] = 0; ifd[7] = 0; ifd[8] = 0; ifd[9] = 1;  // count 1
+        ifd[10] = 0; ifd[11] = 8;                         // value 8
+        ifd[14] = 0; ifd[15] = 0; ifd[16] = 0; ifd[17] = 0;   // next IFD
+        QFile f(tif);
+        CHECK(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        CHECK(f.write(h) == h.size());
+        CHECK(f.seek(ifdOff));
+        CHECK(f.write(ifd) == ifd.size());
+        f.close();
+        CHECK(RotateLossless::readOrientation(tif) == 8);
+    }
+
+    // 9. 边界/畸形 TIFF：截断头、截断 IFD、畸形超大 entryCount、BigTIFF、
+    //    大写后缀、非法 orientation 值（P2-3 / P2-4）。
+    {
+        // 截断头（< 8 字节）→ 0
+        const QString p1 = writeBytes(dir, QStringLiteral("orient-trunc-head.tif"),
+                                      QByteArray("II*\0", 4));
+        CHECK(!p1.isEmpty());
+        CHECK(RotateLossless::readOrientation(p1) == 0);
+
+        // 截断 IFD：头完整但 IFD 只有 1 字节计数 → 0
+        const QString p2 = writeBytes(dir, QStringLiteral("orient-trunc-ifd.tif"),
+                                      makeLeTiff(6).left(9));
+        CHECK(!p2.isEmpty());
+        CHECK(RotateLossless::readOrientation(p2) == 0);
+
+        // 畸形超大 entryCount（0xFFFF）→ 0（不申请过量内存）
+        QByteArray badCount = makeLeTiff(6);
+        badCount[8] = char(0xFF);
+        badCount[9] = char(0xFF);
+        const QString p3 = writeBytes(dir, QStringLiteral("orient-bad-count.tif"), badCount);
+        CHECK(!p3.isEmpty());
+        CHECK(RotateLossless::readOrientation(p3) == 0);
+
+        // BigTIFF（magic 43）→ 0
+        QByteArray big(16, 0);
+        big[0] = 'I'; big[1] = 'I'; big[2] = 43; big[3] = 0;
+        big[4] = 16;
+        const QString p4 = writeBytes(dir, QStringLiteral("orient-bigtiff.tif"), big);
+        CHECK(!p4.isEmpty());
+        CHECK(RotateLossless::readOrientation(p4) == 0);
+
+        // 大写后缀 .TIF 仍应读出门控内的方向
+        const QString p5 = writeBytes(dir, QStringLiteral("orient-upper.TIF"), makeLeTiff(6));
+        CHECK(!p5.isEmpty());
+        CHECK(RotateLossless::readOrientation(p5) == 6);
+
+        // 非法 orientation 值 9 / 0xFFFF → 0（1..8 之外一律回落「无方向」）
+        const QString p6 = writeBytes(dir, QStringLiteral("orient-invalid-9.tif"), makeLeTiff(9));
+        CHECK(!p6.isEmpty());
+        CHECK(RotateLossless::readOrientation(p6) == 0);
+        const QString p7 = writeBytes(dir, QStringLiteral("orient-invalid-ffff.tif"),
+                                      makeLeTiff(0xFFFF));
+        CHECK(!p7.isEmpty());
+        CHECK(RotateLossless::readOrientation(p7) == 0);
+    }
 
     return g_failures == 0 ? 0 : 1;
 }

@@ -3,6 +3,7 @@
 #include "ArchiveStore.h"
 #include "Config.h"
 #include "DecodeLimits.h"
+#include "PathNormalize.h"
 #include "RegionProvider.h"
 #include "DecodeService.h"
 #include "DisplayFrame.h"
@@ -11,6 +12,7 @@
 #include "PsdLoader.h"
 #include "RawImageLoader.h"
 #include "SvgLoader.h"
+#include "TileRowPump.h"
 
 #include <QDeadlineTimer>
 #include <QFileInfo>
@@ -74,6 +76,39 @@ bool isViewportSizedExtra(const QString &suffix)
         QStringLiteral("wmf"), QStringLiteral("emf")
     };
     return kSkip.contains(suffix);
+}
+
+// #25 O-1 / O-2：这张图的前台打开路径是否由瓦片接管（不再消费整图预解码）。
+// 瓦片命中/流式建层只需要 overview.png 或按带解码，BootPreloader 在这里预先
+// 整图解码只会：① 和 Heavy 车道的 overview 读抢 CPU/磁盘（重开 ov_ms 300+ms）；
+// ② 把几百 MB 整图（无 overview 的 JPEG/BMP/538 MiB TIFF）留在内存里，
+// 前台却从不 take()，白白制造峰值。仅当瓦片开关打开且本地路径时判定。
+bool tileOpenOwnsPath(const QString &path, const QString &suffix, const Options &opt)
+{
+    if (!Config::instance().tileStore() || PathNormalize::isUncPath(path)) {
+        return false;   // 关闭瓦片 / 网络盘：完整保留原有预解码与 #73 行为
+    }
+    // P2-1：TIFF 不能一律跳过。PyramidEngine 只接管「分块且达阈值」或「条带且
+    // stripTileEligible」的文件；多页 / 16bit / CMYK / 非白名单压缩等都会回落
+    // requestFull（ImageCache 会消费预解码），小图也走整图路径。这里用
+    // TileRowPump 的头/IFD 探测（libtiff 只读 TAG，不解像素）拿尺寸与资格：
+    // 仅当达到全览门限且确实会由金字塔/流式瓦片接管时才跳过整图预解码。
+    if (suffix == QLatin1String("tif") || suffix == QLatin1String("tiff")) {
+        const TileRowPump::SourceInfo info = TileRowPump::probe(path, opt.imageIcc);
+        if (!info.valid || !RegionProvider::wantsOverview(info.size(), QSize())) {
+            return false;   // 未知/小图：保留预解码
+        }
+        // tiff-tiled 交后台 PyramidEngine 判定是否接管；多页/回退类不跳过。
+        return info.eligible
+               || (info.reason == QLatin1String("tiff-tiled") && !info.multiPage);
+    }
+    // 与 MainWindow 的分派门限同口径：白名单格式 + 达到全览门限才走瓦片。
+    // probe 只读文件头（PNG 到首个 IDAT / JPEG 头 / BMP 头），不解像素。
+    const TileRowPump::SourceInfo info = TileRowPump::probe(path, opt.imageIcc);
+    if (!info.valid || !info.eligible) {
+        return false;
+    }
+    return RegionProvider::wantsOverview(info.size(), QSize());
 }
 
 // 与前台同一条生产链路：解码 → DisplayFrame::prepare（ICC / tone map）。
@@ -152,9 +187,16 @@ void start(const QString &path)
     if (!fi.isFile()) {
         return;
     }
+    const QString suffix = fi.suffix().toLower();
     // RAW / PSD / SVG / 视口相关矢量走各自 loader，QImageReader 的结果不等价。
     if (isRawFilePath(path) || PsdLoader::isPsdPath(path) || SvgLoader::isSvgPath(path)
-        || isViewportSizedExtra(fi.suffix().toLower())) {
+        || isViewportSizedExtra(suffix)) {
+        return;
+    }
+    const Options opt = optionsFromConfig();
+    // #25 O-1/O-2：命中已有瓦片缓存或满足瓦片资格的大图，前台根本不用整图预解码。
+    // 必须先于 QImageReader 探测：大 PNG 构造 QImageReader 本身就要数秒（#73）。
+    if (tileOpenOwnsPath(path, suffix, opt)) {
         return;
     }
     // 只看头部拿尺寸：门限外的图连后台都不解，避免亿像素 TIFF 在这里 OOM。
@@ -167,7 +209,7 @@ void start(const QString &path)
     slot.path = path;
     slot.mtimeSec = fi.lastModified().toSecsSinceEpoch();
     slot.sizeBytes = fi.size();
-    slot.opt = optionsFromConfig();
+    slot.opt = opt;
 
     quint64 token = 0;
     {

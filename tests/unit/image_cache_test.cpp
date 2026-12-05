@@ -15,6 +15,7 @@
 #include "LoadError.h"
 #include "PerfProbe.h"
 #include "RawImageLoader.h"
+#include "TileRowPump.h"
 
 #include <QApplication>
 #include <QDir>
@@ -223,6 +224,55 @@ QString writeOversizeTiff(const QTemporaryDir &dir, const QString &name)
     longTag(279, 4096);           // StripByteCounts
     u32(0);                       // next IFD
     f.write(QByteArray(4096, char(0xFF)));
+    f.close();
+    return path;
+}
+
+// 手写一张最小可解码的 8bit RGB 单条带 TIFF（未压缩），供 #25 P2-1 的
+// 「小图保留预解 / 大图跳过预解」用例使用；不依赖 qtiff 插件或 libtiff 写入。
+QString writeStripTiffRgb(const QTemporaryDir &dir, const QString &name, int w, int h)
+{
+    const QString path = dir.filePath(name);
+    QFile f(path);
+    CHECK_MSG(f.open(QIODevice::WriteOnly), "TIFF 素材保存失败");
+    auto u16 = [&f](quint16 v) {
+        const char b[2] = { char(v & 0xFF), char((v >> 8) & 0xFF) };
+        f.write(b, 2);
+    };
+    auto u32 = [&f](quint32 v) {
+        const char b[4] = { char(v & 0xFF), char((v >> 8) & 0xFF),
+                            char((v >> 16) & 0xFF), char((v >> 24) & 0xFF) };
+        f.write(b, 4);
+    };
+    auto shortTag = [&](quint16 tag, quint16 value) {
+        u16(tag); u16(3); u32(1); u16(value); u16(0);
+    };
+    auto longTag = [&](quint16 tag, quint32 value) {
+        u16(tag); u16(4); u32(1); u32(value);
+    };
+
+    const quint32 ifdOffset = 8;
+    const quint32 bitsOffset = ifdOffset + 2 + 10 * 12 + 4;   // 10 entries
+    const quint32 pixelOffset = bitsOffset + 3 * 2;            // BitsPerSample[3]
+    const quint32 pixelBytes = quint32(w) * quint32(h) * 3u;
+
+    f.write("II", 2);
+    u16(42);
+    u32(ifdOffset);
+    u16(10);
+    longTag(256, quint32(w));         // ImageWidth
+    longTag(257, quint32(h));         // ImageLength
+    u16(258); u16(3); u32(3); u32(bitsOffset);   // BitsPerSample = {8,8,8}
+    shortTag(259, 1);                 // Compression = none
+    shortTag(262, 2);                 // Photometric = RGB
+    longTag(273, pixelOffset);        // StripOffsets
+    shortTag(277, 3);                 // SamplesPerPixel = 3
+    longTag(278, quint32(h));         // RowsPerStrip = height（单条带）
+    longTag(279, pixelBytes);         // StripByteCounts
+    shortTag(284, 1);                 // PlanarConfig = contiguous
+    u32(0);                           // next IFD
+    u16(8); u16(8); u16(8);           // BitsPerSample 数组
+    f.write(QByteArray(int(pixelBytes), char(0x40)));
     f.close();
     return path;
 }
@@ -912,6 +962,95 @@ int main(int argc, char **argv)
         CHECK(cache.isTileManaged(p));
         cache.setTileManaged(p, false);
         CHECK(!cache.isTileManaged(p));
+    }
+
+    // —— 用例 21：#25 O-1/O-2 瓦片资格大图不再走 BootPreloader 整图预解码 ——
+    // 8000×2 PNG 已过大图门限（单边 ≥8000），tileStore 开启时前台由瓦片路径接管，
+    // start() 必须在提交解码前就返回：否则预解码会整图解码/占车道，而前台从不 take。
+    {
+        qputenv("SOLEVIEW_TILE_STORE", "1");
+        BootPreloader::reset();
+        const QString p = writePng(tmp, QStringLiteral("boot-tile-large.png"),
+                                   QSize(8000, 2), Qt::darkGreen);
+        qputenv("SOLEVIEW_BOOT_PRELOAD_DELAY_MS", "300");
+        BootPreloader::start(p);
+        QImage img;
+        // 若真的提交了预解码：300ms 延迟 + 极小的全览解码会在 1200ms 内返回 true。
+        CHECK(!BootPreloader::takeBlocking(p, &img, 1200,
+                                           BootPreloader::optionsFromConfig()));
+        CHECK(img.isNull());
+        qputenv("SOLEVIEW_BOOT_PRELOAD_DELAY_MS", "");
+        qunsetenv("SOLEVIEW_TILE_STORE");
+    }
+
+    // —— 用例 22：tileStore 关闭时同一张大图仍照常预解码并可被 takeBlocking 复用 ——
+    {
+        qputenv("SOLEVIEW_TILE_STORE", "0");
+        BootPreloader::reset();
+        const QString p = writePng(tmp, QStringLiteral("boot-tile-off-large.png"),
+                                   QSize(8000, 2), Qt::darkMagenta);
+        BootPreloader::start(p);
+        QImage img;
+        CHECK_MSG(BootPreloader::takeBlocking(p, &img, 3000,
+                                              BootPreloader::optionsFromConfig()),
+                  "tileStore=0 大图应保留预解码");
+        CHECK(!img.isNull());
+        CHECK(img.width() <= 8000);   // 全览降采样路径，不是整图驻留
+        qunsetenv("SOLEVIEW_TILE_STORE");
+    }
+
+    // —— 用例 23：tileStore 开启但普通小图（未过门限）仍走原预解码快路径 ——
+    {
+        qputenv("SOLEVIEW_TILE_STORE", "1");
+        BootPreloader::reset();
+        const QString p = writePng(tmp, QStringLiteral("boot-small-still.png"),
+                                   QSize(64, 48), Qt::darkYellow);
+        BootPreloader::start(p);
+        QImage img;
+        CHECK_MSG(BootPreloader::takeBlocking(p, &img, 3000,
+                                              BootPreloader::optionsFromConfig()),
+                  "小图应保留原有预解码（零退步）");
+        CHECK(img.size() == QSize(64, 48));
+        qunsetenv("SOLEVIEW_TILE_STORE");
+    }
+
+    // —— 用例 24：tileStore 开启时小尺寸 TIFF 仍保留预解码（P2-1 收窄后）——
+    // 64×48 未达全览/瓦片门限，前台走 requestFull 会消费预解；start() 必须提交。
+    {
+        qputenv("SOLEVIEW_TILE_STORE", "1");
+        BootPreloader::reset();
+        const QString p = writeStripTiffRgb(tmp, QStringLiteral("boot-small.tif"), 64, 48);
+        const TileRowPump::SourceInfo info = TileRowPump::probe(p, true);
+        CHECK_MSG(info.valid && info.eligible, "TIFF 夹具应可被头/IFD 探测");
+        CHECK(info.size() == QSize(64, 48));
+        BootPreloader::start(p);
+        QImage img;
+        CHECK_MSG(BootPreloader::takeBlocking(p, &img, 3000,
+                                              BootPreloader::optionsFromConfig()),
+                  "tileStore=1 的小 TIFF 应保留预解码");
+        CHECK(!img.isNull());
+        CHECK(img.size() == QSize(64, 48));
+        qunsetenv("SOLEVIEW_TILE_STORE");
+    }
+
+    // —— 用例 25：tileStore 开启时达到门限的条带 TIFF 跳过整图预解码 ——
+    // 8000×2 单边过 8000 门限且 stripTileEligible，前台由流式瓦片接管，不应预解。
+    {
+        qputenv("SOLEVIEW_TILE_STORE", "1");
+        BootPreloader::reset();
+        const QString p = writeStripTiffRgb(tmp, QStringLiteral("boot-huge.tif"), 8000, 2);
+        const TileRowPump::SourceInfo info = TileRowPump::probe(p, true);
+        CHECK_MSG(info.valid && info.eligible, "大 TIFF 夹具应可被头/IFD 探测");
+        CHECK(info.size() == QSize(8000, 2));
+        qputenv("SOLEVIEW_BOOT_PRELOAD_DELAY_MS", "300");
+        BootPreloader::start(p);
+        QImage img;
+        CHECK(!BootPreloader::takeBlocking(p, &img, 600,
+                                           BootPreloader::optionsFromConfig()));
+        CHECK(img.isNull());
+        qputenv("SOLEVIEW_BOOT_PRELOAD_DELAY_MS", "");
+        qunsetenv("SOLEVIEW_BOOT_PRELOAD_DELAY_MS");
+        qunsetenv("SOLEVIEW_TILE_STORE");
     }
 
     BootPreloader::reset();
