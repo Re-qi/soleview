@@ -10,7 +10,7 @@ SoleView 是一款开源的 Windows 看图器，支持目录翻页、双页阅�
 > **Windows x64 下载** · 到[最新发布页](https://github.com/xdsT2/soleview/releases/latest)选择安装版或便携 ZIP。便携版解压即可运行，无需另装 Qt。
 > **官方网站**：[https://xdst2.github.io/soleview/](https://xdst2.github.io/soleview/) · **QQ 交流群**：`1134122173`
 
-> **0.7.0** 已发布（**0.6.2 从未单独发布，内容已全部并入 0.7.0**；0.6.1 及以前叫 QuikView，旧包仍留在发布页）：程序、安装包、壳扩展与官网全部更名为 **SoleView**，旧文件关联、右键菜单、配置与缩略图备份自动继承。相对 0.6.1 一次合入 109 种扩展名与 39 种相机 RAW、RAR4/RAR5 压缩包直读、HDR / EXR 自动曝光与顶栏三档曝光浮层、底栏三档样式（悬浮 / 长胶囊 / 贴边）与按钮拖动排序、无损旋转写回、大图先出全览再补全分辨率（峰值内存 2280 → 130 MB）、16K HDR / EXR 解码并行提速、SVG 原始尺寸显示、全景窗口单实例复用、`F6` 批量重命名、鸟瞰导航器、平滑缩放与 8 语言漏翻补齐。完整清单见 [更新日志](CHANGELOG.md) 与 [v0.7.0 发布说明](https://github.com/xdsT2/soleview/releases/tag/v0.7.0)。
+> **0.8.0** 已发布：PNG / JPEG / BMP 与超大无金字塔条带 TIFF 全面接入磁盘瓦片金字塔（`tiles/v2`，支持 RGBA 透明瓦片与逐带 ICC 色彩转换；32000×9038 PNG 重开首帧 `447 → 155–175 ms`，538 MiB 18K TIFF 峰值私有内存 `1291 → 263–265 MB`），设置页新增瓦片缓存占用展示与一键清除；新增统一打印预览与布局、图片信息面板「性能」页、右键菜单顶部 6 格快捷区铺满与正文去重；修复底栏自定义去重与拖入分隔线回归、Tab 信息浮层打开设置后保活、后台异步送入回收站防卡窗与防切图误删、UNC 网络路径探测与目录监视离线程防冻窗。完整清单见 [更新日志](CHANGELOG.md) 与 [v0.8.0 发布说明](https://github.com/xdsT2/soleview/releases/tag/v0.8.0)。
 
 ![SoleView 主窗口：顶部栏与底部控制胶囊浮在照片上](docs/screenshots/01-main.webp)
 

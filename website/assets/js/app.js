@@ -527,6 +527,39 @@
 
   var FALLBACK_RELEASES = [
     {
+      tag: "v0.8.0",
+      version: "0.8.0",
+      title: "SoleView 0.8.0",
+      subtitle: "超大图瓦片引擎 · 打印预览 · 性能面板 · 异步删除与网络盘防卡",
+      date: "2026-12-05",
+      url: REPO_URL + "/releases/tag/v0.8.0",
+      prerelease: false,
+      unreleased: false,
+      assets: [
+        { name: "SoleView-0.8.0-setup.exe", size: 33319160, url: REPO_URL + "/releases/download/v0.8.0/SoleView-0.8.0-setup.exe" },
+        { name: "soleview-0.8.0-win64.zip", size: 47526575, url: REPO_URL + "/releases/download/v0.8.0/soleview-0.8.0-win64.zip" },
+        { name: "soleview-pano-0.8.0.zip", size: 210290, url: REPO_URL + "/releases/download/v0.8.0/soleview-pano-0.8.0.zip" },
+        { name: "SHA256SUMS.txt", size: 272, url: REPO_URL + "/releases/download/v0.8.0/SHA256SUMS.txt" }
+      ],
+      markdown: [
+        "> 本版发布基线 `5a3da26`（`main`）。",
+        "",
+        "### 大图与性能",
+        "- **超大图全面接入磁盘瓦片金字塔（tiles/v2）**：PNG / JPEG / BMP 与超大无金字塔条带 TIFF 统一走磁盘瓦片，支持 4 字节 RGBA 透明瓦片与逐带 ICC → sRGB 色彩转换；跳过瓦片大图启动整图预解码，TIFF 方向改为仅 seek 读 IFD0；设置页新增瓦片缓存占用展示与一键清除。",
+        "- **实测提速与降内存**：32000×9038 PNG 重开首帧 `447 → 155–175 ms`、峰值工作集 `262 → 138 MB`；538 MiB 18K TIFF 重开首帧 `297–314 → 123–135 ms`、峰值私有内存 `1291 → 263–265 MB`、冷开工作集 `852 → 354 MB`。",
+        "",
+        "### 新增功能",
+        "- **统一打印预览与打印布局**：独立打印预览对话框，所见即所得调整排布后再打印。",
+        "- **图片信息面板新增「性能」页**：可视化展示当前图片的首帧解码链路耗时与内存占用。",
+        "- **右键菜单顶部 6 格快捷区铺满并去重**：顶部常用图标放大铺满，正文同项默认去重隐藏。",
+        "",
+        "### 交互与问题修复",
+        "- **自定义底栏去重与分隔线修复**：修掉可用按钮与预览区重复及拖入分隔线清空已有分隔线的回归，完善长胶囊滑条交互。",
+        "- **Tab 信息浮层保活**：打开设置对话框后切回主窗口自动恢复显示。",
+        "- **后台异步删除与网络盘防卡**：删除改为后台异步送入回收站并防确认框切图误删；UNC 网络路径探测与目录监视移出界面线程，网络盘掉线不再冻窗。"
+      ].join("\n")
+    },
+    {
       tag: "v0.7.0",
       version: "0.7.0",
       title: "SoleView 0.7.0",
