@@ -1025,12 +1025,87 @@ Probe probe(const QString &path)
     return out;
 }
 
+// #25 O-2：只 seek 读 TIFF 的 IFD0 方向标签，不再把整图 readAll 进内存。
+// 头 8 字节 → IFD 偏移 → 条目块；IFD 按规范可在文件任意位置（potw1849a 就在尾部）。
+// 返回值与原 TiffBlock::orientation 同口径：0=无标签，-1=存在但非内联 SHORT，1..8=方向。
+static int readTiffOrientationFile(const QString &path)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) {
+        return 0;
+    }
+    const QByteArray head = f.read(8);
+    if (head.size() < 8) {
+        return 0;
+    }
+    bool le = false;
+    if (head.startsWith("II")) {
+        le = true;
+    } else if (head.startsWith("MM")) {
+        le = false;
+    } else {
+        return 0;
+    }
+    if (rd16(head, 2, le) != 42) {   // BigTIFF(43) 与原路径一样不接
+        return 0;
+    }
+    const quint32 ifd = rd32(head, 4, le);
+    if (ifd < 8 || qint64(ifd) + 2 > f.size()) {
+        return 0;
+    }
+    if (!f.seek(qint64(ifd))) {
+        return 0;
+    }
+    const QByteArray countBytes = f.read(2);
+    if (countBytes.size() < 2) {
+        return 0;
+    }
+    const quint16 n = rd16(countBytes, 0, le);
+    // 正常单页 TIFF 的 IFD 条目不过百；异常计数不申请过量内存，按「无方向」回落。
+    if (n == 0 || n > 4096) {
+        return 0;
+    }
+    const QByteArray block = f.read(qint64(n) * 12);
+    if (block.size() < qint64(n) * 12) {
+        return 0;
+    }
+    for (quint16 i = 0; i < n; ++i) {
+        const int e = int(i) * 12;
+        if (rd16(block, e, le) != kTagOrientation) {
+            continue;
+        }
+        const quint16 type = rd16(block, e + 2, le);
+        const quint32 count = rd32(block, e + 4, le);
+        if (type != kTypeShort || count != kCountOne) {
+            return -1;
+        }
+        return rd16(block, e + 8, le);
+    }
+    return 0;
+}
+
 int readOrientation(const QString &path)
 {
+    // #25 O-1/O-2：先按后缀门控，只有真正带方向标签的格式才读文件。
+    // 旧实现无条件 readFile()（readAll）——打开 145 MB PNG / 324 MB BMP 时会在
+    // GUI 线程把整图读一遍再返回 0，既拖首帧也抬峰值内存。
+    const QString suf = QFileInfo(path).suffix().toLower();
+    const bool isJpeg = suf == QLatin1String("jpg") || suf == QLatin1String("jpeg")
+                        || suf == QLatin1String("jpe");
+    const bool isWebp = suf == QLatin1String("webp");
+    const bool isTiff = suf == QLatin1String("tif") || suf == QLatin1String("tiff");
+    const bool isHeif = suf == QLatin1String("heic") || suf == QLatin1String("heif");
+    if (!isJpeg && !isWebp && !isTiff && !isHeif) {
+        return 0;
+    }
+    // TIFF：只 seek 读 IFD0，绝不 readAll 整图（538 MiB 的 potw1849a 就吃在这里）。
+    if (isTiff) {
+        return readTiffOrientationFile(path);
+    }
+
     const QByteArray data = readFile(path);
     if (data.isEmpty())
         return 0;
-    const QString suf = QFileInfo(path).suffix().toLower();
     QString err;
 
     if (suf == QLatin1String("jpg") || suf == QLatin1String("jpeg") || suf == QLatin1String("jpe")) {
@@ -1062,14 +1137,6 @@ int readOrientation(const QString &path)
         if (!tb.valid)
             return 0;
         return tb.orientation(tiffBytes, 0);
-    }
-
-    if (suf == QLatin1String("tif") || suf == QLatin1String("tiff")) {
-        QString terr;
-        TiffBlock tb = TiffBlock::parse(data, 0, terr);
-        if (!tb.valid)
-            return 0;
-        return tb.orientation(data, 0);
     }
 
     if (suf == QLatin1String("heic") || suf == QLatin1String("heif")) {

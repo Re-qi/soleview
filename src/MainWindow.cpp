@@ -19,6 +19,8 @@
 #include "UncDirectoryWatcher.h"
 
 #include <QFutureWatcher>
+#include <QRunnable>
+#include <QThreadPool>
 #include <QtConcurrent/QtConcurrentRun>
 
 #include <QAction>
@@ -423,6 +425,19 @@ MainWindow::MainWindow(QWidget *parent, bool gpuCanvas)
     // 因此最小尺寸不再需要旧双行布局的 720×500；下限保留到「只留打开、三横菜单、
     // Windows 三按钮」这一档（顶栏约 332px 自然宽），再小就没有可用画布了。
     setMinimumSize(360, 260);
+    // #25 O-1：Qt 字体引擎的首次度量/字形装载是一次性 ~300 ms 成本。放在窗口构造期
+    // 交给全局线程池预热，避免它落在首图首绘路径上（defer-paint 的 JPEG 会卡在缩放
+    // 胶囊的 horizontalAdvance，PNG/BMP 会卡在窗口首次 paint）。只填进程级字体缓存，
+    // 不改任何 UI 状态；QFont 在 GUI 线程取当前界面语言后随任务拷贝，不跨线程读配置。
+    {
+        const QFont warmFont = UiFont::font(11, QFont::Normal,
+                                            LangRuntime::Manager::instance().effectiveCode());
+        QThreadPool::globalInstance()->start(QRunnable::create([warmFont] {
+            const QFontMetrics warmFm(warmFont);
+            volatile int warmAdv = warmFm.horizontalAdvance(QStringLiteral("Fit"));
+            (void)warmAdv;
+        }));
+    }
     setAcceptDrops(true);
     qApp->installEventFilter(this);
     setMouseTracking(true);

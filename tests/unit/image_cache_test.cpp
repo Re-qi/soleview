@@ -914,6 +914,56 @@ int main(int argc, char **argv)
         CHECK(!cache.isTileManaged(p));
     }
 
+    // —— 用例 21：#25 O-1/O-2 瓦片资格大图不再走 BootPreloader 整图预解码 ——
+    // 8000×2 PNG 已过大图门限（单边 ≥8000），tileStore 开启时前台由瓦片路径接管，
+    // start() 必须在提交解码前就返回：否则预解码会整图解码/占车道，而前台从不 take。
+    {
+        qputenv("SOLEVIEW_TILE_STORE", "1");
+        BootPreloader::reset();
+        const QString p = writePng(tmp, QStringLiteral("boot-tile-large.png"),
+                                   QSize(8000, 2), Qt::darkGreen);
+        qputenv("SOLEVIEW_BOOT_PRELOAD_DELAY_MS", "300");
+        BootPreloader::start(p);
+        QImage img;
+        // 若真的提交了预解码：300ms 延迟 + 极小的全览解码会在 1200ms 内返回 true。
+        CHECK(!BootPreloader::takeBlocking(p, &img, 1200,
+                                           BootPreloader::optionsFromConfig()));
+        CHECK(img.isNull());
+        qputenv("SOLEVIEW_BOOT_PRELOAD_DELAY_MS", "");
+        qunsetenv("SOLEVIEW_TILE_STORE");
+    }
+
+    // —— 用例 22：tileStore 关闭时同一张大图仍照常预解码并可被 takeBlocking 复用 ——
+    {
+        qputenv("SOLEVIEW_TILE_STORE", "0");
+        BootPreloader::reset();
+        const QString p = writePng(tmp, QStringLiteral("boot-tile-off-large.png"),
+                                   QSize(8000, 2), Qt::darkMagenta);
+        BootPreloader::start(p);
+        QImage img;
+        CHECK_MSG(BootPreloader::takeBlocking(p, &img, 3000,
+                                              BootPreloader::optionsFromConfig()),
+                  "tileStore=0 大图应保留预解码");
+        CHECK(!img.isNull());
+        CHECK(img.width() <= 8000);   // 全览降采样路径，不是整图驻留
+        qunsetenv("SOLEVIEW_TILE_STORE");
+    }
+
+    // —— 用例 23：tileStore 开启但普通小图（未过门限）仍走原预解码快路径 ——
+    {
+        qputenv("SOLEVIEW_TILE_STORE", "1");
+        BootPreloader::reset();
+        const QString p = writePng(tmp, QStringLiteral("boot-small-still.png"),
+                                   QSize(64, 48), Qt::darkYellow);
+        BootPreloader::start(p);
+        QImage img;
+        CHECK_MSG(BootPreloader::takeBlocking(p, &img, 3000,
+                                              BootPreloader::optionsFromConfig()),
+                  "小图应保留原有预解码（零退步）");
+        CHECK(img.size() == QSize(64, 48));
+        qunsetenv("SOLEVIEW_TILE_STORE");
+    }
+
     BootPreloader::reset();
 
     if (g_failures == 0) {

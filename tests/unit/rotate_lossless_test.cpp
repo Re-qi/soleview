@@ -185,5 +185,47 @@ int main(int argc, char **argv)
     // 7. 不存在的文件：干净失败。
     CHECK(!RotateLossless::writeOrientation(dir.path() + QStringLiteral("/nope.jpg"), 6, err));
 
+    // 8. TIFF 方向读取走 IFD0 seek（#25 O-2：不得 readAll 整图）：
+    //    little-endian 头在文件头；big-endian 的 IFD 放在 8 MiB 偏移处仍能读到。
+    {
+        const QString tif = dir.path() + QStringLiteral("/orient-le.tif");
+        QByteArray t(26, 0);
+        t[0] = 'I'; t[1] = 'I'; t[2] = 42; t[3] = 0;
+        t[4] = 8; t[5] = 0; t[6] = 0; t[7] = 0;          // IFD0 = 8
+        t[8] = 1; t[9] = 0;                               // 1 entry
+        t[10] = 0x12; t[11] = 0x01;                       // tag 0x0112
+        t[12] = 3; t[13] = 0;                             // SHORT
+        t[14] = 1; t[15] = 0; t[16] = 0; t[17] = 0;       // count 1
+        t[18] = 6; t[19] = 0; t[20] = 0; t[21] = 0;       // value 6
+        t[22] = 0; t[23] = 0; t[24] = 0; t[25] = 0;       // next IFD
+        QFile f(tif);
+        CHECK(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        CHECK(f.write(t) == t.size());
+        f.close();
+        CHECK(RotateLossless::readOrientation(tif) == 6);
+    }
+    {
+        const QString tif = dir.path() + QStringLiteral("/orient-be-tail.tif");
+        const qint64 ifdOff = 8LL * 1024 * 1024;           // IFD 在 8 MiB 处
+        QByteArray h(8, 0);
+        h[0] = 'M'; h[1] = 'M'; h[2] = 0; h[3] = 42;
+        h[4] = char((ifdOff >> 24) & 0xff); h[5] = char((ifdOff >> 16) & 0xff);
+        h[6] = char((ifdOff >> 8) & 0xff);  h[7] = char(ifdOff & 0xff);
+        QByteArray ifd(18, 0);
+        ifd[0] = 0; ifd[1] = 1;                           // 1 entry
+        ifd[2] = 0x01; ifd[3] = 0x12;                     // tag 0x0112
+        ifd[4] = 0; ifd[5] = 3;                           // SHORT
+        ifd[6] = 0; ifd[7] = 0; ifd[8] = 0; ifd[9] = 1;  // count 1
+        ifd[10] = 0; ifd[11] = 8;                         // value 8
+        ifd[14] = 0; ifd[15] = 0; ifd[16] = 0; ifd[17] = 0;   // next IFD
+        QFile f(tif);
+        CHECK(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        CHECK(f.write(h) == h.size());
+        CHECK(f.seek(ifdOff));
+        CHECK(f.write(ifd) == ifd.size());
+        f.close();
+        CHECK(RotateLossless::readOrientation(tif) == 8);
+    }
+
     return g_failures == 0 ? 0 : 1;
 }
