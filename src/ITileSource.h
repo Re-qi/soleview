@@ -33,6 +33,17 @@ struct PyramidLevel
     int tileH = 0;
     quint64 dirOffset = 0;   // TIFF directory / SubIFD 偏移
     bool hasIcc = false;     // 该目录是否带 ICC profile
+
+    // M3：条带 TIFF 分流所需的只读头字段（每个目录各自读一遍，基准层回填到 PyramidInfo）。
+    int bitsPerSample = 0;   // TIFFTAG_BITSPERSAMPLE
+    int samplesPerPixel = 0; // TIFFTAG_SAMPLESPERPIXEL
+    int compression = 0;     // TIFFTAG_COMPRESSION
+    int photometric = 0;     // TIFFTAG_PHOTOMETRIC
+    int planarConfig = 0;    // TIFFTAG_PLANARCONFIG
+    int sampleFormat = 0;    // TIFFTAG_SAMPLEFORMAT
+    int extraSamples = -1;   // TIFFTAG_EXTRASAMPLES 首项；-1 = 未申明
+    int rowsPerStrip = 0;    // TIFFTAG_ROWSPERSTRIP
+    int orientation = 1;     // TIFFTAG_ORIENTATION；1 = ORIENTATION_TOPLEFT（无标签默认）
 };
 
 struct PyramidInfo
@@ -47,6 +58,21 @@ struct PyramidInfo
     int tileW = 0;
     int tileH = 0;
     QVector<PyramidLevel> levels;   // 按面积降序；levels[0] 为全分辨率
+
+    // M3：条带 TIFF 白名单判定所需的只读头字段（取自基准目录 / 全分辨率层）。
+    // 未探测到（分块 TIFF 之外）保持默认值，stripTileEligible 会因 !tiled 直接放行判定。
+    int bitsPerSample = 0;
+    int samplesPerPixel = 0;
+    int compression = 0;
+    int photometric = 0;
+    int planarConfig = 0;
+    int sampleFormat = 0;
+    int extraSamples = -1;
+    int rowsPerStrip = 0;
+    // TIFFTAG_ORIENTATION：仅 ORIENTATION_TOPLEFT(1) 可流式接管；2..8 回落整图，
+    // 避免 libtiff 原样读与 QImageReader(setAutoTransform) 自动转向口径不一致。
+    uint16_t orientation = 1;
+
     QString error;
 
     QSize size() const { return QSize(width, height); }
@@ -116,6 +142,62 @@ inline bool isEligibleInfo(const PyramidInfo &info, bool sampleOk, bool ignoreIc
     }
     const quint64 pixels = quint64(info.width) * quint64(info.height);
     return DecodeLimits::exceeds(info.size()) || pixels >= kMinPixels;
+}
+
+// M3：无金字塔条带 TIFF 的流式瓦片资格（短方案 §4 D，纯函数，单测直接构造 info 断言）。
+//
+// 白名单：单个未分块全分辨率层（levels 仅 1 层，且非 tiled）、8bit、RGB 光度学、
+//         CONTIG 平面、UINT 采样、3 或 4 通道、四种可流式压缩之一。
+// 安全回落：分块（归 PyramidEngine）、多页、16bit/浮点、CMYK/YCbCr/Palette、
+//           PLANARCONFIG_SEPARATE、OJPEG/JPEG-in-TIFF、spp==4 时非 UNASSALPHA
+//           （预乘 ASSOCALPHA 或未知通道），以及带 ICC 但用户关闭 ICC 时——
+//           与 M2 JPEG 同口径，关闭 ICC 的视图绝不能命中已转 sRGB 的瓦片缓存。
+inline bool stripTileEligible(const PyramidInfo &info, bool useIcc)
+{
+    if (!info.valid || info.tiled || info.levels.size() != 1 || info.multiPage) {
+        return false;
+    }
+    if (info.bitsPerSample != 8) {
+        return false;   // 16bit / 浮点 / 1bit 一律回落
+    }
+    if (info.samplesPerPixel != 3 && info.samplesPerPixel != 4) {
+        return false;   // 灰度/CMYK/YCbCr/Palette 等不接管
+    }
+    if (info.photometric != 2) {        // PHOTOMETRIC_RGB
+        return false;
+    }
+    if (info.planarConfig != 1) {       // PLANARCONFIG_CONTIG
+        return false;                    // SEPARATE 无法按扫描行交错取值
+    }
+    if (info.sampleFormat != 1) {       // SAMPLEFORMAT_UINT
+        return false;
+    }
+    if (info.orientation != 1) {        // ORIENTATION_TOPLEFT；2..8 需回落整图
+        // libtiff 的 TIFFReadScanline 不转向，而普通解码走 QImageReader 自动旋转；
+        // 两边方向不一致会拼出错误画面，故任何旋转/镜像一律交回整图路径。
+        return false;
+    }
+    // 压缩白名单：NONE(1) / LZW(5) / ADOBE_DEFLATE(8) / PACKBITS(32773) / DEFLATE(32946)
+    switch (info.compression) {
+    case 1:
+    case 5:
+    case 8:
+    case 32773:
+    case 32946:
+        break;
+    default:
+        return false;   // 含 OJPEG(6) / JPEG(7) 等不可流式或不受支持者
+    }
+    if (info.samplesPerPixel == 4) {
+        // 只接受未预乘 alpha（EXTRASAMPLE_UNASSALPHA==2）；预乘/未知通道回落。
+        if (info.extraSamples != 2) {
+            return false;
+        }
+    }
+    if (info.hasIcc && !useIcc) {
+        return false;   // 关闭 ICC：带非 sRGB ICC 的图必须回落整图
+    }
+    return true;
 }
 
 // 总览目标尺寸：宽高同时受限，且绝不放大。

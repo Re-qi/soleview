@@ -21,6 +21,11 @@
 #include <jerror.h>
 #endif
 
+#ifdef HAS_LIBTIFF
+#include "ITileSource.h"
+#include "TiffClientIo.h"
+#endif
+
 namespace TileRowPump {
 namespace {
 
@@ -905,6 +910,257 @@ const BmpFacts &BmpRowPump::facts() const
     return m_impl->facts;
 }
 
+// ======================= M3：条带 TIFF =======================
+
+struct TiffStripRowPump::Impl
+{
+    QString path;
+    QFile *file = nullptr;
+    QByteArray name;     // TIFFClientOpen 保存 name 指针，必须活到 TIFFClose
+    QSize size;
+    QColorSpace colorSpace;
+    int channels = 3;
+    quint64 rowBytes = 0;
+    int rowsRead = 0;
+    bool failed = false;
+    bool alphaSeen = false;
+    // 单条带未压缩整图：直接 QFile::seek+read，绕开 libtiff 整条带缓冲。
+    bool bypass = false;
+    qint64 stripOffset = 0;
+#ifdef HAS_LIBTIFF
+    TIFF *tif = nullptr;
+#endif
+    ~Impl()
+    {
+#ifdef HAS_LIBTIFF
+        if (tif) {
+            TIFFClose(tif);
+            tif = nullptr;
+        }
+#endif
+        delete file;
+        file = nullptr;
+    }
+};
+
+TiffStripRowPump::TiffStripRowPump(const QString &path)
+    : m_impl(std::make_unique<Impl>())
+{
+    m_impl->path = path;
+}
+
+TiffStripRowPump::~TiffStripRowPump() = default;
+
+bool TiffStripRowPump::open(QString *err)
+{
+#ifdef HAS_LIBTIFF
+    Impl *d = m_impl.get();
+    QString openErr;
+    QByteArray name;
+    d->tif = TiffIo::open(d->path, &d->file, &name, &openErr);
+    if (!d->tif) {
+        d->failed = true;
+        if (err) *err = openErr.isEmpty() ? QStringLiteral("tiff-open-failed") : openErr;
+        return false;
+    }
+    d->name = name;
+
+    uint32_t w = 0;
+    uint32_t h = 0;
+    if (!TIFFGetField(d->tif, TIFFTAG_IMAGEWIDTH, &w)
+        || !TIFFGetField(d->tif, TIFFTAG_IMAGELENGTH, &h) || w == 0 || h == 0) {
+        d->failed = true;
+        if (err) *err = QStringLiteral("tiff-dimensions");
+        return false;
+    }
+    if (TIFFIsTiled(d->tif)) {
+        d->failed = true;
+        if (err) *err = QStringLiteral("tiff-tiled");
+        return false;
+    }
+    uint16_t bps = 0;
+    uint16_t spp = 0;
+    uint16_t compression = 0;
+    uint16_t photometric = 0;
+    uint16_t planar = 1;
+    uint16_t sampleFormat = 1;
+    uint32_t rowsPerStrip = 0;
+    uint16_t orient = 1;
+    TIFFGetFieldDefaulted(d->tif, TIFFTAG_BITSPERSAMPLE, &bps);
+    TIFFGetFieldDefaulted(d->tif, TIFFTAG_SAMPLESPERPIXEL, &spp);
+    TIFFGetFieldDefaulted(d->tif, TIFFTAG_COMPRESSION, &compression);
+    TIFFGetFieldDefaulted(d->tif, TIFFTAG_PHOTOMETRIC, &photometric);
+    TIFFGetFieldDefaulted(d->tif, TIFFTAG_PLANARCONFIG, &planar);
+    TIFFGetFieldDefaulted(d->tif, TIFFTAG_SAMPLEFORMAT, &sampleFormat);
+    TIFFGetFieldDefaulted(d->tif, TIFFTAG_ROWSPERSTRIP, &rowsPerStrip);
+    // 兜底：条带流式路径用 TIFFReadScanline 原样读、不做旋转，任何非 TOPLEFT(1) 一律拒绝，
+    // 与 QImageReader 的自动转向口径保持一致（覆盖 TileBuilder::build 直连路径）。
+    TIFFGetFieldDefaulted(d->tif, TIFFTAG_ORIENTATION, &orient);
+    if (orient != 1) {
+        d->failed = true;
+        if (err) *err = QStringLiteral("tiff-orientation");
+        return false;
+    }
+    if (bps != 8 || planar != PLANARCONFIG_CONTIG || sampleFormat != SAMPLEFORMAT_UINT
+        || photometric != PHOTOMETRIC_RGB) {
+        d->failed = true;
+        if (err) *err = QStringLiteral("tiff-unsupported-layout");
+        return false;
+    }
+    if (spp == 3) {
+        d->channels = 3;
+    } else if (spp == 4) {
+        uint16_t extraCount = 0;
+        uint16_t *extra = nullptr;
+        int extra0 = -1;
+        if (TIFFGetField(d->tif, TIFFTAG_EXTRASAMPLES, &extraCount, &extra)
+            && extraCount > 0 && extra) {
+            extra0 = int(extra[0]);
+        }
+        if (extra0 != EXTRASAMPLE_UNASSALPHA) {
+            d->failed = true;
+            if (err) *err = QStringLiteral("tiff-alpha-not-unassoc");
+            return false;
+        }
+        d->channels = 4;
+    } else {
+        d->failed = true;
+        if (err) *err = QStringLiteral("tiff-unsupported-samples");
+        return false;
+    }
+
+    const tmsize_t scan = TIFFScanlineSize(d->tif);
+    if (scan <= 0 || quint64(scan) < quint64(w) * quint64(d->channels)) {
+        d->failed = true;
+        if (err) *err = QStringLiteral("tiff-scanline-size");
+        return false;
+    }
+    d->rowBytes = quint64(scan);
+    d->size = QSize(int(w), int(h));
+
+    // ICC：只有可解析且非 sRGB 才设 colorSpace（与 DisplayFrame 同口径直通）。
+    uint32_t iccCount = 0;
+    void *iccData = nullptr;
+    if (TIFFGetField(d->tif, TIFFTAG_ICCPROFILE, &iccCount, &iccData)
+        && iccCount > 0 && iccData) {
+        const QColorSpace cs = QColorSpace::fromIccProfile(
+            QByteArray(static_cast<const char *>(iccData), int(iccCount)));
+        if (cs.isValid() && cs != QColorSpace::SRgb) {
+            d->colorSpace = cs;
+        }
+    }
+
+    // 单条带未压缩（rps>=height）：libtiff 会为整条带申请 height*rowBytes 的缓冲
+    // （potw1849a 18281×10283 即 564 MB）。改为记下条带偏移，readRows 直接 seek+read。
+    if (compression == COMPRESSION_NONE && int(rowsPerStrip) >= int(h)) {
+        const uint64_t off = TIFFGetStrileOffset(d->tif, 0);
+        const uint64_t cnt = TIFFGetStrileByteCount(d->tif, 0);
+        const quint64 need = quint64(h) * quint64(d->rowBytes);
+        const quint64 fsz = quint64(d->file->size());
+        // 严格 64 位防溢出：off <= fsz && need <= fsz - off && cnt >= need。
+        if (off <= fsz && need <= fsz - off && cnt >= need) {
+            d->bypass = true;
+            d->stripOffset = qint64(off);
+        }
+    }
+    return true;
+#else
+    Q_UNUSED(err);
+    m_impl->failed = true;
+    return false;
+#endif
+}
+
+QSize TiffStripRowPump::size() const
+{
+    return m_impl->size;
+}
+
+QColorSpace TiffStripRowPump::colorSpace() const
+{
+    return m_impl->colorSpace;
+}
+
+int TiffStripRowPump::channels() const
+{
+    return m_impl->channels;
+}
+
+int TiffStripRowPump::readRows(int want, uchar *dst, QString *err)
+{
+    Impl *d = m_impl.get();
+    if (!dst || want <= 0) {
+        return 0;
+    }
+    if (d->failed) {
+        if (err) *err = QStringLiteral("pump not open");
+        return -1;
+    }
+    const int height = d->size.height();
+    if (d->rowsRead >= height) {
+        return 0;
+    }
+    const int n = qMin(want, height - d->rowsRead);
+    const quint64 step = d->rowBytes;
+    const int channels = d->channels;
+
+    auto scanAlpha = [&](const uchar *row) {
+        if (channels == 4 && !d->alphaSeen) {
+            const int width = d->size.width();
+            for (int x = 0; x < width; ++x) {
+                if (row[size_t(x) * 4 + 3] != 255) {
+                    d->alphaSeen = true;
+                    break;
+                }
+            }
+        }
+    };
+
+    if (d->bypass) {
+        const qint64 off = d->stripOffset + qint64(d->rowsRead) * qint64(step);
+        const qint64 wantBytes = qint64(n) * qint64(step);
+        if (!d->file->seek(off)
+            || d->file->read(reinterpret_cast<char *>(dst), wantBytes) != wantBytes) {
+            d->failed = true;
+            if (err) *err = QStringLiteral("tiff-strip-read-short");
+            return -1;
+        }
+        for (int i = 0; i < n; ++i) {
+            scanAlpha(dst + size_t(i) * size_t(step));
+        }
+        d->rowsRead += n;
+        return n;
+    }
+
+#ifdef HAS_LIBTIFF
+    if (!d->tif) {
+        d->failed = true;
+        if (err) *err = QStringLiteral("pump not open");
+        return -1;
+    }
+    for (int i = 0; i < n; ++i) {
+        uchar *row = dst + size_t(i) * size_t(step);
+        if (TIFFReadScanline(d->tif, row, uint32_t(d->rowsRead)) < 0) {
+            d->failed = true;
+            if (err) *err = QStringLiteral("tiff-scanline-read-failed");
+            return -1;
+        }
+        scanAlpha(row);
+        ++d->rowsRead;
+    }
+    return n;
+#else
+    d->failed = true;
+    if (err) *err = QStringLiteral("tiff-unsupported");
+    return -1;
+#endif
+}
+
+bool TiffStripRowPump::alphaSeen() const
+{
+    return m_impl->alphaSeen;
+}
+
 // —— 资格纯函数 ——
 
 bool jpegTileEligible(const JpegFacts &facts, bool useIcc)
@@ -971,6 +1227,111 @@ BmpFacts probeBmp(const QString &path)
     return facts;
 }
 
+#ifdef HAS_LIBTIFF
+// M3：只读 TAG 的条带 TIFF 探测（不读像素）。填充 PyramidInfo 供 stripTileEligible 判定，
+// 同时统计目录链上的完整页数以识别多页 TIFF；若基准（最大面积）目录不是目录 0，
+// 则 TiffStripRowPump 读第 0 目录会取错图，这里直接按 multiPage 回落。
+static bool readTiffStripInfo(const QString &path, PyramidInfo *out)
+{
+    QFile *file = nullptr;
+    QByteArray name;
+    QString err;
+    TIFF *tif = TiffIo::open(path, &file, &name, &err);
+    if (!tif) {
+        return false;
+    }
+    uint32_t w = 0;
+    uint32_t h = 0;
+    if (!TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &w)
+        || !TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &h) || w == 0 || h == 0) {
+        TIFFClose(tif);
+        delete file;
+        return false;
+    }
+    PyramidInfo pi;
+    pi.valid = true;
+    pi.width = int(w);
+    pi.height = int(h);
+    pi.tiled = TIFFIsTiled(tif) != 0;
+    uint16_t bps = 0;
+    uint16_t spp = 0;
+    uint16_t comp = 0;
+    uint16_t photo = 0;
+    uint16_t planar = 1;
+    uint16_t sf = 1;
+    uint32_t rps = 0;
+    uint16_t orient = 1;
+    TIFFGetFieldDefaulted(tif, TIFFTAG_BITSPERSAMPLE, &bps);
+    TIFFGetFieldDefaulted(tif, TIFFTAG_SAMPLESPERPIXEL, &spp);
+    TIFFGetFieldDefaulted(tif, TIFFTAG_COMPRESSION, &comp);
+    TIFFGetFieldDefaulted(tif, TIFFTAG_PHOTOMETRIC, &photo);
+    TIFFGetFieldDefaulted(tif, TIFFTAG_PLANARCONFIG, &planar);
+    TIFFGetFieldDefaulted(tif, TIFFTAG_SAMPLEFORMAT, &sf);
+    TIFFGetFieldDefaulted(tif, TIFFTAG_ROWSPERSTRIP, &rps);
+    TIFFGetFieldDefaulted(tif, TIFFTAG_ORIENTATION, &orient);
+    pi.bitsPerSample = int(bps);
+    pi.samplesPerPixel = int(spp);
+    pi.compression = int(comp);
+    pi.photometric = int(photo);
+    pi.planarConfig = int(planar);
+    pi.sampleFormat = int(sf);
+    pi.rowsPerStrip = int(rps);
+    pi.orientation = orient;
+    uint16_t extraCount = 0;
+    uint16_t *extra = nullptr;
+    if (TIFFGetField(tif, TIFFTAG_EXTRASAMPLES, &extraCount, &extra)
+        && extraCount > 0 && extra) {
+        pi.extraSamples = int(extra[0]);
+    } else {
+        pi.extraSamples = -1;
+    }
+    uint32_t iccCount = 0;
+    void *iccData = nullptr;
+    if (TIFFGetField(tif, TIFFTAG_ICCPROFILE, &iccCount, &iccData)
+        && iccCount > 0 && iccData) {
+        pi.hasIcc = true;
+    }
+
+    // 目录链上的完整页（subfiletype&1==0）计数；基准目录非目录 0 视为不接管。
+    int fullPages = 1;
+    quint64 baseArea = quint64(w) * quint64(h);
+    bool baseIsNotDir0 = false;
+    int guard = 0;
+    while (TIFFReadDirectory(tif) == 1) {
+        if (++guard > 64) {
+            break;
+        }
+        uint32_t subfile = 0;
+        TIFFGetFieldDefaulted(tif, TIFFTAG_SUBFILETYPE, &subfile);
+        uint32_t lw = 0;
+        uint32_t lh = 0;
+        if (!TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &lw)
+            || !TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &lh)) {
+            continue;
+        }
+        if ((subfile & 0x1u) == 0) {
+            ++fullPages;
+            if (quint64(lw) * quint64(lh) > baseArea) {
+                baseIsNotDir0 = true;
+            }
+        }
+    }
+    pi.multiPage = (fullPages > 1) || baseIsNotDir0;
+
+    PyramidLevel lv;
+    lv.width = pi.width;
+    lv.height = pi.height;
+    lv.tileW = pi.tiled ? 1 : 0;
+    lv.tileH = pi.tiled ? 1 : 0;
+    pi.levels.append(lv);
+
+    TIFFClose(tif);
+    delete file;
+    *out = pi;
+    return true;
+}
+#endif
+
 SourceInfo probe(const QString &path, bool useIcc)
 {
     SourceInfo info;
@@ -1031,6 +1392,33 @@ SourceInfo probe(const QString &path, bool useIcc)
             info.reason = f.valid ? QStringLiteral("bmp-not-eligible")
                                   : QStringLiteral("bmp-header-invalid");
         }
+        return info;
+    }
+    if (suffix == QLatin1String("tif") || suffix == QLatin1String("tiff")) {
+        info.format = Format::Tiff;
+#ifdef HAS_LIBTIFF
+        PyramidInfo pi;
+        if (!readTiffStripInfo(path, &pi) || !pi.valid) {
+            info.reason = QStringLiteral("tiff-header-invalid");
+            return info;
+        }
+        info.valid = true;
+        info.width = pi.width;
+        info.height = pi.height;
+        info.requiredChannels = pi.samplesPerPixel == 4 ? 4 : 3;
+        info.eligible = PyramidMath::stripTileEligible(pi, useIcc);
+        if (!info.eligible) {
+            if (pi.tiled) {
+                info.reason = QStringLiteral("tiff-tiled");
+            } else if (pi.multiPage) {
+                info.reason = QStringLiteral("tiff-multipage");
+            } else {
+                info.reason = QStringLiteral("tiff-not-eligible");
+            }
+        }
+#else
+        info.reason = QStringLiteral("tiff-unsupported");
+#endif
         return info;
     }
     return info;

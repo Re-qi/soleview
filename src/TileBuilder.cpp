@@ -769,10 +769,12 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
         return true;
     }
 
-    // —— JPEG / BMP：一遍流式建层（不读两遍文件，不产生整图分配）——
+    // —— JPEG / BMP / 条带 TIFF：一遍流式建层（不读两遍文件，不产生整图分配）——
     std::unique_ptr<TileRowPump::RowPump> pumpOwner;
     if (info.format == TileRowPump::Format::Jpeg) {
         pumpOwner = std::make_unique<TileRowPump::JpegRowPump>(path);
+    } else if (info.format == TileRowPump::Format::Tiff) {
+        pumpOwner = std::make_unique<TileRowPump::TiffStripRowPump>(path);
     } else {
         pumpOwner = std::make_unique<TileRowPump::BmpRowPump>(path);
     }
@@ -783,7 +785,11 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
         if (err) *err = pumpOpenErr.isEmpty() ? QStringLiteral("pump-open-failed") : pumpOpenErr;
         return false;
     }
-    if (pump->size() != src || pump->channels() != 3) {
+    // 通道口径：TIFF 4 通道（未预乘 RGBA）走 RGBA8888；其余静态 3 通道。
+    // requiredChannels>0 时（JPEG/BMP/TIFF）必须与行源一致，否则回落。
+    const int channels = pump->channels();
+    if (pump->size() != src || (channels != 3 && channels != 4)
+        || (requiredChannels > 0 && channels != requiredChannels)) {
         guard.removeOnExit();
         if (err) *err = QStringLiteral("pump-size-mismatch");
         return false;
@@ -794,13 +800,13 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
     const QColorSpace cs = pump->colorSpace();
     const bool convertBands = useIcc && cs.isValid() && cs != QColorSpace::SRgb;
     const QSize target = overviewTarget(src, QSize(2048, 2048));
-    QImage overview(target, QImage::Format_RGB32);
+    QImage overview(target, channels == 4 ? QImage::Format_ARGB32 : QImage::Format_RGB32);
     const int outW = target.width();
     const int outH = target.height();
     int outRow = 0;
 
-    Sink sink(key, src, levels, cancel, 3);
-    std::vector<uchar> band(size_t(width) * size_t(TileRowPump::kBandRows) * 3);
+    Sink sink(key, src, levels, cancel, channels);
+    std::vector<uchar> band(size_t(width) * size_t(TileRowPump::kBandRows) * size_t(channels));
     int rowsRead = 0;
     bool cancelled = false;
     QString readErr;
@@ -821,11 +827,12 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
         // 逐带 ICC→sRGB：与 DisplayFrame::convertToSrgb 同一个 Qt 调用，
         // 保证瓦片像素与普通显示路径一致。QImage 只是行带包装，转换后拷回。
         if (convertBands) {
-            QImage view(band.data(), width, n, width * 3, QImage::Format_RGB888);
+            QImage view(band.data(), width, n, width * channels,
+                        channels == 4 ? QImage::Format_RGBA8888 : QImage::Format_RGB888);
             view.setColorSpace(cs);
             QImage converted = view;
             converted.convertToColorSpace(QColorSpace::SRgb);
-            const int rowBytes = width * 3;
+            const int rowBytes = width * channels;
             for (int y = 0; y < n; ++y) {
                 std::memcpy(band.data() + size_t(y) * size_t(rowBytes),
                             converted.constScanLine(y), size_t(rowBytes));
@@ -839,11 +846,12 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
                     continue;
                 }
                 QRgb *line = reinterpret_cast<QRgb *>(overview.scanLine(outRow));
-                const uchar *rowp = band.data() + size_t(y) * size_t(width) * 3;
+                const uchar *rowp = band.data() + size_t(y) * size_t(width) * size_t(channels);
                 for (int x = 0; x < outW; ++x) {
                     const qint64 sx = qint64(x) * qint64(width) / qint64(outW);
-                    const uchar *p = rowp + size_t(sx) * 3;
-                    line[x] = qRgb(p[0], p[1], p[2]);
+                    const uchar *p = rowp + size_t(sx) * size_t(channels);
+                    line[x] = channels == 4 ? qRgba(p[0], p[1], p[2], p[3])
+                                            : qRgb(p[0], p[1], p[2]);
                 }
                 ++outRow;
             }
@@ -875,7 +883,7 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
         // 采样判据被破坏/分配失败：按 A8 降级跳过 overview 落盘，仍可写 complete 瓦片。
         overview = QImage();
     }
-    if (!commitBuild(key, src, levels, &sink, overview, 3, imageCap, err)) {
+    if (!commitBuild(key, src, levels, &sink, overview, channels, imageCap, err)) {
         guard.removeOnExit();
         return false;
     }
