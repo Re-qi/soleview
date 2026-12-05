@@ -1628,7 +1628,8 @@ void MainWindow::showDockMoreMenu(const QPoint &globalPos)
         });
         return a;
     };
-
+    const QString overviewLabel = QCoreApplication::translate("SettingsDialog", "图片总览");
+    const QString thumbnailStripLabel = QCoreApplication::translate("SettingsDialog", "缩略图栏");
     bool anyBlock = false;
     auto beginBlock = [&]() {
         if (anyBlock) {
@@ -1647,7 +1648,7 @@ void MainWindow::showDockMoreMenu(const QPoint &globalPos)
             }
             if (key == QLatin1String(DockLayout::Key::Lock)) {
                 QAction *a = menu->addAction(tr("保持底部控制栏显示"));
-                menu->setActionIcon(a, "lock");
+                menu->setActionIcon(a, m_dockLocked ? "lock-closed" : "lock-open");
                 a->setCheckable(true);
                 a->setChecked(m_dockLocked);
                 connect(a, &QAction::triggered, this, &MainWindow::toggleDockLock);
@@ -1681,14 +1682,17 @@ void MainWindow::showDockMoreMenu(const QPoint &globalPos)
             }
             if (action) {
                 menu->addAction(action);
+                const QByteArray icon = DockLayout::iconId(key).toLatin1();
+                if (!icon.isEmpty())
+                    menu->setActionIcon(action, icon.constData());
                 continue;
             }
             // 本地动作（总览 / 缩略图 / 倍率 / 无损保存 / 无边框）没有注册表 QAction。
             QString label = key;
             if (key == QLatin1String(DockLayout::Key::Overview))
-                label = tr("图片总览");
+                label = overviewLabel;
             else if (key == QLatin1String(DockLayout::Key::List))
-                label = tr("缩略图栏");
+                label = thumbnailStripLabel;
             else if (key == QLatin1String(DockLayout::Key::ZoomValue))
                 label = tr("当前倍率 %1").arg(m_control->zoomText());
             else if (key == QLatin1String(DockLayout::Key::SaveLossless))
@@ -1696,10 +1700,12 @@ void MainWindow::showDockMoreMenu(const QPoint &globalPos)
             else if (key == QLatin1String(DockLayout::Key::Borderless))
                 label = tr("无边框查看");
             QAction *local = menu->addAction(label);
-            const QString icon = DockLayout::iconId(key);
+            QString icon = DockLayout::iconId(key);
+            // 倍率胶囊没有图标 id，菜单里仍用倍率语义，避免出现无图标行。
+            if (icon.isEmpty() && key == QLatin1String(DockLayout::Key::ZoomValue))
+                icon = QStringLiteral("zoom");
             if (!icon.isEmpty())
-                local->setIcon(AppIcon::icon(
-                    icon, QColor(QString::fromLatin1(UiStyle::pick("#d7d9dc", "#26282a"))), 16));
+                menu->setActionIcon(local, icon.toLatin1().constData());
             connect(local, &QAction::triggered, this,
                     [this, key]() { onDockCommand(key); });
         }
@@ -1729,13 +1735,13 @@ void MainWindow::showDockMoreMenu(const QPoint &globalPos)
     if (hidden.contains(0)) {
         beginBlock();
         addCmd(Cmd::FileOpen, "folder-open");
-        addLocal(tr("图片总览"), "apps", [this]() { toggleOverview(); }, true,
+        addLocal(overviewLabel, "apps", [this]() { toggleOverview(); }, true,
                  m_overview && m_overview->isVisible());
         const bool overviewOpen = m_overview && m_overview->isVisible();
         if (overviewOpen) {
             addLocal(tr("分组方式…"), "sort", [this]() { showOverviewGroupMenu(); });
         } else {
-            addLocal(tr("缩略图栏"), "list", [this]() { toggleBrowserPanel(); }, true,
+            addLocal(thumbnailStripLabel, "list", [this]() { toggleBrowserPanel(); }, true,
                      m_browser && m_browser->isExpanded());
         }
     }
@@ -1764,7 +1770,7 @@ void MainWindow::showDockMoreMenu(const QPoint &globalPos)
         addLocal(tr("全屏 / 还原"), "full-screen-maximize",
                  [this]() { toggleFullscreen(); }, false, false, QStringLiteral("F11"));
         addLocal(m_pictureBorderless ? tr("退出无边框查看") : tr("无边框查看"),
-                 "view", [this]() { togglePictureBorderless(); }, true,
+                 "square", [this]() { togglePictureBorderless(); }, true,
                  m_pictureBorderless.has_value());
     }
     // #6 无损保存：三档待保存态都直接上岛（宽档旋转钮右侧；中/窄档与「更多」并列），
@@ -3277,7 +3283,7 @@ QMenu *MainWindow::buildEditMenu()
     add(actWallpaper, "monitor");
     add(actPrint, "printer");
     add(actPrintPreview, "printer");
-    add(actOpenWithEditor, "pencil");
+    add(actOpenWithEditor, "image-edit");
     UiStyle::polishMenu(menu);
     return menu;
 }
@@ -3411,7 +3417,7 @@ QMenu *MainWindow::buildSystemMenu()
     add(actPrevFrame, "chevron-left");
     add(actNextFrame, "chevron-right");
     // 注：独立裁剪命令 actCrop 已在 4b643ff 退役，此处不再加入。
-    add(actResize, "size");
+    add(actResize, "resize");
     menu->addSeparator();
     add(actDark, "moon");
     add(actSettings, "settings");
@@ -3464,7 +3470,7 @@ QMenu *MainWindow::buildHamburgerMenu()
 
     // —— 编辑与转换 › ——
     auto *edit = addHamburgerSubmenu(menu, tr("编辑与转换"), "pencil");
-    addHamburgerAction(edit, actResize, "size");
+    addHamburgerAction(edit, actResize, "resize");
     edit->addSeparator();
     actNegative->setChecked(m_negative);
     addHamburgerAction(edit, actNegative, "invert", "fx_negative");
@@ -3476,7 +3482,7 @@ QMenu *MainWindow::buildHamburgerMenu()
                                    [this]() { onBatchConvert(); }), "imageproc");
     addHamburgerAction(edit, actWallpaper, "monitor", "wallpaper");
     // 打印已提升到汉堡菜单根级文件段（见 buildHamburgerMenu），此处不再重复挂。
-    addHamburgerAction(edit, actOpenWithEditor, "pencil", "open_editor");
+    addHamburgerAction(edit, actOpenWithEditor, "image-edit", "open_editor");
 
     // —— 复制到 › ——
     QMenu *copyto = buildCopytoMenu(menu);
@@ -3536,10 +3542,15 @@ QMenu *MainWindow::buildHamburgerMenu()
                                        [this]() { togglePsdLayers(); });
     layers->setEnabled(m_psdDoc.valid());
     view->setActionIcon(layers, "layers");
-    addMenuItem(view, tr("全屏"), QStringLiteral("F11"), [this]() { toggleFullscreen(); });
+    // #69：与底栏/右键/底栏「更多」共用同一图标家族（全屏四角、无边框单方框）。
+    QAction *viewFullscreen = addMenuItem(view, tr("全屏"), QStringLiteral("F11"),
+                                          [this]() { toggleFullscreen(); });
+    view->setActionIcon(viewFullscreen, "full-screen-maximize");
     if (m_pictureBorderless || canEnterPictureBorderless()) {
-        addMenuItem(view, m_pictureBorderless ? tr("退出无边框") : tr("无边框模式"),
-                    QString(), [this]() { togglePictureBorderless(); });
+        QAction *viewBorderless = addMenuItem(
+            view, m_pictureBorderless ? tr("退出无边框") : tr("无边框模式"),
+            QString(), [this]() { togglePictureBorderless(); });
+        view->setActionIcon(viewBorderless, "square");
     }
     // 锁定窗口大小：勾选态现读配置。开启后窗口拖边/最大化不再改尺寸，
     // 画布缩放与平移不受影响；与「按图调窗」互斥、全屏优先（见 applyWindowSizeLock）。
@@ -3863,7 +3874,7 @@ QMenu *MainWindow::buildContextMenu()
     }
     if (m_pictureBorderless || canEnterPictureBorderless()) {
         beforeItem();
-        cmd(menu, "view", m_pictureBorderless ? tr("退出无边框") : tr("无边框模式"),
+        cmd(menu, "square", m_pictureBorderless ? tr("退出无边框") : tr("无边框模式"),
             QString(), [this]() { togglePictureBorderless(); }, false);
     }
     if (vis("always_on_top")) {
@@ -4085,7 +4096,7 @@ QMenu *MainWindow::buildContextMenu()
                   AppMenu::label(QLatin1String("copy_folder")), QString(), false, "copy_folder");
         }
         if (vis("parent_openwith")) {
-            reuse(file, actOpenWithEditor, "pencil", QString(), QStringLiteral("Ctrl+E"), false,
+            reuse(file, actOpenWithEditor, "image-edit", QString(), QStringLiteral("Ctrl+E"), false,
                   "open_editor");
         }
         file->addAction(actPrint);

@@ -419,6 +419,17 @@ inline QColor nameChipText() { return QColor(Qt::white); }
 
 // 交互反馈套系 feedback 已上移到本文件前部（浮动表面令牌之前），见 namespace feedback。
 
+// —— 底栏自定义预览条（#69 2026-12-04）——
+// 预览条曾把分隔线/滑条写死成低 alpha 白，浅色主题下几乎隐身。这里统一登记语义
+// 令牌，深浅两套取值都走既有套系，界面代码不再出现裸色。
+namespace dockPreview {
+inline QColor separator()  { return fluent::borderColor(); }              // 竖分隔线：主描边色
+inline QColor track()      { return color(pick("#5d6166", "#c4c8ce")); }  // 滑条轨道
+inline QColor thumb()      { return interactive(); }                      // 滑块：唯一交互蓝
+inline QColor capsuleBg()  { return feedback::plate(); }                  // 适合/100% 文字胶囊底
+inline QColor capsuleInk() { return text(); }                             // 胶囊文字
+} // namespace dockPreview
+
 // —— 尺寸令牌 ——
 inline constexpr int RadiusDialog = 10;
 inline constexpr int RadiusCard   = 9;

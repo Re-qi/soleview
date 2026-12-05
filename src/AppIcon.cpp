@@ -8,6 +8,7 @@
 #include "AppIcon.h"
 
 #include <QDir>
+#include <QFile>
 #include <QHash>
 #include <QImage>
 #include <QPainter>
@@ -95,6 +96,8 @@ const Entry kEntries[] = {
     {"rotate-cw", "arrow_rotate_clockwise", nullptr, "顺时针 90°"},
     {"transition", "arrow_sync", nullptr, "过渡效果 / 减淡"},
     {"crop", "crop", nullptr, "裁剪"},
+    {"resize", "resize", nullptr, "调整大小（底栏自定义）：Fluent resize，与裁剪区分"},
+    {"square", "square", nullptr, "无边框查看（底栏自定义）：单方框，与全屏四角区分"},
     {"color", "color", "color", "颜色管理；设置导航选中时填充"},
     // —— 顶栏与底岛 ——
     {"play", "play", "play", "幻灯片播放；按下短暂填充"},
@@ -103,6 +106,8 @@ const Entry kEntries[] = {
     {"full-screen-maximize", "full_screen_maximize", "full_screen_maximize", "进入全屏；按下短暂填充"},
     {"arrow-rotate-counterclockwise", "arrow_rotate_counterclockwise",
      "arrow_rotate_counterclockwise", "底岛逆时针旋转；按下短暂填充"},
+    {"arrow-rotate-clockwise", "arrow_rotate_clockwise", nullptr,
+     "底岛顺时针旋转；与逆时针同家族反向"},
     {"dots", "more_horizontal", nullptr, "常用动作根组（历史 id）"},
     {"x", "dismiss", nullptr, "关闭窗口 / 清除搜索（历史 id）"},
     {"logout", "arrow_exit", nullptr, "退出（历史 id）"},
@@ -178,9 +183,16 @@ QSvgRenderer *rendererFor(const QString &path)
     if (it != cache.constEnd()) {
         return it.value();
     }
-    QSvgRenderer *r = new QSvgRenderer(path);
+    QSvgRenderer *r = nullptr;
+    if (QFile::exists(path)) {
+        auto *loaded = new QSvgRenderer(path);
+        if (loaded->isValid())
+            r = loaded;
+        else
+            delete loaded;
+    }
     cache.insert(path, r);
-    return r->isValid() ? r : nullptr;
+    return r;
 }
 
 // 位图缓存：id + 尺寸 + 样式 + dpr + 前景色。菜单每帧重绘，命中缓存才不会
@@ -201,7 +213,16 @@ QPixmap renderPixmap(const QString &id, int px, const QColor &ink, AppIcon::Styl
     if (!e || !AppIcon::available()) {
         return {};
     }
-    QSvgRenderer *r = rendererFor(buildPath(*e, assetSize(px), style));
+    // 资源按 16/20/24 三档落位，但精选包里 24 档基本只有 image；大尺寸请求
+    // 命中空档时静默失败会让图标「凭空消失」（#80 预览条翻页箭头即因此缺画）。
+    // 按 首选档 → 20 → 16 依次回落，矢量等比缩放，家族与着色都不变。
+    QSvgRenderer *r = nullptr;
+    const int trySizes[3] = { assetSize(px), 20, 16 };
+    for (int i = 0; i < 3 && !r; ++i) {
+        if (i > 0 && trySizes[i] == trySizes[0])
+            continue;
+        r = rendererFor(buildPath(*e, trySizes[i], style));
+    }
     if (!r) {
         return {};
     }

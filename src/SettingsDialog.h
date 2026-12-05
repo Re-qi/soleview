@@ -614,6 +614,7 @@ private:
     // #9 底栏自定义：预览条 + 可用按钮区（类定义在 .cpp）。
     QWidget *m_dockPreview = nullptr;
     QStringList m_dockKeys;
+    std::function<void()> m_rebuildDockPalette;   // #69：布局变化后重建「可用按钮」区
     void applyDockLayout(const QStringList &keys, bool persist);
     void resetDockLayout();
 

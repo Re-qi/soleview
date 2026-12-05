@@ -150,11 +150,14 @@ int main(int argc, char **argv)
 
     // —— 4. 图标与命令映射 ——
     {
-        // 分隔线与翻页组没有图标；普通动作必须有图标，否则底栏会出现空位。
+        // 分隔线、翻页组没有图标；「适合 / 100%」是文字胶囊（#69），也不占图标。
+        // 其余普通动作必须有图标，否则底栏会出现空位。
         CHECK(DockLayout::iconId(k(DockLayout::Key::Separator)).isEmpty());
         CHECK(DockLayout::iconId(k(DockLayout::Key::Pager)).isEmpty());
+        CHECK(DockLayout::iconId(k(DockLayout::Key::ZoomValue)).isEmpty());
         for (const DockLayout::Entry &e : DockLayout::entries()) {
-            if (e.kind == DockLayout::Kind::Action) {
+            if (e.kind == DockLayout::Kind::Action
+                && QLatin1String(e.key) != QLatin1String(DockLayout::Key::ZoomValue)) {
                 CHECK(!DockLayout::iconId(QString::fromLatin1(e.key)).isEmpty());
             }
         }
@@ -500,6 +503,68 @@ int main(int argc, char **argv)
         const QStringList noSlot2 = { k(DockLayout::Key::Open), sep,
                                       k(DockLayout::Key::Lock) };
         CHECK(DockLayout::separatorSlot(noSlot2, noSlot2.size() - 1) == -1);
+    }
+
+    // —— 14. #69 可用区去重：只列不在当前布局中的动作，分隔线不进列表 ——
+    {
+        const QStringList base = DockLayout::defaultOrder();
+        const QStringList avail = DockLayout::availablePalette(base);
+
+        // 已在布局里的动作不再出现在下方；条件动作也算在布局里。
+        CHECK(!avail.contains(k(DockLayout::Key::Open)));
+        CHECK(!avail.contains(k(DockLayout::Key::ZoomValue)));
+        CHECK(!avail.contains(k(DockLayout::Key::SaveLossless)));
+        CHECK(!avail.contains(k(DockLayout::Key::Fullscreen)));
+
+        // 未加入的动作仍在下方；分隔线/翻页/锁三种骨架不由这张列表承载。
+        CHECK(avail.contains(k(DockLayout::Key::RotateRight)));
+        CHECK(avail.contains(k(DockLayout::Key::SaveAs)));
+        CHECK(avail.contains(k(DockLayout::Key::Resize)));
+        CHECK(avail.contains(k(DockLayout::Key::Borderless)));
+        CHECK(!avail.contains(k(DockLayout::Key::Separator)));
+        CHECK(!avail.contains(k(DockLayout::Key::Pager)));
+        CHECK(!avail.contains(k(DockLayout::Key::Lock)));
+
+        // 从预览移除一项后立即回到下方。
+        QStringList removed = base;
+        removed.removeAll(k(DockLayout::Key::Fullscreen));
+        const QStringList avail2 = DockLayout::availablePalette(removed);
+        CHECK(avail2.contains(k(DockLayout::Key::Fullscreen)));
+        CHECK(!avail2.contains(k(DockLayout::Key::Open)));
+
+        // 分隔线条数（含多条）不影响动作去重判断。
+        QStringList withSeps = base;
+        withSeps << k(DockLayout::Key::Separator) << k(DockLayout::Key::Separator);
+        CHECK(DockLayout::availablePalette(withSeps) == avail);
+    }
+
+    // —— 15. #69 Fluent 家族统一：语义 id 与定稿表逐项一致 ——
+    {
+        namespace Key = DockLayout::Key;
+        CHECK(DockLayout::iconId(k(Key::Open)) == QLatin1String("folder-open"));
+        CHECK(DockLayout::iconId(k(Key::Overview)) == QLatin1String("apps"));
+        CHECK(DockLayout::iconId(k(Key::List)) == QLatin1String("list"));
+        CHECK(DockLayout::iconId(k(Key::ZoomOut)) == QLatin1String("subtract"));
+        CHECK(DockLayout::iconId(k(Key::ZoomValue)).isEmpty());   // 文字胶囊，不占图标
+        CHECK(DockLayout::iconId(k(Key::ZoomIn)) == QLatin1String("add"));
+        CHECK(DockLayout::iconId(k(Key::Rotate)) == QLatin1String("arrow-rotate-counterclockwise"));
+        CHECK(DockLayout::iconId(k(Key::RotateRight)) == QLatin1String("arrow-rotate-clockwise"));
+        CHECK(DockLayout::iconId(k(Key::SaveLossless)) == QLatin1String("save"));
+        CHECK(DockLayout::iconId(k(Key::SaveAs)) == QLatin1String("save-edit"));
+        CHECK(DockLayout::iconId(k(Key::Resize)) == QLatin1String("resize"));
+        CHECK(DockLayout::iconId(k(Key::Borderless)) == QLatin1String("square"));
+        CHECK(DockLayout::iconId(k(Key::Reveal)) == QLatin1String("folder-target"));
+        CHECK(DockLayout::iconId(k(Key::Fullscreen)) == QLatin1String("full-screen-maximize"));
+        CHECK(DockLayout::iconId(k(Key::Delete)) == QLatin1String("trash"));
+        CHECK(DockLayout::iconId(k(Key::Copy)) == QLatin1String("copy"));
+        CHECK(DockLayout::iconId(k(Key::Print)) == QLatin1String("print"));
+        CHECK(DockLayout::iconId(k(Key::Info)) == QLatin1String("info"));
+        CHECK(DockLayout::iconId(k(Key::Bookmark)) == QLatin1String("bookmark"));
+        CHECK(DockLayout::iconId(k(Key::OpenWith)) == QLatin1String("image-edit"));
+        CHECK(DockLayout::iconId(k(Key::Pin)) == QLatin1String("pin"));
+        CHECK(DockLayout::iconId(k(Key::Lock)) == QLatin1String("lock"));
+        // 「适合／100%」与「无边框查看」不再共用 frame。
+        CHECK(DockLayout::iconId(k(Key::Borderless)) != QLatin1String("frame"));
     }
 
     if (g_failures != 0) {

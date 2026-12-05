@@ -9,9 +9,13 @@ namespace DockLayout {
 namespace {
 
 // 图标一律走 AppIcon 的语义 id（唯一映射表在 AppIcon.cpp），这里不拼路径。
-// 与定稿表一一对应：打开 folder_open、总览 apps、缩略图 image_multiple、
-// 缩小 subtract、放大 add、左旋 arrow_rotate_counterclockwise、全屏 full_screen_maximize；
-// 翻页 chevron_left / chevron_right；可添加项按定稿家族给 id。
+// #69 定稿家族逐项对齐：打开 folder_open、总览 apps、缩略图 image_multiple、
+// 定位 folder_search、缩小 subtract、放大 add、全屏 full_screen_maximize、
+// 左右旋 arrow_rotate_{counter,}clockwise、调整大小 resize、编辑器 image_edit、
+// 无损保存 save、另存为 save_edit、删除 delete、复制 copy、打印 print、
+// 图片信息 info、书签 bookmark、置顶 pin、无边框 square、锁 lock_{open,closed}。
+// 适合／100% 是文字胶囊，没有图标 id（由绘制层直接出字）。
+// 翻转 chevron_left / chevron_right 与滑条同属 Pager 固定骨架。
 const QVector<Entry> &table()
 {
     static const QVector<Entry> t = {
@@ -19,24 +23,21 @@ const QVector<Entry> &table()
         { Key::Overview,     "apps",                        nullptr,                   Kind::Action },
         { Key::List,         "list",                        nullptr,                   Kind::Action },
         { Key::ZoomOut,      "subtract",                    Cmd::ZoomOut,              Kind::Action },
-        { Key::ZoomValue,    "frame",                       nullptr,                   Kind::Action },
+        { Key::ZoomValue,    "",                            nullptr,                   Kind::Action },
         { Key::ZoomIn,       "add",                         Cmd::ZoomIn,               Kind::Action },
         { Key::Rotate,       "arrow-rotate-counterclockwise", Cmd::RotateLeft,         Kind::Action },
-        { Key::RotateRight,  "rotate-cw",                   Cmd::RotateRight,          Kind::Action },
-        // 包内缺 save_edit / resize / square 家族：按图标系统既有回退规则，
-        // 无损保存改用 checkmark_circle（写回完成），另存为用 save，调整大小用 crop，
-        // 无边框用 frame。缺件记录见回执「未做项」。
-        { Key::SaveLossless, "checkmark-circle",            nullptr,                   Kind::Action },
+        { Key::RotateRight,  "arrow-rotate-clockwise",      Cmd::RotateRight,          Kind::Action },
+        { Key::SaveLossless, "save",                        nullptr,                   Kind::Action },
         { Key::Fullscreen,   "full-screen-maximize",        Cmd::Fullscreen,           Kind::Action },
         { Key::Delete,       "trash",                       Cmd::FileDelete,           Kind::Action },
         { Key::Copy,         "copy",                        Cmd::CopyClipboard,        Kind::Action },
-        { Key::SaveAs,       "save",                        Cmd::FileSaveAs,           Kind::Action },
+        { Key::SaveAs,       "save-edit",                   Cmd::FileSaveAs,           Kind::Action },
         { Key::Print,        "print",                       Cmd::FilePrint,            Kind::Action },
         { Key::Info,         "info",                        Cmd::InfoPanel,            Kind::Action },
         { Key::Reveal,       "folder-target",               Cmd::FileLocate,           Kind::Action },
-        { Key::Resize,       "crop",                        Cmd::Resize,               Kind::Action },
+        { Key::Resize,       "resize",                      Cmd::Resize,               Kind::Action },
         { Key::Pin,          "pin",                         Cmd::OnTop,                Kind::Action },
-        { Key::Borderless,   "frame",                       nullptr,                   Kind::Action },
+        { Key::Borderless,   "square",                      nullptr,                   Kind::Action },
         { Key::Bookmark,     "bookmark",                    Cmd::BookmarkToggle,       Kind::Action },
         { Key::OpenWith,     "image-edit",                  Cmd::FileOpenWithEditor,   Kind::Action },
         { Key::Separator,    "",                            nullptr,                   Kind::Separator },
@@ -127,6 +128,25 @@ QStringList paletteOrder()
         return out;
     }();
     return keys;
+}
+
+QStringList availablePalette(const QStringList &currentOrder)
+{
+    QSet<QString> used;
+    for (const QString &key : currentOrder) {
+        const Entry *e = find(key);
+        if (e && e->kind == Kind::Action)
+            used.insert(QString::fromLatin1(e->key));
+    }
+    QStringList out;
+    for (const QString &key : paletteOrder()) {
+        if (kindOf(key) != Kind::Action)
+            continue;   // 分隔线由设置页的独立竖线控件承载，可反复添加
+        if (used.contains(key))
+            continue;
+        out << key;
+    }
+    return out;
 }
 
 QStringList sanitize(const QStringList &order)

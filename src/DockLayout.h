@@ -61,6 +61,10 @@ QStringList defaultOrder();
 
 // 可用按钮区：不含翻页组与锁（两者是固定结构，只能在工具栏内整体移动）。
 QStringList paletteOrder();
+// #69：下方只列「尚未在当前布局中」的动作；分隔线是独立布局元素，可反复添加，
+// 不进这张列表（由设置页单独的竖线控件承载）。判定只看顺序表里有没有该动作，
+// 不受窄窗收纳与无损保存条件显隐影响。
+QStringList availablePalette(const QStringList &currentOrder);
 
 // 规范化：未知键忽略；普通动作按 key 去重；分隔线去首尾、去连续；
 // 翻页组与锁各保留一份，锁固定在末尾。
