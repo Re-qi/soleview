@@ -331,6 +331,8 @@ int main(int argc, char *argv[])
             // S3a：TIFF 一律交给 MainWindow 的后台探测决定瓦片/普通路径；
             // 启动预解码不在这里同步开 TIFF（网络盘会卡住建窗前的主线程）。
             if (!PyramidEngine::isTiffPath(bootFiles.first())) {
+                // start() 内部按 MainWindow::openFile 同口径归一化反斜杠 / 相对
+                // 路径 / 8.3 短名，这里保持只传原始命令行参数。
                 BootPreloader::start(bootFiles.first());
             }
         }
@@ -353,6 +355,7 @@ int main(int argc, char *argv[])
     // 铬件重绘，等预览帧到达再一次性放出来。HDR/EXR/TIFF/压缩包没有快预览，
     // 保持原节奏，避免多等一次铬件首绘造成回退；无图/失败 500ms 兜底。
     const bool deferPaint = window.startupPaintDeferralWanted();
+    PerfProbe::mark(PerfProbe::StartupSequence, "startup-defer-paint", deferPaint ? "1" : "0");
     if (deferPaint) {
         window.setUpdatesEnabled(false);
     }

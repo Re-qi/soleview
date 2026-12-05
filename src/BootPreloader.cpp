@@ -15,6 +15,7 @@
 #include "TileRowPump.h"
 
 #include <QDeadlineTimer>
+#include <QDir>
 #include <QFileInfo>
 #include <QImageReader>
 #include <QMutex>
@@ -30,6 +31,7 @@ namespace {
 struct Slot
 {
     QString path;
+    QString matchKey;  // 分隔符/大小写归一后的比较键（Windows 大小写不敏感）
     qint64 mtimeSec = 0;
     qint64 sizeBytes = 0;
     Options opt;
@@ -50,6 +52,44 @@ void clearLocked()
     ++g_token;
     g_slot = Slot();
     g_done.wakeAll();
+}
+
+// 启动参数与 MainWindow::openFile 的唯一归一化口径：本地文件还原 8.3 短名并
+// 取绝对长路径；包内条目原样返回。UNC 只统一分隔符、不做 cleanPath 以外的
+// 任何 I/O（#53：GUI 线程绝不因路径字符串去碰网络）。
+QString canonicalBootPath(const QString &path)
+{
+    if (path.isEmpty() || ArchiveStore::isEntryPath(path)) {
+        return path;
+    }
+    if (PathNormalize::isUncPath(path)) {
+        return QDir::cleanPath(QDir::fromNativeSeparators(path));
+    }
+    return PathNormalize::toLongPath(QFileInfo(path).absoluteFilePath());
+}
+
+// 字面比较键：统一 '/'，Windows 下再折叠大小写（盘符大小写也算同一路径）。
+QString bootMatchKey(const QString &path)
+{
+    QString key = path;
+    key.replace(QLatin1Char('\\'), QLatin1Char('/'));
+#ifdef Q_OS_WIN
+    key = key.toLower();
+#endif
+    return key;
+}
+
+// 快路径不碰文件系统；仅当字面写法不一致时才回退到归一化比较，兼容命令行
+// 传来的反斜杠 / 相对路径 / 8.3 短名与前台长路径之间的失配。
+bool slotMatchesPath(const Slot &slot, const QString &path)
+{
+    if (slot.path == path || slot.matchKey == bootMatchKey(path)) {
+        return true;
+    }
+    if (path.isEmpty() || slot.matchKey.isEmpty()) {
+        return false;
+    }
+    return slot.matchKey == bootMatchKey(canonicalBootPath(path));
 }
 
 qint64 mtimeOf(const QString &path)
@@ -187,6 +227,11 @@ void start(const QString &path)
     if (!fi.isFile()) {
         return;
     }
+    // 命令行路径可能是反斜杠 / 相对路径 / 8.3 短名；与 MainWindow::openFile
+    // 同口径归一化后再探测和解码，否则前台拿到的长路径永远取不到这份结果。
+    const QString canonical = PathNormalize::isUncPath(path)
+                                  ? QDir::cleanPath(QDir::fromNativeSeparators(path))
+                                  : PathNormalize::toLongPath(fi.absoluteFilePath());
     const QString suffix = fi.suffix().toLower();
     // RAW / PSD / SVG / 视口相关矢量走各自 loader，QImageReader 的结果不等价。
     if (isRawFilePath(path) || PsdLoader::isPsdPath(path) || SvgLoader::isSvgPath(path)
@@ -196,34 +241,39 @@ void start(const QString &path)
     const Options opt = optionsFromConfig();
     // #25 O-1/O-2：命中已有瓦片缓存或满足瓦片资格的大图，前台根本不用整图预解码。
     // 必须先于 QImageReader 探测：大 PNG 构造 QImageReader 本身就要数秒（#73）。
-    if (tileOpenOwnsPath(path, suffix, opt)) {
+    if (tileOpenOwnsPath(canonical, suffix, opt)) {
         return;
     }
     // 只看头部拿尺寸：门限外的图连后台都不解，避免亿像素 TIFF 在这里 OOM。
-    QImageReader probe(path);
+    QImageReader probe(canonical);
     if (DecodeLimits::exceeds(probe.size())) {
         return;
     }
 
     Slot slot;
-    slot.path = path;
+    slot.path = canonical;
+    slot.matchKey = bootMatchKey(canonical);
     slot.mtimeSec = fi.lastModified().toSecsSinceEpoch();
     slot.sizeBytes = fi.size();
     slot.opt = opt;
+    // worker 落地时会 g_slot = slot；started 必须在快照里就是 true，
+    // 否则消费端的 !started 快路径会把已就绪结果当成「从未启动」丢掉。
+    slot.started = true;
 
     quint64 token = 0;
     {
         QMutexLocker lock(&g_mutex);
         token = ++g_token;
         g_slot = Slot();
-        g_slot.path = slot.path;  // 只占位，ready 仍为 false
+        g_slot.path = slot.path;        // 只占位，ready 仍为 false
+        g_slot.matchKey = slot.matchKey;
         g_slot.started = true;
     }
 
     DecodeService::instance().submit(DecodeService::Lane::InteractiveFast, [slot, token]() {
         const QImage img = decodeAndPrepare(slot.path, slot.opt);
         QMutexLocker lock(&g_mutex);
-        if (token == g_token && g_slot.path == slot.path) {
+        if (token == g_token && g_slot.matchKey == slot.matchKey) {
             if (!img.isNull()) {
                 g_slot = slot;
                 g_slot.image = img;
@@ -238,18 +288,19 @@ void start(const QString &path)
 bool take(const QString &path, QImage *out)
 {
     QMutexLocker lock(&g_mutex);
-    if (g_slot.path != path) {
+    if (!g_slot.started) {
+        return false;   // 未启动场景：连 canonicalBootPath 的 I/O 都不做
+    }
+    if (!slotMatchesPath(g_slot, path)) {
         // 目标已经换成别的图：旧结果没有消费方，立刻作废。
-        if (g_slot.started) {
-            clearLocked();
-        }
+        clearLocked();
         return false;
     }
     if (!g_slot.finished || !g_slot.ready) {
         return false;   // 还在飞：留给 worker 的 takeBlocking 合流
     }
-    // 图源在预解码期间被改写 → 结果作废。
-    if (g_slot.mtimeSec != mtimeOf(path) || g_slot.sizeBytes != sizeOf(path)) {
+    // 图源在预解码期间被改写 → 结果作废。槽里存的是归一化路径。
+    if (g_slot.mtimeSec != mtimeOf(g_slot.path) || g_slot.sizeBytes != sizeOf(g_slot.path)) {
         clearLocked();
         return false;
     }
@@ -269,23 +320,27 @@ bool takeBlocking(const QString &path, QImage *out, int timeoutMs,
                   const Options &expected)
 {
     QMutexLocker lock(&g_mutex);
-    if (g_slot.path != path) {
-        if (g_slot.started) {
-            clearLocked();
-        }
+    if (!g_slot.started) {
+        return false;   // 未启动场景：零文件系统调用
+    }
+    if (!slotMatchesPath(g_slot, path)) {
+        clearLocked();
         return false;
     }
+    // 等待期间槽可能被 start() 换成另一张图；用 matchKey 当版本戳，
+    // 唤醒后必须还是当初这一次请求对应的槽，否则连晚到的结果一起作废。
+    const QString expectedKey = g_slot.matchKey;
     if (!g_slot.finished) {
         g_done.wait(&g_mutex, QDeadlineTimer(qMax(0, timeoutMs)));
     }
-    if (g_slot.path != path || !g_slot.finished || !g_slot.ready) {
+    if (g_slot.matchKey != expectedKey || !g_slot.finished || !g_slot.ready) {
         // 超时或解码失败：连晚到的结果一起作废，不让它常驻内存。
         if (g_slot.started) {
             clearLocked();
         }
         return false;
     }
-    if (g_slot.mtimeSec != mtimeOf(path) || g_slot.sizeBytes != sizeOf(path)) {
+    if (g_slot.mtimeSec != mtimeOf(g_slot.path) || g_slot.sizeBytes != sizeOf(g_slot.path)) {
         clearLocked();
         return false;
     }
@@ -308,7 +363,10 @@ bool takeBlocking(const QString &path, QImage *out, int timeoutMs)
 void forget(const QString &path)
 {
     QMutexLocker lock(&g_mutex);
-    if (g_slot.path == path) {
+    if (!g_slot.started) {
+        return;   // 未启动场景：零文件系统调用
+    }
+    if (slotMatchesPath(g_slot, path)) {
         clearLocked();
     }
 }

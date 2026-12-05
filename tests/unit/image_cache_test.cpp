@@ -630,6 +630,89 @@ int main(int argc, char **argv)
         CHECK(failedCat == LoadErrorCategory::TooLarge);
     }
 
+    // —— 用例 16：命令行反斜杠启动，前台正斜杠 take 命中且只消费一次 ——
+    {
+        BootPreloader::reset();
+        const QString p = writePng(tmp, QStringLiteral("boot-native-take.png"),
+                                   QSize(26, 17), Qt::green);
+        const QString native = QDir::toNativeSeparators(p);
+#ifdef Q_OS_WIN
+        CHECK_MSG(native != p, "Windows 下 toNativeSeparators 应产生反斜杠路径");
+#endif
+        BootPreloader::start(native);
+        QImage img;
+        CHECK_MSG(waitTake(p, &img), "反斜杠启动后正斜杠路径 take 应命中");
+        CHECK(!img.isNull());
+        CHECK(img.size() == QSize(26, 17));
+        CHECK(!BootPreloader::take(p, &img));   // 结果只消费一次
+    }
+
+    // —— 用例 17：反斜杠预解码被 requestFull 正斜杠路径直接命中，零二次全量解码 ——
+    {
+        BootPreloader::reset();
+        const QString p = writePng(tmp, QStringLiteral("boot-native-hit.png"),
+                                   QSize(30, 20), Qt::magenta);
+        const int startsBefore = countPerfMarks(perfLog, "decode-start");
+        const int fullBefore = countPerfMarks(perfLog, "decode-full");
+        BootPreloader::start(QDir::toNativeSeparators(p));
+        ImageCache cache;
+        Collector col;
+        col.attach(cache);
+        cache.requestFull(p, QSize(30, 20), false);
+        CHECK_MSG(waitUntil(cache, [&]() { return col.fullPaths.contains(p); }),
+                  "等待反斜杠预解码命中上屏超时");
+        CHECK(cache.cacheFresh(p));
+        CHECK(!cache.cachedFull(p).isNull());
+        CHECK(countPerfMarks(perfLog, "decode-start") == startsBefore);
+        CHECK(countPerfMarks(perfLog, "decode-full") == fullBefore);
+    }
+
+    // —— 用例 18：takeBlocking / forget 在反斜杠、正斜杠、盘符大小写混用时命中与取消 ——
+    {
+        BootPreloader::reset();
+        const QString p = writePng(tmp, QStringLiteral("boot-mixed-take.png"),
+                                   QSize(24, 16), Qt::cyan);
+        QString mixed = QDir::toNativeSeparators(p);
+#ifdef Q_OS_WIN
+        if (!mixed.isEmpty()) {
+            mixed[0] = mixed.at(0).toLower();   // C:\... → c:\...
+        }
+#endif
+        BootPreloader::start(mixed);
+        QImage img;
+        CHECK_MSG(BootPreloader::takeBlocking(p, &img, 3000,
+                                              BootPreloader::optionsFromConfig()),
+                  "盘符大小写 + 分隔符混用时 takeBlocking 应命中");
+        CHECK(!img.isNull());
+        CHECK(img.size() == QSize(24, 16));
+    }
+    {
+        BootPreloader::reset();
+        const QString p = writePng(tmp, QStringLiteral("boot-mixed-forget.png"),
+                                   QSize(22, 14), Qt::darkYellow);
+        BootPreloader::start(QDir::toNativeSeparators(p));
+        BootPreloader::forget(p);   // 反斜杠启动、正斜杠取消
+        QImage img;
+        CHECK(!BootPreloader::take(p, &img));
+        CHECK(!BootPreloader::takeBlocking(p, &img, 100,
+                                           BootPreloader::optionsFromConfig()));
+    }
+    {
+        BootPreloader::reset();
+        const QString p = writePng(tmp, QStringLiteral("boot-mixed-forget2.png"),
+                                   QSize(20, 12), Qt::darkMagenta);
+        QString lower = p;
+#ifdef Q_OS_WIN
+        if (!lower.isEmpty()) {
+            lower[0] = lower.at(0).toLower();   // C:/... → c:/...
+        }
+#endif
+        BootPreloader::start(p);
+        BootPreloader::forget(lower);   // 正斜杠启动、盘符小写取消
+        QImage img;
+        CHECK(!BootPreloader::take(p, &img));
+    }
+
     // —— 用例 15：S1.5 连翻（deferFull=true）停手不补播中间旧图，最终仅交付末张 ——
     {
         ImageCache cache;
