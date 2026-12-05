@@ -89,7 +89,13 @@ public:
     void openFileFitting(const QString &path);
     // 冷开首绘策略：当前目标是否有「快速视口预览」通道（JPEG/PNG/WebP 等）。
     // true 时 main() 才在 show() 期间暂停重绘等首帧；其它格式保持原节奏。
-    bool startupPaintDeferralWanted() const { return m_startupFastPreview; }
+    bool startupPaintDeferralWanted() const
+    {
+        return m_startupFastPreview && !m_loadFailed
+               && !m_currentPath.isEmpty()
+               && m_displayedPath != m_currentPath
+               && m_previewOnlyPath != m_currentPath;
+    }
     // 窗口几何恢复（窗口几何持久化单）：在 main() 的 show() 之前调用。
     // 读 config 的整数键，离屏 clamp 后 setGeometry；最大化态先摆普通态再最大化。
     // 空 ini（无记录）直接返回，保持构造默认——即「无记录=现行为不变」。

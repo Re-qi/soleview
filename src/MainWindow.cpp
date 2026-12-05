@@ -6313,6 +6313,9 @@ void MainWindow::onLoadFailed(const QString &path, const QString &error,
 
     // 失败文案统一落到既有持久提示（空状态 / 页码旁浮标签），不加新控件。
     auto showFailure = [this](const QString &text) {
+        // 与 showImage 对称：同步失败同样会早于 main.cpp 的 deferPaint 判定，
+        // 不清标志会白锁窗口 500 ms。
+        m_startupFastPreview = false;
         if (!updatesEnabled()) {
             setUpdatesEnabled(true);   // 冷开失败：把暂停的首绘放出来
         }
@@ -6525,6 +6528,9 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
         m_canvas->setVectorSource(intrinsic.isEmpty() ? QString() : path, intrinsic);
     }
     // 冷开去阻塞：show() 期间暂停了重绘（见 main.cpp），首帧到达先把整窗放出来。
+    // 同步 cache-hit 会在 main.cpp 读到 deferPaint 之前就走到这里；不清标志的话
+    // 后面会反过来把已画好的窗口锁住 500 ms 等兜底定时器（必须无条件清零）。
+    m_startupFastPreview = false;
     if (!updatesEnabled()) {
         setUpdatesEnabled(true);
     }

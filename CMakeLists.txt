@@ -1096,6 +1096,7 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME shortpath.pure COMMAND soleview-shortpath-test)
     soleview_enable_rar(soleview-shortpath-test)
+    soleview_reset_integrity_label(soleview-shortpath-test)
 
     # #53：信息浮层的文件元数据读取（大小/时间/DPI/EXIF）。本地路径走它同步取，
     # UNC 路径把同一个 read() 投到后台——口径只有一份，这里用真文件钉住字段。
