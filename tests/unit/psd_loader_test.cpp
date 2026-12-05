@@ -184,10 +184,10 @@ int main(int argc, char **argv)
     // Image Resource 1036 内嵌 160×51 JPEG 缩略图。修复前 load() 0ms 返回
     // Corrupt / "PSD 画布尺寸异常或超出限制"、composite 空；修复后抽样合成段取到
     // 约 1024×327 的降采样预览（抽样读取约 68MB，未整读 4.6GB）。
-    // 4.6GB 文件不适合入库做单测，这里构造 32000×40 的最小超大 PSB（宽 > 30000
-    // 触发同一门限，仅 3.84MB）验证同一条抽样路径。
+    // 4.6GB 文件不适合入库做单测，这里构造 70000×8 的最小超大 PSB（宽 > 65536
+    // 触发同一门限，仅 1.68MB）验证同一条抽样路径。
     {
-        const int w = 32000, h = 40;
+        const int w = 70000, h = 8;
         const int pixels = w * h;
         QByteArray payload;
         payload.append(QByteArray(pixels, char(0x11)));
@@ -209,6 +209,23 @@ int main(int argc, char **argv)
         for (const QString &note : doc.limitations)
             if (note.contains(QStringLiteral("降采样"))) hasDownsampleNote = true;
         CHECK(hasDownsampleNote);
+    }
+
+    // 用例 2e（#76）：长边 40000 的合法 PSB 不再被旧的 30000 单边硬门限整张拒绝。
+    // 320 万像素远低于总像素门限，按 psd_sdk 的实际内存口径也应放行。
+    {
+        const int w = 40000, h = 8;
+        QByteArray payload(w * h * 3, char(0x40));
+        const QByteArray psb = buildPsd(w, h, 3, 8, 3, QByteArray(), 0, payload, 2 /*PSB*/);
+        CHECK(writeBytes(dir, QStringLiteral("long_edge.psb"), psb));
+
+        const PsdDocument doc =
+            PsdLoader::load(dir.path() + QStringLiteral("/long_edge.psb"), false);
+        CHECK(doc.valid());
+        CHECK(doc.errorCategory == LoadErrorCategory::None);
+        CHECK(doc.canvasSize == QSize(w, h));
+        CHECK(!doc.composite.isNull());
+        CHECK(doc.composite.size() == QSize(w, h));
     }
 
     // 用例 3：isPsdPath 扩展名边界（大小写 / 别名 / 伪后缀 / 无后缀）。

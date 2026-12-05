@@ -7,6 +7,8 @@
 #include <libraw/libraw.h>
 #endif
 
+#include "DecodeLimits.h"
+
 #include <QBuffer>
 #include <QByteArray>
 #include <QFile>
@@ -20,6 +22,19 @@
 
 #ifdef HAS_LIBRAW
 namespace {
+
+// #76：RAW 门限不再各自硬编码 30000 / 1 亿像素。尺寸走 DecodeLimits，
+// 内存按 libraw 输出口径估：16bit RGB 6 B/px + 落地 QImage 3~4 B/px。
+constexpr int kRawMaxDim = DecodeLimits::kMaxDim;
+constexpr quint64 kRawMaxPixels = DecodeLimits::kMaxPixels;
+static_assert(kRawMaxDim == DecodeLimits::kMaxDim, "RAW 单边门限必须与全局一致");
+static_assert(kRawMaxPixels == DecodeLimits::kMaxPixels, "RAW 总像素门限必须与全局一致");
+
+int rawBytesPerPixel(int colors, unsigned bits)
+{
+    if (colors <= 0 || (bits != 8 && bits != 16)) return 4;
+    return colors * int(bits / 8) + 4;
+}
 
 int openRawFile(LibRaw &raw, const QString &path)
 {
@@ -43,7 +58,10 @@ QImage thumbBitmapToQImage(const libraw_processed_image_t *t)
     const int w = t->width;
     const int h = t->height;
     const int colors = t->colors;
-    if (w <= 0 || h <= 0 || w > 30000 || h > 30000
+    const DecodeLimits::Gate gate = (w > 0 && h > 0)
+        ? DecodeLimits::evaluate(QSize(w, h), rawBytesPerPixel(colors, t->bits))
+        : DecodeLimits::Gate{};
+    if (w <= 0 || h <= 0 || gate.tooLarge || gate.shortMemory
         || (colors != 1 && colors != 3 && colors != 4)
         || (t->bits != 8 && t->bits != 16)) {
         return QImage();
@@ -271,11 +289,24 @@ QImage loadRawImage(const QString &path, QString *errorOut, bool toneMapSdr,
         ? quint64(w) * quint64(h) * quint64(colors) * quint64(bits / 8)
         : 0;
 
-    if (w <= 0 || h <= 0 || w > 30000 || h > 30000
+    // #76：尺寸与内存统一走 DecodeLimits；bpp 按 libraw 输出 + QImage 实际峰值。
+    const DecodeLimits::Gate gate = (w > 0 && h > 0)
+        ? DecodeLimits::evaluate(QSize(w, h), rawBytesPerPixel(colors, bits))
+        : DecodeLimits::Gate{};
+    if (w <= 0 || h <= 0 || gate.tooLarge || gate.shortMemory
         || (colors != 1 && colors != 3 && colors != 4)
         || (bits != 8 && bits != 16)
         || quint64(proc->data_size) < requiredBytes) {
-        if (errorOut) *errorOut = QCoreApplication::translate("RawImageLoader", "不支持的 RAW 图像参数（colors=%1, bits=%2）").arg(colors).arg(bits);
+        if (errorOut) {
+            if (gate.shortMemory) {
+                *errorOut = QCoreApplication::translate(
+                    "RawImageLoader", "RAW 图像约需 %1 MB，当前可用内存不足")
+                    .arg(gate.needBytes / (1024ULL * 1024ULL));
+            } else {
+                *errorOut = QCoreApplication::translate(
+                    "RawImageLoader", "不支持的 RAW 图像参数（colors=%1, bits=%2）").arg(colors).arg(bits);
+            }
+        }
     } else if (bits == 8) {
         const QImage::Format fmt = (colors == 1) ? QImage::Format_Grayscale8
                                  : (colors == 4) ? QImage::Format_RGBA8888

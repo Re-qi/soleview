@@ -26,6 +26,9 @@
 #include "PsdParseImageDataSection.h"
 #include "PsdBlendMode.h"
 #include "PsdFixedSizeString.h"
+// windows.h（DecodeLimits 的可用内存预检）必须放在 psd_sdk 之后：
+// 它会带进一批通用宏，先引入会破坏 PsdNamespace 的命名空间开合。
+#include "DecodeLimits.h"
 
 #include <algorithm>
 #include <cmath>
@@ -33,6 +36,19 @@
 #include <limits>
 
 namespace {
+
+// #76：PSD/PSB 不再自带一份 30000 / 1 亿像素口径。尺寸统一走 DecodeLimits，
+// 内存按本路径的实际峰值估：psd_sdk 保留 planar 通道（channels × bytes/channel），
+// 合成还要一张 32 位 QImage。
+constexpr int kPsdMaxDim = DecodeLimits::kMaxDim;
+constexpr quint64 kPsdMaxPixels = DecodeLimits::kMaxPixels;
+
+int psdCompositeBytesPerPixel(unsigned bits, unsigned channels)
+{
+    const int bytesPerChannel = int(qMax(1u, bits / 8u));
+    const int ch = int(qBound(1u, channels, 8u));
+    return ch * bytesPerChannel + 4;
+}
 
 QString fromUtf16Name(const uint16_t *p)
 {
@@ -214,8 +230,15 @@ PsdDocument load(const QString &path, bool withLayerPixels)
     const unsigned bits = doc->bitsPerChannel;
     const unsigned channels = doc->channelCount;
     const bool badDims = (rawW == 0 || rawH == 0);
-    const bool tooLarge = !badDims && (rawW > 30000u || rawH > 30000u
-                                       || uint64_t(rawW) * uint64_t(rawH) > 100000000ULL);
+    const bool dimsRepresentable = rawW <= quint32(std::numeric_limits<int>::max())
+                                   && rawH <= quint32(std::numeric_limits<int>::max());
+    const QSize rawSize = (dimsRepresentable && !badDims)
+        ? QSize(int(rawW), int(rawH)) : QSize();
+    // #76：按 psd_sdk 的 planar 通道 + QImage 实际峰值做尺寸与内存双重预检。
+    const DecodeLimits::Gate gate =
+        DecodeLimits::evaluate(rawSize, psdCompositeBytesPerPixel(bits, channels));
+    const bool tooLarge = !badDims
+        && (!dimsRepresentable || gate.tooLarge || gate.shortMemory);
     if (badDims || tooLarge) {
         if (tooLarge) {
             // 超大但结构合法的 PSD/PSB（实测 69536×22230 的 4.6GB PSB 就是这一类）：
@@ -258,10 +281,18 @@ PsdDocument load(const QString &path, bool withLayerPixels)
         }
         psd::DestroyDocument(doc, &allocator);
         file.Close();
-        out.error = tooLarge
-            ? QCoreApplication::translate("PsdLoader", "PSD 画布超出预览尺寸限制（%1×%2），未尝试整图解码").arg(rawW).arg(rawH)
-            : QCoreApplication::translate("PsdLoader", "PSD 画布尺寸异常或超出限制");
-        // 尺寸字段全 0 是头部损坏；尺寸合法只是太大则是门限拒绝，不是文件坏。
+        if (badDims) {
+            out.error = QCoreApplication::translate("PsdLoader", "PSD 画布尺寸异常或超出限制");
+        } else if (gate.shortMemory) {
+            out.error = QCoreApplication::translate(
+                "PsdLoader", "PSD 画布（%1×%2）整图解码约需 %3 MB，当前可用内存不足，未整图解码")
+                .arg(rawW).arg(rawH).arg(gate.needBytes / (1024ULL * 1024ULL));
+        } else {
+            out.error = QCoreApplication::translate(
+                "PsdLoader", "PSD 画布超出预览尺寸限制（%1×%2），未尝试整图解码")
+                .arg(rawW).arg(rawH);
+        }
+        // 尺寸字段全 0 是头部损坏；尺寸合法只是太大 / 内存不够则是门限拒绝，不是文件坏。
         out.errorCategory = badDims ? LoadErrorCategory::Corrupt : LoadErrorCategory::TooLarge;
         return out;
     }
@@ -388,8 +419,14 @@ PsdDocument load(const QString &path, bool withLayerPixels)
             PsdLayer layer;
             const int64_t lw64 = int64_t(L->right) - int64_t(L->left);
             const int64_t lh64 = int64_t(L->bottom) - int64_t(L->top);
-            const bool validLayerSize = (lw64 > 0 && lh64 > 0 && lw64 <= 30000 && lh64 <= 30000
-                                         && uint64_t(lw64) * uint64_t(lh64) <= 100000000ULL);
+            const bool layerDimsOk = (lw64 > 0 && lh64 > 0
+                                      && lw64 <= int64_t(kPsdMaxDim) && lh64 <= int64_t(kPsdMaxDim)
+                                      && uint64_t(lw64) * uint64_t(lh64) <= kPsdMaxPixels);
+            // 单层像素同样会整层解码：按 8 B/px（通道平面 + QImage）做内存预检。
+            const DecodeLimits::Gate layerGate = layerDimsOk
+                ? DecodeLimits::evaluate(QSize(int(lw64), int(lh64)), 8)
+                : DecodeLimits::Gate{};
+            const bool validLayerSize = layerDimsOk && !layerGate.shortMemory;
             const int lw = validLayerSize ? int(lw64) : 0;
             const int lh = validLayerSize ? int(lh64) : 0;
             layer.bounds = QRect(int(L->left), int(L->top), lw, lh);
@@ -472,8 +509,11 @@ PsdDocument load(const QString &path, bool withLayerPixels)
 // 申请整幅 QImage，否则 69536×22230 会一次要 6GB+ 内存。
 static bool canvasWithinLimits(const QSize &size)
 {
-    return !size.isEmpty() && size.width() <= 30000 && size.height() <= 30000
-        && quint64(size.width()) * quint64(size.height()) <= 100000000ULL;
+    if (size.isEmpty()) return false;
+    // #76：统一走 DecodeLimits；bpp 按 8bit RGBA 合成（4 通道 × 1B + QImage 4B）。
+    const DecodeLimits::Gate gate =
+        DecodeLimits::evaluate(size, psdCompositeBytesPerPixel(8, 4));
+    return !gate.tooLarge && !gate.shortMemory;
 }
 
 QImage compositeFromVisible(const PsdDocument &doc, const QVector<bool> &visible)

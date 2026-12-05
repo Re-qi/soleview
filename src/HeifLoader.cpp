@@ -8,6 +8,8 @@
 #include <libheif/heif_sequences.h>
 #endif
 
+#include "DecodeLimits.h"
+
 #include <QColorSpace>
 #include <QFile>
 #include <QFileInfo>
@@ -17,6 +19,19 @@
 #include <cstring>
 
 namespace {
+
+// #76：HEIC/AVIF 门限不再单独硬编码 30000 / 1 亿像素。尺寸走 DecodeLimits，
+// 内存按实际输出口径估：8bit = libheif 3 B/px + QImage 4 B/px；
+// 高深（10/12bit）= 6 B/px + 8 B/px。
+constexpr int kHeifMaxDim = DecodeLimits::kMaxDim;
+constexpr quint64 kHeifMaxPixels = DecodeLimits::kMaxPixels;
+static_assert(kHeifMaxDim == DecodeLimits::kMaxDim, "HEIF 单边门限必须与全局一致");
+static_assert(kHeifMaxPixels == DecodeLimits::kMaxPixels, "HEIF 总像素门限必须与全局一致");
+
+int heifBytesPerPixel(bool highDepth)
+{
+    return highDepth ? 10 : 7;
+}
 
 // HEIF/AVIF 家族后缀。.heics/.avifs 是图像序列容器；.hif 是常见别名。
 // 纯字符串比较，不做 I/O——缩略图车道每格都会调用。
@@ -263,9 +278,13 @@ QImage loadHeifImage(const QString &path, QString *errorOut, bool toneMapSdr)
 
     const int handleW = heif_image_handle_get_width(handle);
     const int handleH = heif_image_handle_get_height(handle);
-    if (handleW <= 0 || handleH <= 0 || handleW > 30000 || handleH > 30000
-        || uint64_t(handleW) * uint64_t(handleH) > 100000000ULL) {
-        if (errorOut) *errorOut = QCoreApplication::translate("HeifLoader", "libheif 图像尺寸超出限制");
+    const int lumaBits = heif_image_handle_get_luma_bits_per_pixel(handle);
+    // #76：尺寸走 DecodeLimits，内存按 libheif 输出与 QImage 的实际峰值估算。
+    const DecodeLimits::Gate gate = (handleW > 0 && handleH > 0)
+        ? DecodeLimits::evaluate(QSize(handleW, handleH), heifBytesPerPixel(lumaBits > 8))
+        : DecodeLimits::Gate{};
+    if (handleW <= 0 || handleH <= 0 || gate.tooLarge || gate.shortMemory) {
+        if (errorOut) *errorOut = QCoreApplication::translate("HeifLoader", "libheif 图像尺寸或可用内存超出限制");
         heif_image_handle_release(handle);
         heif_context_free(ctx);
         return QImage();
@@ -273,7 +292,6 @@ QImage loadHeifImage(const QString &path, QString *errorOut, bool toneMapSdr)
 
     // 位深探测：8bit 走原有路径不加开销；>8bit（10/12bit）申请 16bit 平面，
     // 避免在解码层就被砍成 8bit。申请失败（旧版 libheif 不认该 chroma 等）退回 8bit。
-    const int lumaBits = heif_image_handle_get_luma_bits_per_pixel(handle);
     bool highDepth = lumaBits > 8;
 
     heif_image *img = nullptr;
@@ -302,8 +320,12 @@ QImage loadHeifImage(const QString &path, QString *errorOut, bool toneMapSdr)
     const int w = heif_image_get_width(img, heif_channel_interleaved);
     const int h = heif_image_get_height(img, heif_channel_interleaved);
     const size_t minStride = (w > 0) ? static_cast<size_t>(w) * (highDepth ? 6u : 3u) : 0u;
-    if (!data || w <= 0 || h <= 0 || w > 30000 || h > 30000
-        || uint64_t(w) * uint64_t(h) > 100000000ULL
+    // #76：解码结果落地 QImage 前再过一次尺寸/内存门限（libheif 已分配，这里是
+    // 防止再叠一张同样大的 QImage 把峰值翻倍）。
+    const DecodeLimits::Gate outGate = (w > 0 && h > 0)
+        ? DecodeLimits::evaluate(QSize(w, h), heifBytesPerPixel(highDepth))
+        : DecodeLimits::Gate{};
+    if (!data || w <= 0 || h <= 0 || outGate.tooLarge || outGate.shortMemory
         || stride < minStride) {
         if (errorOut) *errorOut = QCoreApplication::translate("HeifLoader", "libheif 图像尺寸或行距无效");
         heif_image_release(img);
@@ -416,8 +438,11 @@ bool loadHeifAnimationFrames(const QString &path, QVector<QImage> &frames,
         const uint8_t *data = heif_image_get_plane_readonly2(img, heif_channel_interleaved, &stride);
         const int w = heif_image_get_width(img, heif_channel_interleaved);
         const int h = heif_image_get_height(img, heif_channel_interleaved);
-        if (data && w > 0 && h > 0 && w <= 30000 && h <= 30000
-            && uint64_t(w) * uint64_t(h) <= 100000000ULL
+        // 序列帧统一落地 RGBA8888：按 4 B/px 过尺寸/内存门限，避免低内存机器
+        // 一帧帧把内存叠满（另有 kMaxSeqBytes 总预算兜底）。
+        const DecodeLimits::Gate frameGate = (w > 0 && h > 0)
+            ? DecodeLimits::evaluate(QSize(w, h), 4) : DecodeLimits::Gate{};
+        if (data && w > 0 && h > 0 && !frameGate.tooLarge && !frameGate.shortMemory
             && stride >= static_cast<size_t>(w) * 4u) {
             QImage qimg(w, h, QImage::Format_RGBA8888);
             if (!qimg.isNull()) {

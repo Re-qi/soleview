@@ -45,7 +45,7 @@ class PyramidEngine : public ITileSource,
     Q_OBJECT
 public:
     // 进入瓦片模式的像素下限：低于它的分块 TIFF 继续走原有整图路径，
-    // 保证普通照片/小图零回归。超门限（单边 >30000 或 >4.5 亿像素）不受此限。
+    // 保证普通照片/小图零回归。超门限（单边 >65536 或 >4.5 亿像素）不受此限。
     static constexpr quint64 kMinPixels = PyramidMath::kMinPixels;
 
     static bool isTiffPath(const QString &path);

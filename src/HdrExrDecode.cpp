@@ -44,7 +44,7 @@ void setFail(const QString &msg, LoadErrorCategory cat, QString *errOut, LoadErr
 
 bool validRasterSize(int w, int h)
 {
-    // 门限口径统一在 DecodeLimits（单边 30000 / 总量 1 亿），不在这里另立一份。
+    // 门限口径统一在 DecodeLimits（单边 65536 / 总量 4.5 亿），不在这里另立一份。
     return w > 0 && h > 0 && !DecodeLimits::exceeds(QSize(w, h));
 }
 
