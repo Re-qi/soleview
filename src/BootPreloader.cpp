@@ -88,10 +88,19 @@ bool tileOpenOwnsPath(const QString &path, const QString &suffix, const Options 
     if (!Config::instance().tileStore() || PathNormalize::isUncPath(path)) {
         return false;   // 关闭瓦片 / 网络盘：完整保留原有预解码与 #73 行为
     }
-    // TIFF 由 main.cpp/MainWindow 的后台 PyramidEngine 统一分流（分块走引擎、
-    // 条带走流式行源），全图预解码结果不会被 TIFF 显示路径消费。
+    // P2-1：TIFF 不能一律跳过。PyramidEngine 只接管「分块且达阈值」或「条带且
+    // stripTileEligible」的文件；多页 / 16bit / CMYK / 非白名单压缩等都会回落
+    // requestFull（ImageCache 会消费预解码），小图也走整图路径。这里用
+    // TileRowPump 的头/IFD 探测（libtiff 只读 TAG，不解像素）拿尺寸与资格：
+    // 仅当达到全览门限且确实会由金字塔/流式瓦片接管时才跳过整图预解码。
     if (suffix == QLatin1String("tif") || suffix == QLatin1String("tiff")) {
-        return true;
+        const TileRowPump::SourceInfo info = TileRowPump::probe(path, opt.imageIcc);
+        if (!info.valid || !RegionProvider::wantsOverview(info.size(), QSize())) {
+            return false;   // 未知/小图：保留预解码
+        }
+        // tiff-tiled 交后台 PyramidEngine 判定是否接管；多页/回退类不跳过。
+        return info.eligible
+               || (info.reason == QLatin1String("tiff-tiled") && !info.multiPage);
     }
     // 与 MainWindow 的分派门限同口径：白名单格式 + 达到全览门限才走瓦片。
     // probe 只读文件头（PNG 到首个 IDAT / JPEG 头 / BMP 头），不解像素。

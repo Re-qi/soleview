@@ -1079,7 +1079,10 @@ static int readTiffOrientationFile(const QString &path)
         if (type != kTypeShort || count != kCountOne) {
             return -1;
         }
-        return rd16(block, e + 8, le);
+        // P2-3：方向取值必须落在 TIFF 规范的 1..8；损坏标签（0/9/0xFFFF 等）
+        // 不得进入下游 m_composedOrientation，按「无方向」回落。
+        const quint16 val = rd16(block, e + 8, le);
+        return (val >= 1 && val <= 8) ? int(val) : 0;
     }
     return 0;
 }

@@ -1231,6 +1231,10 @@ if(BUILD_TESTING)
         src/RegionProvider.h
         src/TileRowPump.cpp
         src/TileRowPump.h
+        # #25 P2-1：BootPreloader 的 TIFF 跳过条件用 TileRowPump 头/IFD 探测，
+        # 测试目标同样要链上 libtiff 客户端读取层，口径与生产一致。
+        src/TiffClientIo.cpp
+        src/TiffClientIo.h
     )
     target_include_directories(soleview-imagecache-test PRIVATE src third_party/psd_sdk ${CMAKE_CURRENT_SOURCE_DIR}/shared)
     target_link_libraries(soleview-imagecache-test PRIVATE Qt6::Widgets Qt6::Concurrent Qt6::Svg Psd)
@@ -1242,6 +1246,10 @@ if(BUILD_TESTING)
     if(LIBJPEG_FOUND)
         target_link_libraries(soleview-imagecache-test PRIVATE PkgConfig::LIBJPEG)
         target_compile_definitions(soleview-imagecache-test PRIVATE HAS_LIBJPEG=1)
+    endif()
+    if(LIBTIFF_FOUND)
+        target_link_libraries(soleview-imagecache-test PRIVATE PkgConfig::LIBTIFF)
+        target_compile_definitions(soleview-imagecache-test PRIVATE HAS_LIBTIFF=1)
     endif()
     if(WIN32)
         target_link_libraries(soleview-imagecache-test PRIVATE windowscodecs gdiplus)

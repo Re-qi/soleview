@@ -132,6 +132,7 @@ struct SourceInfo
     int pngColorType = 0;      // 仅 PNG
     bool hasNonSrgbIcc = false;
     QColorSpace colorSpace;    // JPEG 的 ICC；PNG/BMP 无效
+    bool multiPage = false;    // 仅 TIFF：目录链上存在多页/基准非目录 0
     QString reason;            // eligible=false 时的短原因（调试/探针）
 
     QSize size() const { return QSize(width, height); }
