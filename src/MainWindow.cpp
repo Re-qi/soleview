@@ -4989,12 +4989,18 @@ void MainWindow::loadAsync(const QString &path, bool preempt)
     // 掉线时正好卡在这里。UNC 直接跳过瓦片分派，落普通解码车道（解码在后台线程）。
     const bool useIcc = Config::instance().imageIcc();
     TileRowPump::SourceInfo tileInfo;
-    if (!PathNormalize::isUncPath(path)) {
+    // TIFF 不进这条 PNG/JPEG/BMP 早退探测：分块/条带判定统一在后台 PyramidEngine
+    // 完成（避免在 GUI 线程重复开一次 libtiff）。
+    if (!PathNormalize::isUncPath(path) && !PyramidEngine::isTiffPath(path)) {
         tileInfo = TileRowPump::probe(path, useIcc);
     }
     const QSize factsSize = tileInfo.size();
+    // TIFF 一律交后台 PyramidEngine 探测：分块 TIFF 走瓦片引擎、条带 TIFF 再在探测
+    // 回调里按 stripTileEligible 决定是否流式建层。此处不得把 TIFF 直接送进 openTiledStore，
+    // 否则会绕过「PyramidEngine 优先」的唯一分流点，分块 TIFF 也会被误抢。
     if (!ArchiveStore::isEntryPath(path)
         && Config::instance().tileStore()
+        && tileInfo.format != TileRowPump::Format::Tiff
         && tileInfo.eligible
         && RegionProvider::wantsOverview(factsSize, previewSize)
         && !DecodeLimits::exceeds(factsSize)) {
@@ -5096,6 +5102,31 @@ void MainWindow::startPyramidProbe(const QString &path, const QSize &previewSize
         if (engine && engine->isEligible()) {
             startPyramidLoad(path, engine);
             return;
+        }
+        // M3 唯一分流点：PyramidEngine 明确不接管（非 tiled / 未达阈值）时，
+        // 无金字塔条带 TIFF 走流式瓦片建层；其余一切（含多页/16bit/CMYK/SEPARATE/
+        // OJPEG/预乘 alpha/关闭 ICC 的带 ICC 图）原样回落整图。
+        // 该 else if 与上面的 PyramidEngine 分支互斥，绝不存在第二个入口。
+        if (engine && Config::instance().tileStore()
+            && !PathNormalize::isUncPath(path)
+            && !ArchiveStore::isEntryPath(path)) {
+            const PyramidInfo &pInfo = engine->info();
+            const QSize pSize = pInfo.size();
+            const bool useIcc = Config::instance().imageIcc();
+            if (!DecodeLimits::exceeds(pSize)
+                && RegionProvider::wantsOverview(pSize, previewSize)
+                && PyramidMath::stripTileEligible(pInfo, useIcc)) {
+                TileRowPump::SourceInfo sinfo;
+                sinfo.valid = true;
+                sinfo.eligible = true;
+                sinfo.format = TileRowPump::Format::Tiff;
+                sinfo.width = pInfo.width;
+                sinfo.height = pInfo.height;
+                sinfo.requiredChannels = pInfo.samplesPerPixel == 4 ? 4 : 3;
+                openTiledStore(path, previewSize, preempt, deferFull, sinfo, useIcc,
+                               token);
+                return;
+            }
         }
         // 非分块 / 未达阈值 / 探测失败：回原有普通解码路径。
         m_cache->requestFull(path, previewSize, preempt, deferFull);

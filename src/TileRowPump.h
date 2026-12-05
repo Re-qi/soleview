@@ -25,7 +25,8 @@ enum class Format
     Unknown = 0,
     Png,
     Jpeg,
-    Bmp
+    Bmp,
+    Tiff
 };
 
 class RowPump
@@ -127,7 +128,7 @@ struct SourceInfo
     Format format = Format::Unknown;
     int width = 0;
     int height = 0;
-    int requiredChannels = 3;  // 0=PNG 动态判定；JPEG/BMP 静态 3
+    int requiredChannels = 3;  // 0=PNG 动态判定；JPEG/BMP 静态 3；TIFF 按 spp 定 3/4
     int pngColorType = 0;      // 仅 PNG
     bool hasNonSrgbIcc = false;
     QColorSpace colorSpace;    // JPEG 的 ICC；PNG/BMP 无效
@@ -179,6 +180,34 @@ public:
     int readRows(int want, uchar *dst, QString *err) override;
 
     const BmpFacts &facts() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
+};
+
+// —— M3：无金字塔条带 TIFF（libtiff + QFile 回调，逐行流式） ——
+
+// 通过 TiffIo 用 TIFFClientOpen 打开（Windows 中文/Unicode 路径安全）。
+// 只读 8bit RGB（3ch）/ 未预乘 RGBA（4ch）条带；ICC 由 colorSpace() 暴露，
+// 交由 TileBuilder 逐带转 sRGB（受 useIcc 守卫，资格已在 probe 阶段判过）。
+// 特殊旁路：compression==NONE && rowsPerStrip>=height 的单条带未压缩整图
+// （如 potw1849a 538 MiB）不做 libtiff 整条带缓冲，直接 QFile::seek+read 按带直读。
+class TiffStripRowPump : public RowPump
+{
+public:
+    explicit TiffStripRowPump(const QString &path);
+    ~TiffStripRowPump() override;
+
+    TiffStripRowPump(const TiffStripRowPump &) = delete;
+    TiffStripRowPump &operator=(const TiffStripRowPump &) = delete;
+
+    bool open(QString *err) override;
+    QSize size() const override;
+    QColorSpace colorSpace() const override;
+    int channels() const override;
+    int readRows(int want, uchar *dst, QString *err) override;
+    bool alphaSeen() const override;
 
 private:
     struct Impl;

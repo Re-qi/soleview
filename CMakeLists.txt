@@ -125,6 +125,9 @@ add_executable(soleview WIN32
     # S3a 原生分块 TIFF 瓦片引擎（Refs #60）：libtiff 客户端读取 + 独立瓦片项
     src/PyramidEngine.cpp
     src/PyramidEngine.h
+    # #25 D3-1 M3：PyramidEngine 与 TiffStripRowPump 共用的 QFile/libtiff 客户端回调
+    src/TiffClientIo.cpp
+    src/TiffClientIo.h
     src/TiledImageItem.cpp
     src/TiledImageItem.h
     src/BootPreloader.cpp
@@ -674,6 +677,40 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME tilerowpump.pure COMMAND soleview-tilerowpump-test)
     soleview_reset_integrity_label(soleview-tilerowpump-test)
+
+    # #25 D3-1 M3：条带 TIFF 流式建层 + PyramidEngine 分流资格（Small fixtures, byte-exact）。
+    add_executable(soleview-tiffstriptile-test
+        tests/unit/tiff_strip_tile_test.cpp
+        src/ITileSource.h
+        src/PyramidEngine.cpp
+        src/PyramidEngine.h
+        src/TiffClientIo.cpp
+        src/TileRowPump.cpp
+        src/RegionProvider.cpp
+        src/TileBuilder.cpp
+        src/TileStore.cpp
+        src/MemoryBudgetLedger.cpp
+        src/DecodeService.cpp
+        src/DisplayFrame.cpp
+        src/ExifParser.cpp
+        src/ToneMap.cpp)
+    target_include_directories(soleview-tiffstriptile-test PRIVATE src)
+    target_link_libraries(soleview-tiffstriptile-test PRIVATE Qt6::Gui Qt6::Concurrent Qt6::Network)
+    if(LIBPNG_FOUND)
+        target_include_directories(soleview-tiffstriptile-test PRIVATE ${LIBPNG_INCLUDE_DIRS})
+        target_compile_definitions(soleview-tiffstriptile-test PRIVATE ${SOLEVIEW_PNG_DEFS})
+        target_link_libraries(soleview-tiffstriptile-test PRIVATE ${SOLEVIEW_PNG_LIBS})
+    endif()
+    if(LIBJPEG_FOUND)
+        target_link_libraries(soleview-tiffstriptile-test PRIVATE PkgConfig::LIBJPEG)
+        target_compile_definitions(soleview-tiffstriptile-test PRIVATE HAS_LIBJPEG=1)
+    endif()
+    if(LIBTIFF_FOUND)
+        target_link_libraries(soleview-tiffstriptile-test PRIVATE PkgConfig::LIBTIFF)
+        target_compile_definitions(soleview-tiffstriptile-test PRIVATE HAS_LIBTIFF=1)
+    endif()
+    add_test(NAME tiffstriptile.pure COMMAND soleview-tiffstriptile-test)
+    soleview_reset_integrity_label(soleview-tiffstriptile-test)
 
     # #50：异步删除纯逻辑（提示文案映射 / 防重复状态机 / 延迟 env），不依赖 COM。
     add_executable(soleview-async-trash-test

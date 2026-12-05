@@ -4,6 +4,8 @@
 #include "DecodeService.h"
 #include "PerfProbe.h"
 
+#include "TiffClientIo.h"
+
 #include <QFile>
 #include <QFileInfo>
 #include <QPainter>
@@ -13,76 +15,11 @@
 #include <cstring>
 #include <limits>
 
-extern "C" {
-#include <tiffio.h>
-}
-
 namespace {
 
 qint64 areaOf(const PyramidLevel &lv)
 {
     return qint64(lv.width) * qint64(lv.height);
-}
-
-// ---- libtiff 客户端回调（QFile 句柄）------------------------------------
-
-tmsize_t fileRead(thandle_t handle, void *buf, tmsize_t size)
-{
-    auto *f = static_cast<QFile *>(handle);
-    if (!f || size <= 0) {
-        return 0;
-    }
-    const qint64 n = f->read(static_cast<char *>(buf), size);
-    return n < 0 ? 0 : tmsize_t(n);
-}
-
-tmsize_t fileWrite(thandle_t, void *, tmsize_t)
-{
-    return 0;   // 只读
-}
-
-toff_t fileSeek(thandle_t handle, toff_t off, int whence)
-{
-    auto *f = static_cast<QFile *>(handle);
-    if (!f) {
-        return toff_t(-1);
-    }
-    qint64 base = 0;
-    switch (whence) {
-    case SEEK_SET: base = 0; break;
-    case SEEK_CUR: base = f->pos(); break;
-    case SEEK_END: base = f->size(); break;
-    default: return toff_t(-1);
-    }
-    // libtiff 的 toff_t 是无符号，但 fseek 语义允许负偏移（SEEK_CUR 回退）。
-    // 负数在 toff_t 里是二进制补码，这里还原成 qint64 再和 base 相加。
-    const qint64 delta = (off > toff_t(std::numeric_limits<qint64>::max()))
-                             ? -qint64(~off) - 1
-                             : qint64(off);
-    if (!f->seek(base + delta)) {
-        return toff_t(-1);
-    }
-    return toff_t(f->pos());
-}
-
-int fileClose(thandle_t)
-{
-    return 0;   // QFile 由 engine 持有
-}
-
-toff_t fileSize(thandle_t handle)
-{
-    auto *f = static_cast<QFile *>(handle);
-    return f ? toff_t(f->size()) : toff_t(0);
-}
-
-int fileMap(thandle_t, void **, toff_t *)
-{
-    return 0;   // 不映射：整图映射会破坏「不展开整图」的承诺
-}
-
-void fileUnmap(thandle_t, void *, toff_t)
-{
 }
 
 } // namespace
@@ -137,8 +74,9 @@ bool PyramidEngine::open(const QString &path, QString *error)
     }
     m_name = QFile::encodeName(path);
     m_tif = TIFFClientOpen(m_name.constData(), "r", m_file,
-                           fileRead, fileWrite, fileSeek, fileClose,
-                           fileSize, fileMap, fileUnmap);
+                           TiffIo::fileRead, TiffIo::fileWrite, TiffIo::fileSeek,
+                           TiffIo::fileClose, TiffIo::fileSize, TiffIo::fileMap,
+                           TiffIo::fileUnmap);
     if (!m_tif) {
         *error = QStringLiteral("不是可读的 TIFF");
         return false;
@@ -230,22 +168,26 @@ bool PyramidEngine::scanDirectories()
     m_info.tiled = base.tileW > 0 && base.tileH > 0;
 
     QVector<PyramidLevel> levels;
-    for (const PyramidLevel &lv : found) {
-        if (lv.tileW <= 0 || lv.tileH <= 0) {
-            continue;   // 只用分块层：条带层无法 O(1) 取块
-        }
-        if (lv.width > base.width || lv.height > base.height) {
-            continue;
-        }
-        bool duplicate = false;
-        for (const PyramidLevel &keep : levels) {
-            if (keep.width == lv.width && keep.height == lv.height) {
-                duplicate = true;
-                break;
+    // 只在基准层本身分块时才收集分块层：条带 TIFF（含「基准条带 + 缩略分块」的畸形组合）
+    // 一律不当作分块金字塔，交给 M3 的条带流式路径或原有回退。
+    if (base.tileW > 0 && base.tileH > 0) {
+        for (const PyramidLevel &lv : found) {
+            if (lv.tileW <= 0 || lv.tileH <= 0) {
+                continue;   // 只用分块层：条带层无法 O(1) 取块
             }
-        }
-        if (!duplicate) {
-            levels.append(lv);
+            if (lv.width > base.width || lv.height > base.height) {
+                continue;
+            }
+            bool duplicate = false;
+            for (const PyramidLevel &keep : levels) {
+                if (keep.width == lv.width && keep.height == lv.height) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) {
+                levels.append(lv);
+            }
         }
     }
     std::sort(levels.begin(), levels.end(), [](const PyramidLevel &a, const PyramidLevel &b) {
@@ -260,12 +202,27 @@ bool PyramidEngine::scanDirectories()
         m_info.tileW = levels.first().tileW;
         m_info.tileH = levels.first().tileH;
         m_info.tiled = true;
+        m_info.levels = levels;
+    } else {
+        // 条带 TIFF：只保留基准层（tileW/tileH=0），让 M3 的 stripTileEligible 能看到
+        // levels.size()==1；tiled 仍为 false，PyramidEngine 的 isEligibleInfo 不会接管。
+        m_info.tiled = false;
+        m_info.levels.clear();
+        m_info.levels.append(base);
     }
-    m_info.levels = levels;
-    m_info.hasReduced = levels.size() > 1;
+    m_info.hasReduced = m_info.levels.size() > 1;
     m_info.multiPage = topLevelFullPages > 1;
+    // M3：把基准层的只读头字段回填到 PyramidInfo，供 stripTileEligible 纯函数判定。
+    m_info.bitsPerSample = base.bitsPerSample;
+    m_info.samplesPerPixel = base.samplesPerPixel;
+    m_info.compression = base.compression;
+    m_info.photometric = base.photometric;
+    m_info.planarConfig = base.planarConfig;
+    m_info.sampleFormat = base.sampleFormat;
+    m_info.extraSamples = base.extraSamples;
+    m_info.rowsPerStrip = base.rowsPerStrip;
     m_info.hasIcc = false;
-    for (const PyramidLevel &lv : levels) {
+    for (const PyramidLevel &lv : m_info.levels) {
         if (lv.hasIcc) {
             m_info.hasIcc = true;
             break;
@@ -297,6 +254,36 @@ bool PyramidEngine::readCurrentLevel(PyramidLevel *level) const
     if (TIFFGetField(m_tif, TIFFTAG_ICCPROFILE, &iccCount, &iccData)
         && iccCount > 0 && iccData) {
         level->hasIcc = true;
+    }
+    // M3：条带 TIFF 分流所需的只读头字段（分块 TIFF 也顺手填，便于诊断）。
+    uint16_t bitsPerSample = 0;
+    uint16_t samplesPerPixel = 0;
+    uint16_t compression = 0;
+    uint16_t photometric = 0;
+    uint16_t planarConfig = 1;
+    uint16_t sampleFormat = 1;
+    uint32_t rowsPerStrip = 0;
+    TIFFGetFieldDefaulted(m_tif, TIFFTAG_BITSPERSAMPLE, &bitsPerSample);
+    TIFFGetFieldDefaulted(m_tif, TIFFTAG_SAMPLESPERPIXEL, &samplesPerPixel);
+    TIFFGetFieldDefaulted(m_tif, TIFFTAG_COMPRESSION, &compression);
+    TIFFGetFieldDefaulted(m_tif, TIFFTAG_PHOTOMETRIC, &photometric);
+    TIFFGetFieldDefaulted(m_tif, TIFFTAG_PLANARCONFIG, &planarConfig);
+    TIFFGetFieldDefaulted(m_tif, TIFFTAG_SAMPLEFORMAT, &sampleFormat);
+    TIFFGetFieldDefaulted(m_tif, TIFFTAG_ROWSPERSTRIP, &rowsPerStrip);
+    level->bitsPerSample = int(bitsPerSample);
+    level->samplesPerPixel = int(samplesPerPixel);
+    level->compression = int(compression);
+    level->photometric = int(photometric);
+    level->planarConfig = int(planarConfig);
+    level->sampleFormat = int(sampleFormat);
+    level->rowsPerStrip = int(rowsPerStrip);
+    uint16_t extraCount = 0;
+    uint16_t *extraData = nullptr;
+    if (TIFFGetField(m_tif, TIFFTAG_EXTRASAMPLES, &extraCount, &extraData)
+        && extraCount > 0 && extraData) {
+        level->extraSamples = int(extraData[0]);
+    } else {
+        level->extraSamples = -1;
     }
     if (TIFFIsTiled(m_tif)) {
         uint32_t tw = 0;
