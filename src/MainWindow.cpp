@@ -4999,7 +4999,7 @@ void MainWindow::loadAsync(const QString &path, bool preempt)
         && RegionProvider::tileEligible(facts)
         && RegionProvider::wantsOverview(factsSize, previewSize)
         && !DecodeLimits::exceeds(factsSize)) {
-        openPngTiled(path, previewSize, preempt, deferFull, facts, probeToken);
+        openTiledStore(path, previewSize, preempt, deferFull, facts, probeToken);
         return;
     }
     // S3a：TIFF 的打开/目录扫描/首块试解不能压在 GUI 线程（UNC/OneDrive 会卡）。
@@ -5183,11 +5183,12 @@ bool MainWindow::tileManagedActive() const
            && dynamic_cast<TileStoreSource *>(m_pyramid.get()) != nullptr;
 }
 
-// K3 T4：PNG 大图瓦片分派入口（§6.2 双状态机）。
+// K3 T4：大图瓦片分派统一入口（§6.2 双状态机）；M1 起同时服务透明 PNG 的
+// 4 B/px RGBA 瓦片，M2/M3 的 JPEG/BMP/条带 TIFF 只换行源，不改这里。
 // token 与 path 双重校验：切图后所有迟到的 onOverview / finished 一律丢弃。
-void MainWindow::openPngTiled(const QString &path, const QSize &previewSize,
-                              bool preempt, bool deferFull,
-                              const RegionProvider::PngFacts &facts, quint64 token)
+void MainWindow::openTiledStore(const QString &path, const QSize &previewSize,
+                                bool preempt, bool deferFull,
+                                const RegionProvider::PngFacts &facts, quint64 token)
 {
     Q_UNUSED(preempt);
     Q_UNUSED(deferFull);
@@ -5214,12 +5215,13 @@ void MainWindow::openPngTiled(const QString &path, const QSize &previewSize,
     TileStore::Manifest manifest;
     QElapsedTimer tileLoadClock;
     tileLoadClock.start();
-    bool hit = TileStore::load(key, &manifest) && manifest.complete;
-    // 旧版本 RGB 瓦片缓存没有 alphaChecked：RGBA 图必须重验，绝不把不透明旧块当命中。
-    const bool staleAlphaHit = hit && facts.colorType == 6 && !manifest.alphaChecked;
-    if (staleAlphaHit) {
-        hit = false;
-    }
+    bool hit = false;
+    bool loaded = TileStore::load(key, &manifest);
+    // 命中判据统一走 TileStore::manifestReadyForHit：PNG 通道数未知（0），要求
+    // alphaChecked 且 channels∈{3,4}；旧版本 RGB 缓存没有 alphaChecked 必须重验。
+    hit = loaded && TileStore::manifestReadyForHit(manifest, /*requiredChannels=*/0);
+    const bool staleAlphaHit = loaded && !hit && manifest.complete
+                               && facts.colorType == 6 && !manifest.alphaChecked;
     const qint64 hitLoadMs = tileLoadClock.elapsed();
     const int seq = PerfProbe::currentSeq();
     if (staleAlphaHit) {
@@ -5272,9 +5274,8 @@ void MainWindow::openPngTiled(const QString &path, const QSize &previewSize,
     // 在 GUI 线程创建回投桥，保证 invokeMethod 投到 GUI 事件循环而不是 Heavy 线程。
     PngBuildBridge *bridge = pngBuildBridge();
     auto *watcher = new QFutureWatcher<bool>(this);
-    const int pngColorType = facts.colorType;
     connect(watcher, &QFutureWatcher<bool>::finished, this,
-            [this, watcher, token, path, key, seq, errPtr, cancel, pngColorType]() {
+            [this, watcher, token, path, key, seq, errPtr, cancel]() {
         watcher->deleteLater();
         if (m_closing || token != m_pyramidProbeToken || path != m_currentPath) {
             return;
@@ -5291,7 +5292,7 @@ void MainWindow::openPngTiled(const QString &path, const QSize &previewSize,
                 auto *timer = new QTimer(this);
                 auto elapsed = std::make_shared<int>(0);
                 connect(timer, &QTimer::timeout, this,
-                        [this, timer, elapsed, token, path, key, seq, pngColorType]() {
+                        [this, timer, elapsed, token, path, key, seq]() {
                     *elapsed += 300;
                     if (m_closing || token != m_pyramidProbeToken || path != m_currentPath) {
                         timer->stop();
@@ -5299,10 +5300,11 @@ void MainWindow::openPngTiled(const QString &path, const QSize &previewSize,
                         return;
                     }
                     TileStore::Manifest polled;
-                    // 与命中分支 staleAlphaHit 同口径：RGBA 旧缓存未验 alpha 不算就绪，
+                    // 与命中分支同一口径：旧 RGBA 缓存未验 alpha 不算就绪，
                     // 继续轮询，等对端重建写出 alphaChecked=true 或超时回落。
                     const bool ready = TileStore::load(key, &polled)
-                                       && TileStore::manifestReadyForHit(polled, pngColorType);
+                                       && TileStore::manifestReadyForHit(
+                                              polled, /*requiredChannels=*/0);
                     if (ready || *elapsed >= 20000) {
                         timer->stop();
                         timer->deleteLater();

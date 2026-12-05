@@ -35,16 +35,20 @@ class TileSink
 {
 public:
     virtual ~TileSink() = default;
-    // level=0 时 argb 是 width×bandRows 的 ARGB32 行带（紧密排列，无 padding）。
+    // level=0 时 argb 是 width×bandRows 的紧密行带（无 padding）；每像素
+    // bandChannels() 字节：3=RGB888，4=RGBA8888（R,G,B,A 内存序）。
     virtual void onBandReady(int level, int bandRows, const uchar *argb, int width) = 0;
     // 每交完一带查一次；true 表示立即停止解码并清理。
     virtual bool isCancelled() const = 0;
+    // 建层需要 4ch alpha 行带（源图首遍实测出现过 alpha<255）。默认 false：
+    // 不透明图仍走 3ch，零额外拷贝。
+    virtual bool wantsAlpha() const { return false; }
 };
 
 // 按 maxSize 约束读出一张全览。失败返回空图，调用方静默回退全量解码。
 // 峰值内存：一条扫描线 + 目标图。不读整图，不分配整图。
 // sink != nullptr 时，同一遍 inflate 里额外把每个源行写进 256 行行带并整带交出
-// （只多一块 width×256×4 的缓冲），用于流式建瓦片；全览输出行为不变。
+// （只多一块 width×256×channels 的缓冲），用于流式建瓦片；全览输出行为不变。
 // 取消返回空图且 errOut="cancelled"。
 // hasAlphaOut 非空时回报源 PNG 是否真的出现过 alpha<255（RGBA 头不等于有透明像素）。
 QImage readOverview(const QString &path, const QSize &maxSize,

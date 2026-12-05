@@ -105,6 +105,9 @@ add_executable(soleview WIN32
     # 大图全览降采样（#73 / #25 阶段一）
     src/RegionProvider.cpp
     src/RegionProvider.h
+    # #25 M1：统一流式行源（PNG/JPEG/BMP/TIFF 共用出口）
+    src/TileRowPump.cpp
+    src/TileRowPump.h
     # #25 阶段二 D1：磁盘瓦片金字塔存储（第一刀仅 PNG 生产者使用）
     src/TileStore.cpp
     src/TileStore.h
@@ -594,7 +597,8 @@ if(BUILD_TESTING)
     # #25 K2a：PNG 头部事实与瓦片资格（现造 PNG，验证只读头不误判）。
     add_executable(soleview-pngfacts-test
         tests/unit/png_facts_test.cpp
-        src/RegionProvider.cpp)
+        src/RegionProvider.cpp
+        src/TileRowPump.cpp)
     target_include_directories(soleview-pngfacts-test PRIVATE src)
     target_link_libraries(soleview-pngfacts-test PRIVATE Qt6::Gui Qt6::Network)
     if(LIBPNG_FOUND)
@@ -614,6 +618,7 @@ if(BUILD_TESTING)
         src/TileBuilder.cpp
         src/TileStore.cpp
         src/RegionProvider.cpp
+        src/TileRowPump.cpp
         src/MemoryBudgetLedger.cpp
         src/DecodeService.cpp)
     target_include_directories(soleview-tilebuild-test PRIVATE src)
@@ -1143,6 +1148,8 @@ if(BUILD_TESTING)
         # ImageCache 引用 RegionProvider（#73），测试目标同样要编进来
         src/RegionProvider.cpp
         src/RegionProvider.h
+        src/TileRowPump.cpp
+        src/TileRowPump.h
     )
     target_include_directories(soleview-imagecache-test PRIVATE src third_party/psd_sdk ${CMAKE_CURRENT_SOURCE_DIR}/shared)
     target_link_libraries(soleview-imagecache-test PRIVATE Qt6::Widgets Qt6::Concurrent Qt6::Svg Psd)

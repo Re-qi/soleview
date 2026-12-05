@@ -34,14 +34,16 @@ int levelCountFor(const QSize &source);
 // 纯函数（单测用）：32000×9038 → 6 层，各层最小边 9038/4519/2260/1130/565/283。
 QSize levelSize(const QSize &source, int level);
 
-// 单图落盘上限 = min(3×源文件字节, 500 MiB)（Q2 拍板）。源文件字节不可知时返回 0 = 不设限。
-qint64 perImageCapBytes(qint64 sourceBytes);
+// 单图落盘上限 = min(1 GiB, max(3×源文件字节, 4×像素))（M1 拍板 A）。
+// 4×像素是「3 B/px 全金字塔不压缩」的原始上界；高压缩源（JPEG）不再被 3× 截断。
+// 小图（源 < 8 MiB）与源文件字节不可知时返回 0 = 不设限。
+qint64 perImageCapBytes(qint64 sourceBytes, const QSize &sourceSize);
 
 // 仅供测试：把单图上限强制压到指定值（0 = 恢复按源文件计算）。不进 UI/配置。
 void setTestPerImageCapBytes(qint64 capBytes);
 
 // 仅供测试：让首遍 overview 解码确定性失败（空串恢复默认）。用于验证
-// 「首遍非取消失败的 RGBA 不得继续 strip alpha 落成不透明瓦片」。不进 UI/配置。
+// 「首遍非取消失败的 RGBA 必须安全回落整图，绝不按未验通道落盘」。不进 UI/配置。
 void setTestFirstPassError(const QString &error);
 
 // 超限截断：按数值顺序从末尾丢 L0 行目录，更新 manifest 的 l0Complete / rowsDoneL0 / bytes。
