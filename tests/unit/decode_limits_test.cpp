@@ -29,6 +29,21 @@ int main()
     CHECK(DecodeLimits::exceeds(QSize(DecodeLimits::kMaxDim, 6867)));   // 450,035,712，越界
     CHECK(DecodeLimits::exceeds(QSize(1, 1000000)));      // 极窄病态长条：单边超限，解码前拦下
 
+    // 1c. #76：统一判定 Gate——尺寸门限与 bpp 无关；内存预检只在门限内做，
+    //     不会把「超门限」的样本反向放行。
+    {
+        const DecodeLimits::Gate ok = DecodeLimits::evaluate(QSize(32000, 9038), 7);
+        CHECK(!ok.tooLarge);
+        CHECK(ok.needBytes == quint64(32000) * quint64(9038) * quint64(7));
+        const DecodeLimits::Gate over =
+            DecodeLimits::evaluate(QSize(DecodeLimits::kMaxDim, 6867), 10);
+        CHECK(over.tooLarge);
+        const DecodeLimits::Gate unknown = DecodeLimits::evaluate(QSize(), 7);
+        CHECK(!unknown.tooLarge && !unknown.shortMemory);
+        CHECK(DecodeLimits::evaluate(QSize(32768, 32768), 1).tooLarge);
+    }
+
+
     // 2. 超出 4.5 亿像素门限的样本必须被拦下（单边不超限，只靠总像素门限命中）
     CHECK(DecodeLimits::exceeds(QSize(32768, 32768)));    // 10.7 亿像素
     CHECK(DecodeLimits::exceeds(QSize(30000, 20000)));    // 6 亿像素，两边都在 kMaxDim 内

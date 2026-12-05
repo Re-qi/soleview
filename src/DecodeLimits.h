@@ -83,4 +83,30 @@ inline bool exceeds(const QSize &size)
     return quint64(size.width()) * quint64(size.height()) > kMaxPixels;
 }
 
+// 某条整图解码路径的统一前置判定：尺寸门限 + 按该路径真实每像素字节数做的
+// 可用内存预检。各 loader 不再自己硬编码 30000/1 亿像素：pass 进来的 bpp 必须是
+// 这条路径实际会分配的口径（QImage 4 B/px、libheif RGB 3/6 B/px、RAW 16bit 6 B/px…），
+// 否则「能放下」的结论是假的。
+struct Gate
+{
+    bool tooLarge = false;     // 尺寸 / 总像素超门限
+    bool shortMemory = false;  // 门限内，但当前可用物理内存放不下
+    quint64 needBytes = 0;
+    quint64 availBytes = 0;
+};
+
+inline Gate evaluate(const QSize &size, int bytesPerPixel = 4)
+{
+    Gate g;
+    if (!size.isValid() || size.width() <= 0 || size.height() <= 0) {
+        return g;
+    }
+    g.tooLarge = exceeds(size);
+    const MemoryEstimate est = estimateMemory(size, bytesPerPixel > 0 ? bytesPerPixel : 4);
+    g.needBytes = est.needBytes;
+    g.availBytes = est.availBytes;
+    g.shortMemory = !g.tooLarge && est.short_;
+    return g;
+}
+
 }   // namespace DecodeLimits
