@@ -17,6 +17,8 @@ enum class LoadErrorCategory {
     Unsupported,      // 魔数不匹配，或不在支持白名单里
     NoCompatPreview,  // PSD/PSB 专属：结构可解析，但内嵌合成预览缺失
     TooLarge,         // 尺寸超出解码门限（DecodeLimits）：没去申请内存，不是文件坏
+    ShortMemory,      // 门限内但当前可用物理内存不足：解码前就跳过，防止换页把整机冻死。
+                      // 与 TooLarge 分开：文件本身没超尺寸，也不是文件损坏，换台机器/关点程序就能开。
 };
 
 Q_DECLARE_METATYPE(LoadErrorCategory)

@@ -44,6 +44,31 @@ quint32 rd32le(const QByteArray &b, int p)
          | (quint32(uchar(b[p + 2])) << 16) | (quint32(uchar(b[p + 3])) << 24);
 }
 
+void put16be(QByteArray &b, int p, quint16 v)
+{
+    b[p] = char((v >> 8) & 0xff);
+    b[p + 1] = char(v & 0xff);
+}
+
+void put32be(QByteArray &b, int p, quint32 v)
+{
+    b[p] = char((v >> 24) & 0xff);
+    b[p + 1] = char((v >> 16) & 0xff);
+    b[p + 2] = char((v >> 8) & 0xff);
+    b[p + 3] = char(v & 0xff);
+}
+
+quint16 rd16be(const QByteArray &b, int p)
+{
+    return quint16((uchar(b[p]) << 8) | uchar(b[p + 1]));
+}
+
+quint32 rd32be(const QByteArray &b, int p)
+{
+    return (quint32(uchar(b[p])) << 24) | (quint32(uchar(b[p + 1])) << 16)
+         | (quint32(uchar(b[p + 2])) << 8) | quint32(uchar(b[p + 3]));
+}
+
 // 小端 TIFF：IFD0（方向 6、宽 100、ExifIFD 指针）+ Exif IFD（PixelX/Y=100）。
 QByteArray buildTiff()
 {
@@ -82,6 +107,41 @@ QByteArray buildTiff()
     return b;
 }
 
+// 大端 TIFF：布局与 buildTiff 相同，只把字节序换成 MM。
+QByteArray buildTiffBE()
+{
+    QByteArray b(80, char(0));
+    b[0] = 'M';
+    b[1] = 'M';
+    put16be(b, 2, 42);
+    put32be(b, 4, 8);              // IFD0 偏移
+
+    put16be(b, 8, 3);              // IFD0 条目数
+    put16be(b, 10, 0x0112);
+    put16be(b, 12, 3);
+    put32be(b, 14, 1);
+    put16be(b, 18, 6);             // Orientation = 6
+    put16be(b, 22, 0x0100);
+    put16be(b, 24, 4);
+    put32be(b, 26, 1);
+    put32be(b, 30, 100);           // ImageWidth = 100
+    put16be(b, 34, 0x8769);
+    put16be(b, 36, 4);
+    put32be(b, 38, 1);
+    put32be(b, 42, 50);            // ExifIFD → 50
+
+    put16be(b, 50, 2);             // Exif IFD 条目数
+    put16be(b, 52, 0xA002);
+    put16be(b, 54, 4);
+    put32be(b, 56, 1);
+    put32be(b, 60, 100);           // PixelXDimension
+    put16be(b, 64, 0xA003);
+    put16be(b, 66, 4);
+    put32be(b, 68, 1);
+    put32be(b, 72, 100);           // PixelYDimension
+    return b;
+}
+
 // 最小 JPEG：SOI + APP0(JFIF) + SOS 头 + 熵数据 + EOI。
 QByteArray buildJpeg()
 {
@@ -89,6 +149,50 @@ QByteArray buildJpeg()
     b.append("\xFF\xD8", 2);
     b.append("\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00", 18);
     b.append("\xFF\xDA\x00\x08\x01\x01\x00\x00\x3F\x00\x00\x00\xFF\xD9", 14);
+    return b;
+}
+
+// 追加一个带长度字段的 JPEG 段。leadingFills = 标记前 0xFF 填充字节数
+//（JPEG 允许 FF FF E1 这种写法，段起点必须把那几个 FF 也算进去）。
+void appendSegment(QByteArray &b, quint8 marker, const QByteArray &payload, int leadingFills = 1)
+{
+    for (int i = 0; i < leadingFills; ++i) b.append(char(0xFF));
+    b.append(char(marker));
+    const quint16 len = quint16(payload.size() + 2);
+    b.append(char((len >> 8) & 0xff));
+    b.append(char(len & 0xff));
+    b.append(payload);
+}
+
+const QByteArray kJfifPayload = QByteArray("JFIF\0\x01\x01\x00\x00\x01\x00\x01\x00\x00", 14);
+
+QByteArray jpegWithExif(const QByteArray &tiff, int leadingFills = 1)
+{
+    QByteArray b;
+    b.append("\xFF\xD8", 2);
+    appendSegment(b, 0xE0, kJfifPayload);
+    QByteArray exif("Exif\0\0", 6);
+    exif.append(tiff);
+    appendSegment(b, 0xE1, exif, leadingFills);
+    b.append("\xFF\xDA\x00\x08\x01\x01\x00\x00\x3F\x00\x00\x00\xFF\xD9", 14);
+    return b;
+}
+
+void appendJpegTail(QByteArray &b)
+{
+    b.append("\xFF\xDA\x00\x08\x01\x01\x00\x00\x3F\x00\x00\x00\xFF\xD9", 14);
+}
+
+// 只有 4 字节 chunk 头 + 声明长度的畸形 PNG（长度字段通常远超实际内容）。
+QByteArray brokenPng(quint32 lenField)
+{
+    QByteArray b = QByteArray::fromHex("89504e470d0a1a0a");
+    b.append(char((lenField >> 24) & 0xff));
+    b.append(char((lenField >> 16) & 0xff));
+    b.append(char((lenField >> 8) & 0xff));
+    b.append(char(lenField & 0xff));
+    b.append("IDAT", 4);
+    b.append(QByteArray(4, char(0x5A)));
     return b;
 }
 
@@ -245,6 +349,156 @@ int main()
         pj.close();
         CHECK(SaveMetadata::preserve(plainJpg, dst, QSize(8, 6), nullptr)
               == SaveMetadata::Result::Skipped);
+    }
+
+    // 6. 畸形 PNG chunk 长度：0x7FFFFFFF / 0xFFFFFFFF 都必须安全返回，不越界崩溃。
+    //    旧实现 `p + 12 + int(len)` 在 int 上溢出成负数，比较放行后被 mid() 越界读。
+    {
+        const QByteArray patched = SaveMetadata::patchTiff(buildTiff(), QSize(8, 6));
+        const QByteArray broken7 = brokenPng(0x7FFFFFFFu);
+        const QByteArray brokenF = brokenPng(0xFFFFFFFFu);
+        CHECK(SaveMetadata::tiffFromPng(broken7).isEmpty());
+        CHECK(SaveMetadata::tiffFromPng(brokenF).isEmpty());
+        CHECK(SaveMetadata::injectPng(broken7, patched) == broken7);
+        CHECK(SaveMetadata::injectPng(brokenF, patched) == brokenF);
+    }
+
+    // 7. 畸形 / 截断的 JPEG APP1：扫描失败要安全返回空，注入原样返回。
+    {
+        const QByteArray patched = SaveMetadata::patchTiff(buildTiff(), QSize(8, 6));
+        QByteArray truncated;
+        truncated.append("\xFF\xD8", 2);
+        truncated.append("\xFF\xE1\x00\x08", 4);   // 声明 8 字节，但后面只有 4 字节
+        truncated.append("Exif", 4);
+        CHECK(SaveMetadata::tiffFromJpeg(truncated).isEmpty());
+        CHECK(SaveMetadata::injectJpeg(truncated, patched) == truncated);
+    }
+
+    // 8. JPEG 多 0xFF 填充字节（FF FF FF E1 ...）：段尾不能被截断，取出的是完整 TIFF。
+    {
+        const QByteArray tiff = buildTiff();
+        const QByteArray patched = SaveMetadata::patchTiff(tiff, QSize(8, 6));
+        for (int fills : {2, 3, 5}) {
+            const QByteArray jpeg = jpegWithExif(tiff, fills);
+            // 旧实现按 start + 4 找 "Exif\0\0"，填充字节一多就认不出来；
+            // 或者认出来但段尾算短了 2 字节，取回的 TIFF 会被截断。
+            CHECK(SaveMetadata::tiffFromJpeg(jpeg) == tiff);
+            const QByteArray injected = SaveMetadata::injectJpeg(jpeg, patched);
+            CHECK(SaveMetadata::tiffFromJpeg(injected) == patched);
+        }
+    }
+
+    // 9. 大端（MM）TIFF：方向归零、宽高回写都要按大端写值。
+    {
+        const QByteArray tiff = buildTiffBE();
+        CHECK(rd16be(tiff, 18) == 6);
+        const QByteArray patched = SaveMetadata::patchTiff(tiff, QSize(48, 32));
+        CHECK(!patched.isEmpty());
+        CHECK(rd16be(patched, 18) == 1);            // Orientation
+        CHECK(rd32be(patched, 30) == 48);           // ImageWidth
+        CHECK(rd32be(patched, 60) == 48);           // PixelXDimension
+        CHECK(rd32be(patched, 72) == 32);           // PixelYDimension
+        CHECK(rd32be(patched, 42) == 50);           // ExifIFD 指针不动
+    }
+
+    // 10. 多 APP1（Exif + XMP）共存：只替换 Exif，XMP 段必须原样保留。
+    {
+        QByteArray jpeg;
+        jpeg.append("\xFF\xD8", 2);
+        appendSegment(jpeg, 0xE0, kJfifPayload);
+        QByteArray xmp("http://ns.adobe.com/xap/1.0/");
+        xmp.append(char(0));
+        xmp.append("<x:xmpmeta/>");
+        appendSegment(jpeg, 0xE1, xmp);
+        QByteArray oldExif("Exif\0\0", 6);
+        oldExif.append(buildTiff());
+        appendSegment(jpeg, 0xE1, oldExif);
+        appendJpegTail(jpeg);
+
+        const QByteArray patched = SaveMetadata::patchTiff(buildTiff(), QSize(8, 6));
+        const QByteArray injected = SaveMetadata::injectJpeg(jpeg, patched);
+        CHECK(countExifApp1(injected) == 1);          // 旧 Exif 被换成新的，不是叠两份
+        CHECK(injected.contains(xmp));                // XMP 段整段还在
+        CHECK(SaveMetadata::tiffFromJpeg(injected) == patched);
+        CHECK(injected.startsWith(QByteArray("\xFF\xD8", 2)));
+    }
+
+    // 11. IFD 指针越界 / 自环：patchTiff 既不崩溃也不能死循环。
+    {
+        // a) IFD0 偏移 = 0xFFFFFFFF：旧实现 quint32 加法回绕会把越界读放行。
+        QByteArray badIfd = buildTiff();
+        put32le(badIfd, 4, 0xFFFFFFFFu);
+        const QByteArray out1 = SaveMetadata::patchTiff(badIfd, QSize(8, 6));
+        CHECK(!out1.isEmpty());
+        CHECK(rd16le(out1, 18) == 6);                 // 没进入 IFD，原值未改
+
+        // b) ExifIFD 指针指回 IFD0 自身：靠 depth 上限终止，不能递归成环。
+        QByteArray selfLoop = buildTiff();
+        put32le(selfLoop, 42, 8);                     // 0x8769 的值 = IFD0 偏移
+        const QByteArray out2 = SaveMetadata::patchTiff(selfLoop, QSize(12, 9));
+        CHECK(!out2.isEmpty());
+        CHECK(rd16le(out2, 18) == 1);                 // 仍完成了方向归零
+        CHECK(rd32le(out2, 30) == 12);
+
+        // c) IFD0 偏移落在长度之外（80 字节文件里写 0x7FFFFFFF）
+        QByteArray hugeIfd = buildTiff();
+        put32le(hugeIfd, 4, 0x7FFFFFFFu);
+        CHECK(!SaveMetadata::patchTiff(hugeIfd, QSize(8, 6)).isEmpty());
+    }
+
+    // 12. 同路径覆盖保存（out == 源文件）：必须「先提取、后覆写、再注入」。
+    //     先 image.save 再读源的话，读到的已经是没有 EXIF 的新文件，元数据必然丢失。
+    {
+        QTemporaryDir dir;
+        CHECK(dir.isValid());
+        const QString path = dir.path() + QStringLiteral("/inplace.jpg");
+        const QByteArray sourceJpeg = jpegWithExif(buildTiff(), 1);
+        QFile f(path);
+        CHECK(f.open(QIODevice::WriteOnly));
+        f.write(sourceJpeg);
+        f.close();
+
+        CHECK(SaveMetadata::canPreserveFormats(path, path));
+        QString err;
+        const QByteArray tiff = SaveMetadata::extractTiffFromFile(path, &err);
+        CHECK(err.isEmpty());
+        CHECK(!tiff.isEmpty());
+
+        // 模拟 image.save() 覆写同一路径（写出的图不带 EXIF）。
+        QFile ow(path);
+        CHECK(ow.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        ow.write(buildJpeg());
+        ow.close();
+
+        CHECK(SaveMetadata::injectTiffToFile(tiff, path, QSize(64, 32), &err)
+              == SaveMetadata::Result::Done);
+        QFile rf(path);
+        CHECK(rf.open(QIODevice::ReadOnly));
+        const QByteArray saved = rf.readAll();
+        rf.close();
+        CHECK(SaveMetadata::tiffFromJpeg(saved) == SaveMetadata::patchTiff(buildTiff(), QSize(64, 32)));
+        const QByteArray patched = SaveMetadata::tiffFromJpeg(saved);
+        CHECK(rd16le(patched, 18) == 1);              // 方向归零
+        CHECK(rd32le(patched, 30) == 64);             // 宽高按实际保存尺寸回写
+        CHECK(rd32le(patched, 72) == 32);
+
+        // 源文件读不到时 extract 要报错（上层据此报 Failed，而不是静默跳过）。
+        QString missingErr;
+        CHECK(SaveMetadata::extractTiffFromFile(dir.path() + QStringLiteral("/nope.jpg"),
+                                                &missingErr).isEmpty());
+        CHECK(!missingErr.isEmpty());
+        CHECK(SaveMetadata::preserve(dir.path() + QStringLiteral("/nope.jpg"), path,
+                                     QSize(8, 6), &missingErr)
+              == SaveMetadata::Result::Failed);
+    }
+
+    // 13. 格式组合判定：src/dst 都必须是 jpg/jpeg/png，其余（bmp/webp/tiff）本轮不搬。
+    {
+        CHECK(SaveMetadata::canPreserveFormats(QStringLiteral("a.jpg"), QStringLiteral("b.png")));
+        CHECK(SaveMetadata::canPreserveFormats(QStringLiteral("a.JPEG"), QStringLiteral("b.PNG")));
+        CHECK(!SaveMetadata::canPreserveFormats(QStringLiteral("a.bmp"), QStringLiteral("b.jpg")));
+        CHECK(!SaveMetadata::canPreserveFormats(QStringLiteral("a.jpg"), QStringLiteral("b.webp")));
+        CHECK(!SaveMetadata::canPreserveFormats(QString(), QStringLiteral("b.jpg")));
     }
 
     if (g_failures) {

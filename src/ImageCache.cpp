@@ -1512,16 +1512,21 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
                 return;
             }
             QString heifErr;
-            const QImage decoded = loadHeifImage(path, &heifErr, hdrTonemap);
+            // #76：尺寸超限 / 内存不足由 loader 直接给类别，不再一律归 Corrupt。
+            LoadErrorCategory heifCat = LoadErrorCategory::None;
+            const QImage decoded = loadHeifImage(path, &heifErr, hdrTonemap, &heifCat);
             PerfProbe::mark(seq, "read-decode-done", "heif");
             // >8bit 的 tone map / 抖动已在 loader 内完成（它拿得到原始 16bit 平面），
             // 这里只补 ICC→sRGB，传 false 避免二次映射。
             const DisplayFrame::PrepareOptions heifOpt{imageIcc, false};
             const QImage img = DisplayFrame::prepare(path, decoded, heifOpt, seq);
-            LoadErrorCategory heifCat = LoadErrorCategory::None;
             if (decoded.isNull()) {
-                heifCat = heifDecodingAvailable() ? LoadErrorCategory::Corrupt
-                                                  : LoadErrorCategory::Unsupported;
+                // loader 已定性（TooLarge / ShortMemory / Corrupt）时保留它的结论；
+                // 只有类别为 None 的「无话可说」才按构建能力猜 Corrupt / Unsupported。
+                if (heifCat == LoadErrorCategory::None) {
+                    heifCat = heifDecodingAvailable() ? LoadErrorCategory::Corrupt
+                                                      : LoadErrorCategory::Unsupported;
+                }
                 if (heifErr.isEmpty()) {
                     heifErr = QCoreApplication::translate("ImageCache", "HEIC/AVIF 解码失败");
                 }

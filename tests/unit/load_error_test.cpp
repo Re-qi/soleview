@@ -61,6 +61,25 @@ int main()
         CHECK(probeCalls == 0);
     }
 
+    // 5) #76 ShortMemory 是独立类别：不能被兜底探针改写成 Corrupt（否则内存不足
+    //    又被说成「文件损坏」），也不该在 UNC 路径上多一次网络 I/O。
+    {
+        int probeCalls = 0;
+        CHECK(LoadError::classifyUnknown(QStringLiteral("C:/pics/x.heic"),
+                                         LoadErrorCategory::ShortMemory,
+                                         [&probeCalls]() { ++probeCalls; return LoadErrorCategory::Corrupt; })
+              == LoadErrorCategory::ShortMemory);
+        CHECK(probeCalls == 0);
+        CHECK(LoadError::classifyUnknown(QStringLiteral("//server/share/x.heic"),
+                                         LoadErrorCategory::ShortMemory,
+                                         [&probeCalls]() { ++probeCalls; return LoadErrorCategory::Corrupt; })
+              == LoadErrorCategory::ShortMemory);
+        CHECK(probeCalls == 0);
+        // 与 TooLarge / Corrupt / Unsupported 是同级的互斥取值。
+        CHECK(LoadErrorCategory::ShortMemory != LoadErrorCategory::TooLarge);
+        CHECK(LoadErrorCategory::ShortMemory != LoadErrorCategory::Corrupt);
+    }
+
     if (g_failures == 0) {
         std::printf("load-error.pure: PASS\n");
         return 0;

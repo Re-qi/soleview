@@ -21,8 +21,10 @@
 namespace {
 
 // #76：HEIC/AVIF 门限不再单独硬编码 30000 / 1 亿像素。尺寸走 DecodeLimits，
-// 内存按实际输出口径估：8bit = libheif 3 B/px + QImage 4 B/px；
-// 高深（10/12bit）= 6 B/px + 8 B/px。
+// 内存按实际输出口径估：libheif 先出 interleaved 平面（8bit = 3 B/px；
+// 10/12bit = interleaved_RRGGBB_LE 的 6 B/px），再落地一张 Format_RGB888 的
+// QImage（3 B/px）。峰值约等于两者相加，留一点余量：8bit 取 7（3+3=6）、
+// 高深取 10（6+3=9）。二次门限只按新增的 QImage 增量（3 B/px）算，不重复扣。
 constexpr int kHeifMaxDim = DecodeLimits::kMaxDim;
 constexpr quint64 kHeifMaxPixels = DecodeLimits::kMaxPixels;
 static_assert(kHeifMaxDim == DecodeLimits::kMaxDim, "HEIF 单边门限必须与全局一致");
@@ -235,8 +237,10 @@ QImage toneMapRgb16LeToRgb888(const uint8_t *data, size_t stride, int w, int h)
 
 } // namespace
 
-QImage loadHeifImage(const QString &path, QString *errorOut, bool toneMapSdr)
+QImage loadHeifImage(const QString &path, QString *errorOut, bool toneMapSdr,
+                     LoadErrorCategory *categoryOut)
 {
+    if (categoryOut) *categoryOut = LoadErrorCategory::None;
     // libheif 1.23（MSYS2 构建）按 UTF-8 解释 char* 路径：toLocal8Bit（GBK）
     // 在中文目录下必然打不开文件（实测 .heic 同样受害）。统一转 UTF-8。
     const QByteArray local = QFileInfo(path).absoluteFilePath().toUtf8();
@@ -250,6 +254,7 @@ QImage loadHeifImage(const QString &path, QString *errorOut, bool toneMapSdr)
     heif_error err = heif_context_read_from_file(ctx, local.constData(), nullptr);
     if (err.code != heif_error_Ok) {
         if (errorOut) *errorOut = QCoreApplication::translate("HeifLoader", "libheif 读取失败：%1").arg(QString::fromUtf8(err.message));
+        if (categoryOut) *categoryOut = LoadErrorCategory::Corrupt;
         heif_context_free(ctx);
         return QImage();
     }
@@ -269,9 +274,11 @@ QImage loadHeifImage(const QString &path, QString *errorOut, bool toneMapSdr)
             if (loadHeifAnimationFrames(path, seqFrames, seqDelays, errorOut) && !seqFrames.isEmpty()) {
                 return seqFrames.first();
             }
+            if (categoryOut) *categoryOut = LoadErrorCategory::Corrupt;
             return QImage();
         }
         if (errorOut) *errorOut = QCoreApplication::translate("HeifLoader", "libheif 获取主图像失败：%1").arg(QString::fromUtf8(err.message));
+        if (categoryOut) *categoryOut = LoadErrorCategory::Corrupt;
         heif_context_free(ctx);
         return QImage();
     }
@@ -283,8 +290,29 @@ QImage loadHeifImage(const QString &path, QString *errorOut, bool toneMapSdr)
     const DecodeLimits::Gate gate = (handleW > 0 && handleH > 0)
         ? DecodeLimits::evaluate(QSize(handleW, handleH), heifBytesPerPixel(lumaBits > 8))
         : DecodeLimits::Gate{};
-    if (handleW <= 0 || handleH <= 0 || gate.tooLarge || gate.shortMemory) {
-        if (errorOut) *errorOut = QCoreApplication::translate("HeifLoader", "libheif 图像尺寸或可用内存超出限制");
+    // 门限拒绝要按原因分开报：尺寸超限 = TooLarge（换工具缩图），可用内存不足 =
+    // ShortMemory（关点程序再来）。以前统一报「尺寸或可用内存超出限制」并被外层
+    // 归到 Corrupt，用户会以为文件坏了。
+    if (handleW <= 0 || handleH <= 0) {
+        if (errorOut) *errorOut = QCoreApplication::translate("HeifLoader", "libheif 图像尺寸无效");
+        if (categoryOut) *categoryOut = LoadErrorCategory::Corrupt;
+        heif_image_handle_release(handle);
+        heif_context_free(ctx);
+        return QImage();
+    }
+    if (gate.tooLarge) {
+        if (errorOut) *errorOut = QCoreApplication::translate(
+            "HeifLoader", "HEIC/AVIF 图像（%1×%2）超出可解码尺寸").arg(handleW).arg(handleH);
+        if (categoryOut) *categoryOut = LoadErrorCategory::TooLarge;
+        heif_image_handle_release(handle);
+        heif_context_free(ctx);
+        return QImage();
+    }
+    if (gate.shortMemory) {
+        if (errorOut) *errorOut = QCoreApplication::translate(
+            "HeifLoader", "HEIC/AVIF 图像（%1×%2）整图解码约需 %3 MB，当前可用内存不足，未整图解码")
+            .arg(handleW).arg(handleH).arg(gate.needBytes / (1024ULL * 1024ULL));
+        if (categoryOut) *categoryOut = LoadErrorCategory::ShortMemory;
         heif_image_handle_release(handle);
         heif_context_free(ctx);
         return QImage();
@@ -310,6 +338,7 @@ QImage loadHeifImage(const QString &path, QString *errorOut, bool toneMapSdr)
     if (err.code != heif_error_Ok || !img) {
         if (img) heif_image_release(img);
         if (errorOut) *errorOut = QCoreApplication::translate("HeifLoader", "libheif 解码失败：%1").arg(QString::fromUtf8(err.message));
+        if (categoryOut) *categoryOut = LoadErrorCategory::Corrupt;
         heif_image_handle_release(handle);
         heif_context_free(ctx);
         return QImage();
@@ -320,14 +349,37 @@ QImage loadHeifImage(const QString &path, QString *errorOut, bool toneMapSdr)
     const int w = heif_image_get_width(img, heif_channel_interleaved);
     const int h = heif_image_get_height(img, heif_channel_interleaved);
     const size_t minStride = (w > 0) ? static_cast<size_t>(w) * (highDepth ? 6u : 3u) : 0u;
-    // #76：解码结果落地 QImage 前再过一次尺寸/内存门限（libheif 已分配，这里是
-    // 防止再叠一张同样大的 QImage 把峰值翻倍）。
+    // #76：解码结果落地 QImage 前再过一次内存门限。此时 libheif 的解码缓冲已经
+    // 分配完，这里只需要按**即将新增的那张 QImage** （Format_RGB888 = 3 B/px）
+    // 做增量预检，不能再按 heifBytesPerPixel 把 libheif 那份再扣一遍——那等于同一
+    // 份预算扣两次，本来放得下的图会被误拒。
     const DecodeLimits::Gate outGate = (w > 0 && h > 0)
-        ? DecodeLimits::evaluate(QSize(w, h), heifBytesPerPixel(highDepth))
+        ? DecodeLimits::evaluate(QSize(w, h), 3)
         : DecodeLimits::Gate{};
-    if (!data || w <= 0 || h <= 0 || outGate.tooLarge || outGate.shortMemory
-        || stride < minStride) {
+    // 坏数据（平面缺失 / 行距不足）与策略拒绝要分开报：以前全写成「尺寸或行距无效」，
+    // 内存不足也被说成文件坏了。
+    if (!data || w <= 0 || h <= 0 || stride < minStride) {
         if (errorOut) *errorOut = QCoreApplication::translate("HeifLoader", "libheif 图像尺寸或行距无效");
+        if (categoryOut) *categoryOut = LoadErrorCategory::Corrupt;
+        heif_image_release(img);
+        heif_image_handle_release(handle);
+        heif_context_free(ctx);
+        return QImage();
+    }
+    if (outGate.tooLarge) {
+        if (errorOut) *errorOut = QCoreApplication::translate(
+            "HeifLoader", "HEIC/AVIF 图像（%1×%2）超出可解码尺寸").arg(w).arg(h);
+        if (categoryOut) *categoryOut = LoadErrorCategory::TooLarge;
+        heif_image_release(img);
+        heif_image_handle_release(handle);
+        heif_context_free(ctx);
+        return QImage();
+    }
+    if (outGate.shortMemory) {
+        if (errorOut) *errorOut = QCoreApplication::translate(
+            "HeifLoader", "HEIC/AVIF 图像（%1×%2）落地显示位图约需 %3 MB，当前可用内存不足")
+            .arg(w).arg(h).arg(outGate.needBytes / (1024ULL * 1024ULL));
+        if (categoryOut) *categoryOut = LoadErrorCategory::ShortMemory;
         heif_image_release(img);
         heif_image_handle_release(handle);
         heif_context_free(ctx);
@@ -470,9 +522,10 @@ bool loadHeifAnimationFrames(const QString &path, QVector<QImage> &frames,
     return !frames.isEmpty();
 }
 #else
-QImage loadHeifImage(const QString &, QString *errorOut, bool)
+QImage loadHeifImage(const QString &, QString *errorOut, bool, LoadErrorCategory *categoryOut)
 {
     if (errorOut) *errorOut = QCoreApplication::translate("HeifLoader", "当前构建未启用 libheif，无法解码 HEIC/AVIF");
+    if (categoryOut) *categoryOut = LoadErrorCategory::Unsupported;
     return QImage();
 }
 

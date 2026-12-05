@@ -35,7 +35,21 @@ QByteArray injectJpeg(const QByteArray &jpeg, const QByteArray &tiff);
 // 把 TIFF 块注入 PNG（已有 eXIf 先剔除，插在首个 IDAT 之前）。
 QByteArray injectPng(const QByteArray &png, const QByteArray &tiff);
 
-// 读 srcPath 的元数据、打补丁后写进 dstPath。srcPath 为空（剪贴板/包内条目）直接 Skipped。
+// srcPath 与 dstPath 是否都属于本轮可搬运的容器（jpg/jpeg/png → jpg/jpeg/png）。
+// 供「另存为」在 image.save() 之前先决定要不要提取源 EXIF（同路径覆盖场景）。
+bool canPreserveFormats(const QString &srcPath, const QString &dstPath);
+
+// 从磁盘源文件提取原始 TIFF 块（不打补丁）。srcPath 为空 / 后缀不支持 → 空。
+// 读失败或源文件超过 512 MB 时置 errorOut 并返回空。
+QByteArray extractTiffFromFile(const QString &srcPath, QString *errorOut = nullptr);
+
+// 把原始 TIFF 块打补丁（方向归零、宽高改成 savedSize）后注入已保存的 dstPath，
+// QSaveFile 原子写回。dstPath 后缀不支持 / 没有可写内容 → Skipped。
+Result injectTiffToFile(const QByteArray &rawTiff, const QString &dstPath,
+                        const QSize &savedSize, QString *errorOut = nullptr);
+
+// 一步版：读 srcPath 的元数据、打补丁后写进 dstPath（内部委托上面两段式接口）。
+// srcPath 为空（剪贴板/包内条目）直接 Skipped。
 Result preserve(const QString &srcPath, const QString &dstPath, const QSize &savedSize,
                 QString *errorOut = nullptr);
 

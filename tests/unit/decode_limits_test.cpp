@@ -44,6 +44,27 @@ int main()
     }
 
 
+    // 1d. bpp = 0 / 负数回退到 4 B/px（RGBA32 口径），不能算出 0 需求把内存预检废掉。
+    {
+        const DecodeLimits::Gate zero = DecodeLimits::evaluate(QSize(100, 100), 0);
+        CHECK(zero.needBytes == quint64(100) * quint64(100) * 4ULL);
+        const DecodeLimits::Gate negative = DecodeLimits::evaluate(QSize(100, 100), -7);
+        CHECK(negative.needBytes == quint64(100) * quint64(100) * 4ULL);
+    }
+
+    // 1e. 确定性触发「门限内但内存不够」：尺寸合法（16 MP < kMaxPixels），bpp 极大。
+    //     任何机器的可用物理内存都撑不住 16 MP × 10 亿字节，判定必须稳定。
+    {
+        const DecodeLimits::Gate shortMem =
+            DecodeLimits::evaluate(QSize(4096, 4096), 1000000000);
+        CHECK(!shortMem.tooLarge);
+        CHECK(shortMem.shortMemory);
+        CHECK(shortMem.needBytes > shortMem.availBytes);
+        // 同一尺寸、正常 bpp 时不能误报内存不足。
+        CHECK(!DecodeLimits::evaluate(QSize(4096, 4096), 3).shortMemory);
+    }
+
+
     // 2. 超出 4.5 亿像素门限的样本必须被拦下（单边不超限，只靠总像素门限命中）
     CHECK(DecodeLimits::exceeds(QSize(32768, 32768)));    // 10.7 亿像素
     CHECK(DecodeLimits::exceeds(QSize(30000, 20000)));    // 6 亿像素，两边都在 kMaxDim 内
