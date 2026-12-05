@@ -245,6 +245,9 @@ add_executable(soleview WIN32
     src/PrintPreviewDialog.cpp
     src/MainWindow.cpp
     src/MainWindow.h
+    # #52：另存为时把源文件 EXIF 写回新文件（方向归零、宽高改成实际尺寸）。
+    src/SaveMetadata.h
+    src/SaveMetadata.cpp
     src/UpdateChecker.cpp
     src/UpdateChecker.h
     # 360° 全景（派单 2026-11-20）：GPano 识别在主程序内（只读头部、零渲染），
@@ -881,6 +884,16 @@ if(BUILD_TESTING)
     target_link_libraries(soleview-exif-test PRIVATE Qt6::Core)
     add_test(NAME exif.pure COMMAND soleview-exif-test)
     soleview_reset_integrity_label(soleview-exif-test)
+
+    # issue #52：另存为元数据搬运纯字节单测（JPEG APP1 / PNG eXIf 注入与方向归零），
+    # 仅依赖 Qt6::Core。
+    add_executable(soleview-savemeta-test
+        tests/unit/save_metadata_test.cpp
+        src/SaveMetadata.cpp)
+    target_include_directories(soleview-savemeta-test PRIVATE src)
+    target_link_libraries(soleview-savemeta-test PRIVATE Qt6::Core)
+    add_test(NAME savemeta.pure COMMAND soleview-savemeta-test)
+    soleview_reset_integrity_label(soleview-savemeta-test)
 
     # issue #39：ZipArchive 纯字节单测（正常 store/deflate / 损坏包 / 加密 / 不支持方式）。
     add_executable(soleview-zip-test

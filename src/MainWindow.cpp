@@ -131,6 +131,7 @@
 #include "DisplayFrame.h"
 #include "RawImageLoader.h"
 #include "RotateLossless.h"
+#include "SaveMetadata.h"
 #include "SettingsDialog.h"
 #include "Theme.h"
 #include "ThumbnailBrowser.h"
@@ -13832,7 +13833,20 @@ void MainWindow::onSaveAs()
         return;
     }
     if (image.save(out)) {
-        m_toast->showMessage(tr("已保存：%1").arg(out), Chrome::Toast::Tone::Success);
+        // #52：另存为写出的是已应用旋转/裁剪的像素，EXIF 不能原样照搬——
+        // 方向归零、宽高改成实际尺寸，其余条目保留。失败不影响已保存的图片。
+        QString metaError;
+        const SaveMetadata::Result meta =
+            SaveMetadata::preserve(ArchiveStore::isEntryPath(displayedPath) ? QString() : displayedPath,
+                                   out, image.size(), &metaError);
+        if (meta == SaveMetadata::Result::Failed) {
+            m_toast->showMessage(tr("已保存，但元数据未能写入：%1").arg(metaError),
+                                 Chrome::Toast::Tone::Warning);
+        } else if (meta == SaveMetadata::Result::Done) {
+            m_toast->showMessage(tr("已保存（含元数据）：%1").arg(out), Chrome::Toast::Tone::Success);
+        } else {
+            m_toast->showMessage(tr("已保存：%1").arg(out), Chrome::Toast::Tone::Success);
+        }
     } else {
         m_toast->showMessage(tr("保存失败"), Chrome::Toast::Tone::Error);
     }
