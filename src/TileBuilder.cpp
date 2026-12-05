@@ -19,6 +19,7 @@
 #include <QMutex>
 
 #include <functional>
+#include <cstring>
 #include <utility>
 #include <vector>
 
@@ -46,11 +47,13 @@ qint64 dirBytesOf(const QString &path)
 }
 
 // manifest 完整即命中；命中时顺带刷新 lastUsed（与改造前 A9 热路径的 IO 完全一致）。
-bool tryManifestHit(const TileStore::Key &key, bool requireAlphaChecked = false)
+// requiredChannels 语义见 TileStore::manifestReadyForHit：0=PNG 动态判定，
+// 3/4=静态已知通道。
+bool tryManifestHit(const TileStore::Key &key, int requiredChannels)
 {
     TileStore::Manifest m;
-    if (!TileStore::load(key, &m) || !m.complete
-        || (requireAlphaChecked && !m.alphaChecked)) {
+    if (!TileStore::load(key, &m)
+        || !TileStore::manifestReadyForHit(m, requiredChannels)) {
         return false;
     }
     m.lastUsed = QDateTime::currentSecsSinceEpoch();
@@ -142,8 +145,8 @@ private:
     bool m_removeOnExit = false;
 };
 
-QImage bandToTile(const QRgb *band, int bandWidth, int rowsInBand, int tx, int ty,
-                  int rowOffset, int levelW, int levelH)
+QImage bandToTile(const uchar *band, int bandWidth, int rowsInBand, int tx, int ty,
+                  int rowOffset, int levelW, int levelH, int channels)
 {
     const int x0 = tx * kTile;
     const int y0 = ty * kTile;
@@ -162,18 +165,17 @@ QImage bandToTile(const QRgb *band, int bandWidth, int rowsInBand, int tx, int t
     if (hh <= 0) {
         return QImage();
     }
-    QImage img(w, hh, QImage::Format_RGB888);
+    QImage img(w, hh, channels == 4 ? QImage::Format_RGBA8888 : QImage::Format_RGB888);
     if (img.isNull()) {
         return QImage();
     }
+    // 带内像素本来就是紧密的 3ch/4ch，整行 memcpy（与逐像素写逐字节一致）。
+    const int srcStride = bandWidth * channels;
+    const int dstBytes = w * channels;
     for (int y = 0; y < hh; ++y) {
-        const QRgb *src = band + size_t(localStart + y) * size_t(bandWidth) + size_t(x0);
-        uchar *dst = img.scanLine(y);
-        for (int x = 0; x < w; ++x) {
-            dst[x * 3 + 0] = uchar(qRed(src[x]));
-            dst[x * 3 + 1] = uchar(qGreen(src[x]));
-            dst[x * 3 + 2] = uchar(qBlue(src[x]));
-        }
+        const uchar *src = band + size_t(localStart + y) * size_t(srcStride)
+                         + size_t(x0) * size_t(channels);
+        std::memcpy(img.scanLine(y), src, size_t(dstBytes));
     }
     return img;
 }
@@ -182,8 +184,9 @@ class Sink : public RegionProvider::TileSink
 {
 public:
     Sink(const TileStore::Key &key, const QSize &src, int levels,
-         const std::atomic<bool> *cancel)
+         const std::atomic<bool> *cancel, int channels)
         : m_key(key), m_src(src), m_levels(levels), m_cancel(cancel)
+        , m_channels(channels == 4 ? 4 : 3)
     {
         m_sizes.resize(m_levels);
         m_bands.resize(m_levels);
@@ -195,17 +198,20 @@ public:
             m_cols[l] = (m_sizes[l].width() + kTile - 1) / kTile;
             if (l > 0) {
                 // 降采样层自己攒满 256 行才写盘（与 L0 同块高，便于按行定位）
-                m_bands[l].resize(size_t(m_sizes[l].width()) * size_t(kTile));
+                m_bands[l].resize(size_t(m_sizes[l].width()) * size_t(kTile)
+                                  * size_t(m_channels));
             }
         }
     }
 
-    void onBandReady(int level, int bandRows, const uchar *argb, int width) override
+    // 首遍实测到 alpha<255 → 建 4ch RGBA 瓦片；否则 3ch（不透明图零膨胀）。
+    bool wantsAlpha() const override { return m_channels == 4; }
+
+    void onBandReady(int level, int bandRows, const uchar *band, int width) override
     {
         if (level != 0 || bandRows <= 0 || m_failed) {
             return;
         }
-        const QRgb *band = reinterpret_cast<const QRgb *>(argb);
         // L0：本带就是 256 行，按行偏移写一整排块。
         writeBand(0, band, width, bandRows, m_written[0]);
         m_written[0] += bandRows;
@@ -253,7 +259,7 @@ private:
         }
     }
 
-    void writeBand(int level, const QRgb *band, int bandWidth, int rowsInBand,
+    void writeBand(int level, const uchar *band, int bandWidth, int rowsInBand,
                    int rowOffset)
     {
         const int levelH = m_sizes[level].height();
@@ -280,7 +286,8 @@ private:
                 return;
             }
             const QImage tile = bandToTile(band, bandWidth, rowsInBand, tx, ty,
-                                           rowOffset, m_sizes[level].width(), levelH);
+                                           rowOffset, m_sizes[level].width(), levelH,
+                                           m_channels);
             if (tile.isNull()) {
                 return;
             }
@@ -299,7 +306,9 @@ private:
     }
 
     // L0 带 → 各降采样层：2×2 盒式平均；每层攒满 256 行写一排块。
-    void reduceFrom(const QRgb *band, int bandWidth, int rows)
+    // 3ch 路径逐字节保持原样；4ch 用「预乘平均后再反预乘」，避免透明像素的
+    // RGB 把不透明邻居染色（全透明 4 像素输出 (0,0,0,0)，不除零）。
+    void reduceFrom(const uchar *band, int bandWidth, int rows)
     {
         for (int l = 1; l < m_levels; ++l) {
             const int lw = m_sizes[l].width();
@@ -309,22 +318,49 @@ private:
             if (rowsOut <= 0) {
                 continue;
             }
-            QRgb *dst = m_bands[l].data();
+            uchar *dst = m_bands[l].data();
+            const int ch = m_channels;
             for (int y = 0; y < rowsOut; ++y) {
-                QRgb *line = dst + size_t(m_rows[l] + y) * size_t(lw);
+                uchar *line = dst + size_t(m_rows[l] + y) * size_t(lw) * size_t(ch);
                 const int sy = y * (1 << l);
+                const int sy2 = qMin(sy + 1, rows - 1);
                 for (int x = 0; x < lw; ++x) {
                     const int sx = x * (1 << l);
-                    const QRgb p00 = band[size_t(sy) * size_t(bandWidth) + size_t(sx)];
-                    const QRgb p01 = band[size_t(sy) * size_t(bandWidth)
-                                          + size_t(qMin(sx + 1, bandWidth - 1))];
-                    const QRgb p10 = band[size_t(qMin(sy + 1, rows - 1)) * size_t(bandWidth)
-                                          + size_t(sx)];
-                    const QRgb p11 = band[size_t(qMin(sy + 1, rows - 1)) * size_t(bandWidth)
-                                          + size_t(qMin(sx + 1, bandWidth - 1))];
-                    line[x] = qRgb((qRed(p00) + qRed(p01) + qRed(p10) + qRed(p11)) / 4,
-                                   (qGreen(p00) + qGreen(p01) + qGreen(p10) + qGreen(p11)) / 4,
-                                   (qBlue(p00) + qBlue(p01) + qBlue(p10) + qBlue(p11)) / 4);
+                    const int sx2 = qMin(sx + 1, bandWidth - 1);
+                    const uchar *p00 = band + (size_t(sy) * size_t(bandWidth)
+                                               + size_t(sx)) * size_t(ch);
+                    const uchar *p01 = band + (size_t(sy) * size_t(bandWidth)
+                                               + size_t(sx2)) * size_t(ch);
+                    const uchar *p10 = band + (size_t(sy2) * size_t(bandWidth)
+                                               + size_t(sx)) * size_t(ch);
+                    const uchar *p11 = band + (size_t(sy2) * size_t(bandWidth)
+                                               + size_t(sx2)) * size_t(ch);
+                    if (ch == 4) {
+                        const quint32 a00 = p00[3], a01 = p01[3];
+                        const quint32 a10 = p10[3], a11 = p11[3];
+                        const quint32 asum = a00 + a01 + a10 + a11;
+                        if (asum == 0) {
+                            line[size_t(x) * 4 + 0] = 0;
+                            line[size_t(x) * 4 + 1] = 0;
+                            line[size_t(x) * 4 + 2] = 0;
+                            line[size_t(x) * 4 + 3] = 0;
+                            continue;
+                        }
+                        const quint32 rsum = quint32(p00[0]) * a00 + quint32(p01[0]) * a01
+                                           + quint32(p10[0]) * a10 + quint32(p11[0]) * a11;
+                        const quint32 gsum = quint32(p00[1]) * a00 + quint32(p01[1]) * a01
+                                           + quint32(p10[1]) * a10 + quint32(p11[1]) * a11;
+                        const quint32 bsum = quint32(p00[2]) * a00 + quint32(p01[2]) * a01
+                                           + quint32(p10[2]) * a10 + quint32(p11[2]) * a11;
+                        line[size_t(x) * 4 + 0] = uchar((rsum + asum / 2) / asum);
+                        line[size_t(x) * 4 + 1] = uchar((gsum + asum / 2) / asum);
+                        line[size_t(x) * 4 + 2] = uchar((bsum + asum / 2) / asum);
+                        line[size_t(x) * 4 + 3] = uchar((asum + 2) / 4);
+                    } else {
+                        line[size_t(x) * 3 + 0] = uchar((p00[0] + p01[0] + p10[0] + p11[0]) / 4);
+                        line[size_t(x) * 3 + 1] = uchar((p00[1] + p01[1] + p10[1] + p11[1]) / 4);
+                        line[size_t(x) * 3 + 2] = uchar((p00[2] + p01[2] + p10[2] + p11[2]) / 4);
+                    }
                 }
             }
             m_rows[l] += rowsOut;
@@ -340,9 +376,10 @@ private:
     QSize m_src;
     int m_levels = 1;
     const std::atomic<bool> *m_cancel = nullptr;
+    int m_channels = 3;
     QVector<QSize> m_sizes;
     QVector<int> m_cols;
-    std::vector<std::vector<QRgb>> m_bands;
+    std::vector<std::vector<uchar>> m_bands;
     QVector<int> m_rows;      // 当前层已攒的未写行数
     QVector<int> m_written;   // 当前层已写出的行数
     bool m_failed = false;
@@ -373,15 +410,21 @@ QSize levelSize(const QSize &source, int level)
     return QSize((source.width() + d - 1) / d, (source.height() + d - 1) / d);
 }
 
-qint64 perImageCapBytes(qint64 sourceBytes)
+qint64 perImageCapBytes(qint64 sourceBytes, const QSize &sourceSize)
 {
-    constexpr qint64 kMaxCap = qint64(500) << 20;
+    constexpr qint64 kMaxCap = qint64(1) << 30;   // 拍板 A：硬顶 500 MiB → 1 GiB
     constexpr qint64 kMinCappedSource = qint64(8) << 20;
     // 小图不设单图上限：3×源文件太小会误截断瓦片（8 MiB 以下本来也进不了瓦片路径）。
     if (sourceBytes < kMinCappedSource) {
         return 0;
     }
-    return qMin(sourceBytes * 3, kMaxCap);
+    // 4×像素 = 「3 B/px 全金字塔不压缩」的原始上界：允许整座金字塔无压缩放下。
+    // 高压缩源（15 MB JPEG）不再被 3× 截断，未压缩源（BMP/TIFF）仍按 3×源。
+    qint64 pixelCap = 0;
+    if (sourceSize.isValid() && sourceSize.width() > 0 && sourceSize.height() > 0) {
+        pixelCap = qint64(4) * qint64(sourceSize.width()) * qint64(sourceSize.height());
+    }
+    return qMin(kMaxCap, qMax(sourceBytes * 3, pixelCap));
 }
 
 void setTestPerImageCapBytes(qint64 capBytes)
@@ -469,12 +512,15 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
         testFirstPassError = g_testFirstPassError;
     }
     if (imageCap <= 0) {
-        imageCap = perImageCapBytes(fi.size());
+        imageCap = perImageCapBytes(fi.size(), src);
     }
+
+    // PNG 动态判定（0）：首遍实测 alpha 后 channels∈{3,4}；其它源静态 3ch。
+    const int requiredChannels = facts.colorType == 6 ? 0 : 3;
 
     // ① 无锁命中快路径：manifest 完整直接跳过整个解码。
     //    绝不在命中前取锁，避免给 A9「跨进程重开 <300 ms」热路径新增锁文件 IO。
-    if (tryManifestHit(key, facts.colorType == 6)) {
+    if (tryManifestHit(key, requiredChannels)) {
         return true;
     }
 
@@ -510,7 +556,7 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
     guard.setLock(&lock);
 
     // ④ 双重检查：取锁后再查一次 manifest，避免给已经建好的图重复解码。
-    if (tryManifestHit(key, facts.colorType == 6)) {
+    if (tryManifestHit(key, requiredChannels)) {
         return true;
     }
     // 带墓碑/旧 RGBA 未验缓存先整体让位；否则旧 overview.png 会让这次重建的 rename 失败。
@@ -559,12 +605,9 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
         ovErr1 = testFirstPassError;
         alpha1 = false;
     }
-    // 透明 PNG 不能进 RGB888 瓦片层：首遍一发现 alpha<255 就回落 #73 保透明路径。
-    if (alpha1) {
-        guard.removeOnExit();
-        if (err) *err = QStringLiteral("alpha-present");
-        return false;
-    }
+    // 透明 PNG 走 4 B/px RGBA 瓦片（M1）；首遍没发现 alpha 的不透明图仍 3 B/px。
+    // 首遍一解出 alpha<255 就定下 channels=4，第二遍带 sink 保留 alpha 落盘。
+    const int channels = alpha1 ? 4 : 3;
     if (overview1.isNull() && ovErr1 == QLatin1String("cancelled")) {
         guard.removeOnExit();
         if (err) *err = QStringLiteral("cancelled");
@@ -587,7 +630,7 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
     }
 
     // 第二遍原样重建 Sink + 带 sink 的 readOverview（单遍 inflate 建层）。
-    Sink sink(key, src, levels, cancel);
+    Sink sink(key, src, levels, cancel, channels);
     QString ovErr;
     const QImage overview2 = RegionProvider::readOverview(path, QSize(2048, 2048),
                                                           &ovErr, &sink);
@@ -635,7 +678,8 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
     }
     m.complete = true;
     m.l0Complete = true;
-    m.alphaChecked = true;   // 首遍已确认 alpha 全 255；旧无此字段的 RGBA 缓存须重验
+    m.alphaChecked = true;   // 首遍已实测 alpha（true/false 都可信）
+    m.channels = channels;
     m.rowsDoneL0 = rowsL0;
     m.builtAt = QDateTime::currentSecsSinceEpoch();
     m.lastUsed = m.builtAt;

@@ -2,10 +2,11 @@
 
 // #25 阶段二 · D1：磁盘瓦片金字塔存储（第一刀只服务 PNG 生产者）。
 //
-// 设计口径见《SoleView-D3-1第一刀PNG瓦片交接-20261203.md》§1.1：
-//   - 唯一缓存根 %LOCALAPPDATA%/SoleView/SoleView/cache/tiles/v1（A6′）
+// 设计口径见《SoleView-D3-1第二刀多格式与RGBA瓦片短方案-20261205.md》§0/§7：
+//   - 唯一缓存根 %LOCALAPPDATA%/SoleView/SoleView/cache/tiles/v2（A6′）
 //   - 键 = canonicalPath + size + mtime（同名替换天然不命中旧块）
-//   - 块 = 256×256，像素口径 3 字节 RGB（第一刀只接无 alpha 的 PNG）
+//   - 块 = 256×256，像素口径 3 字节 RGB888 或 4 字节 RGBA8888（内存序 R,G,B,A）
+//   - manifest version:2 记录 channels；单块头同样带 channels（3 或 4）
 //   - 单块文件自带 magic/尺寸/crc32，篡改可检测（A10②）
 //
 // 线程契约：readTile/writeTile 只碰文件系统，可在后台车道调用；
@@ -61,6 +62,9 @@ struct Manifest
     // 建层时已确认源 PNG 无透明像素（alpha 全 255）。旧 manifest 无此字段=false，
     // RGBA 图不得命中旧 RGB 缓存，必须重验。
     bool alphaChecked = false;
+    // 瓦片像素通道数：3=RGB888（不透明图，3 B/px），4=RGBA8888（带透明像素，4 B/px）。
+    // version:1 的旧 manifest 没有该字段，读回按 3 兼容。
+    int channels = 3;
     int rowsDoneL0 = 0;          // 首建被取消时已写完的 L0 行数
     qint64 bytes = 0;
     qint64 builtAt = 0;
@@ -81,9 +85,13 @@ QString tilePath(const Key &key, int level, int tx, int ty);
 bool load(const Key &key, Manifest *out);
 bool writeManifest(const Key &key, const Manifest &m, QString *err = nullptr);
 
-// 命中判据：complete 且（非 RGBA 或已验 alpha）。busy 轮询与命中分支共用同一口径，
-// 避免把旧版本未验 alpha 的 RGBA 缓存当成就绪。
-bool manifestReadyForHit(const Manifest &m, int pngColorType);
+// 命中判据（busy 轮询与命中分支共用同一口径，避免把旧版本未验 alpha 的 RGBA
+// 缓存当成就绪）：
+//   requiredChannels == 0：源图通道数未知（PNG 由首遍实测决定），要求
+//                          complete && alphaChecked && channels ∈ {3,4}；
+//   requiredChannels == 3/4：源图通道数静态已知（JPEG/BMP/条带 TIFF），要求
+//                          complete && channels == requiredChannels。
+bool manifestReadyForHit(const Manifest &m, int requiredChannels);
 
 // A10②：给某一代打持久墓碑（原子写 .invalid）。墓碑存在时 load() 一律 miss，
 // 跨进程可见；即使随后删目录失败或建层锁占用，也不会再命中带毒 manifest。
@@ -104,8 +112,9 @@ bool touch(const Key &key);
 void protect(const Key &key);
 void unprotect(const Key &key);
 
-// 生产者接口（K2 使用）：写入一块 RGB 像素。块尺寸可小于 256（边缘裁切）。
-bool writeTile(const Key &key, int level, int tx, int ty, const QImage &rgb,
+// 生产者接口（K2 使用）：写入一块 3ch RGB888 或 4ch RGBA8888 像素。
+// 块尺寸可小于 256（边缘裁切）；其它格式按有无 alpha 归一化到上述两者。
+bool writeTile(const Key &key, int level, int tx, int ty, const QImage &tile,
                QString *err = nullptr);
 
 // 消费者接口：读一块；失败/损坏/尺寸不符返回空图并填 err。
@@ -125,7 +134,9 @@ qint64 totalBytes();              // 遍历 rootDir()，仅延迟/后台调用
 // 返回成功删除的目录数；失败只跳过，不抛异常。仅用户点「清除缓存」时调用。
 int wipeAll(int *failedDirs = nullptr);
 void pruneTo(qint64 capBytes);    // 全局 LRU（按 lastUsed），仅延迟/后台调用
-int sweepOldVersions();           // 删 tiles/* 中目录名 != "v1" 的整目录，返回删除数
+// 删 tiles/* 中目录名 != 当前根目录名（v2）的整目录，返回删除数。
+// 升级首启即回收 v1/v0；回滚到旧版本时旧版同样会把 v2 当旧版整棵删掉。
+int sweepOldVersions();
 int sweepLegacyOverview();        // 删 #74 遗留的 cache/overview 目录（启动后延迟调用）
 // 两项 sweep 只在默认真源 / setRootOverride 测试根上执行；SOLEVIEW_TILE_ROOT
 // 指向 env 根时一律跳过，避免启动清理误删 env 根的上级 overview 或兄弟目录。

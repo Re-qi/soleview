@@ -7,10 +7,13 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLockFile>
 #include <QTemporaryDir>
 
 #include <cstdio>
+#include <cstring>
 
 static int g_failures = 0;
 
@@ -102,6 +105,7 @@ int main()
         CHECK(back.levels.at(0).cols == 4);
         CHECK(back.complete);
         CHECK(back.l0Complete);
+        CHECK(back.channels == 3);   // 未显式设置 channels → 默认 3（不膨胀）
         CHECK(back.rowsDoneL0 == 800);
         CHECK(back.bytes == 1234);
     }
@@ -140,6 +144,148 @@ int main()
         const QImage bad = TileStore::readTile(m, 0, 1, 2, &tamperErr);
         CHECK(bad.isNull());
         CHECK(!tamperErr.isEmpty());
+    }
+
+    // 5b. M1：4 通道 RGBA8888 块 roundtrip 逐字节一致（含半透明/全透明），
+    //     CRC 覆盖全部 4 通道；channels=5 与 rawBytes 不符必须判坏。
+    {
+        const auto key = makeKey(QStringLiteral("D:/x/rgba.png"), 350, 35);
+        TileStore::Manifest m;
+        m.key = key;
+        m.source = QSize(320, 320);
+        m.channels = 4;
+        m.levels.append({320, 320, 2, 2});
+        CHECK(TileStore::writeManifest(key, m));
+
+        QImage tile(200, 150, QImage::Format_RGBA8888);
+        for (int y = 0; y < 150; ++y) {
+            uchar *line = tile.scanLine(y);
+            for (int x = 0; x < 200; ++x) {
+                line[x * 4 + 0] = uchar(x * 3 + y);
+                line[x * 4 + 1] = uchar(y * 5);
+                line[x * 4 + 2] = uchar(255 - x);
+                // 覆盖三种 alpha：全透明、半透明、不透明
+                line[x * 4 + 3] = (x % 3 == 0) ? 0 : (x % 3 == 1 ? 128 : 255);
+            }
+        }
+        CHECK(TileStore::writeTile(key, 0, 1, 0, tile));
+
+        QString err;
+        const QImage back = TileStore::readTile(m, 0, 1, 0, &err);
+        CHECK(!back.isNull());
+        CHECK(err.isEmpty());
+        CHECK(back.format() == QImage::Format_RGBA8888);
+        CHECK(back.size() == QSize(200, 150));
+        CHECK(back.pixelColor(0, 0).alpha() == 0);
+        CHECK(back.pixelColor(1, 0).alpha() == 128);
+        CHECK(back.pixelColor(2, 0).alpha() == 255);
+        bool bytesEqual = true;
+        for (int y = 0; y < 150 && bytesEqual; ++y) {
+            if (std::memcmp(back.constScanLine(y), tile.constScanLine(y), size_t(200) * 4) != 0) {
+                bytesEqual = false;
+            }
+        }
+        CHECK(bytesEqual);
+
+        const QString path = TileStore::tilePath(key, 0, 1, 0);
+        // CRC 必须覆盖 alpha：RGB 完全相同、只改 alpha 的两块，存储的 crc 必须不同。
+        QImage tile2 = tile;
+        for (int y = 0; y < 150; ++y) {
+            uchar *line = tile2.scanLine(y);
+            for (int x = 0; x < 200; ++x) {
+                line[x * 4 + 3] = uchar((x % 3 == 0) ? 255 : 0);   // alpha 全反过来
+            }
+        }
+        CHECK(TileStore::writeTile(key, 0, 2, 0, tile2));
+        const auto storedCrc = [](const QString &p, quint32 *out) {
+            QFile f(p);
+            if (!f.open(QIODevice::ReadOnly) || f.size() < 24) {
+                return false;
+            }
+            const QByteArray head = f.read(24);
+            const uchar *b = reinterpret_cast<const uchar *>(head.constData());
+            *out = (quint32(b[20]) << 24) | (quint32(b[21]) << 16)
+                 | (quint32(b[22]) << 8) | quint32(b[23]);
+            return true;
+        };
+        quint32 crc1 = 0;
+        quint32 crc2 = 0;
+        CHECK(storedCrc(path, &crc1));
+        CHECK(storedCrc(TileStore::tilePath(key, 0, 2, 0), &crc2));
+        CHECK(crc1 != crc2);
+        const QImage back2 = TileStore::readTile(m, 0, 2, 0, &err);
+        CHECK(!back2.isNull());
+        CHECK(back2.pixelColor(0, 0).alpha() == 255);
+        CHECK(back2.pixelColor(1, 0).alpha() == 0);
+
+        // channels=5：头偏移 4 + 5×u16 = 14。
+        {
+            QFile f(path);
+            CHECK(f.open(QIODevice::ReadWrite));
+            CHECK(f.seek(14));
+            CHECK(f.putChar(char(5)) == 1);
+        }
+        QString badChErr;
+        CHECK(TileStore::readTile(m, 0, 1, 0, &badChErr).isNull());
+        CHECK(!badChErr.isEmpty());
+
+        // rawBytes 不符（头偏移 16 起的 u32，大端）：重新写回后再改。
+        CHECK(TileStore::writeTile(key, 0, 1, 0, tile));
+        {
+            QFile f(path);
+            CHECK(f.open(QIODevice::ReadWrite));
+            CHECK(f.seek(16));
+            const char wrong[4] = {0, 0, 0, 9};
+            CHECK(f.write(wrong, 4) == 4);
+        }
+        QString badBytesErr;
+        CHECK(TileStore::readTile(m, 0, 1, 0, &badBytesErr).isNull());
+        CHECK(!badBytesErr.isEmpty());
+    }
+
+    // 5c. manifest version:2 + channels 序列化；version:1 拒绝；缺 channels 按 3。
+    {
+        const auto key = makeKey(QStringLiteral("D:/x/mv.png"), 360, 36);
+        TileStore::Manifest m;
+        m.key = key;
+        m.source = QSize(300, 300);
+        m.complete = true;
+        m.channels = 4;
+        CHECK(TileStore::writeManifest(key, m));
+
+        const QString path = TileStore::storeDir(key) + QStringLiteral("/manifest.json");
+        QFile f(path);
+        CHECK(f.open(QIODevice::ReadOnly));
+        QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
+        f.close();
+        CHECK(o.value(QStringLiteral("version")).toInt() == 2);
+        CHECK(o.value(QStringLiteral("channels")).toInt() == 4);
+
+        TileStore::Manifest back;
+        CHECK(TileStore::load(key, &back));
+        CHECK(back.channels == 4);
+
+        // 旧 version:1 manifest 必须被 load() 拒绝（根已换，也不许按新块头误读）。
+        o.insert(QStringLiteral("version"), 1);
+        {
+            QFile w(path);
+            CHECK(w.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            w.write(QJsonDocument(o).toJson(QJsonDocument::Compact));
+        }
+        TileStore::Manifest old;
+        CHECK(!TileStore::load(key, &old));
+
+        // version:2 但缺 channels → 缺省按 3 兼容。
+        o.insert(QStringLiteral("version"), 2);
+        o.remove(QStringLiteral("channels"));
+        {
+            QFile w(path);
+            CHECK(w.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            w.write(QJsonDocument(o).toJson(QJsonDocument::Compact));
+        }
+        TileStore::Manifest legacyChannels;
+        CHECK(TileStore::load(key, &legacyChannels));
+        CHECK(legacyChannels.channels == 3);
     }
 
     // 6. 目录字节统计 + 单图删除。
@@ -182,17 +328,18 @@ int main()
         CHECK(TileStore::totalBytes() < total);
     }
 
-    // 8. 旧版本目录清理：tiles/v0 与 tiles/v2 必须被删，v1 保留。
+    // 8. 旧版本目录清理：当前根 v2 必须保留，v0 与 v1 必须被删。
     {
+        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/v2"));
         const QString base = tmp.path() + QStringLiteral("/tiles");
         QDir().mkpath(base + QStringLiteral("/v0/L0"));
+        QDir().mkpath(base + QStringLiteral("/v1/L0"));
         QDir().mkpath(base + QStringLiteral("/v2/L0"));
-        QDir().mkpath(base + QStringLiteral("/v1"));
         const int removed = TileStore::sweepOldVersions();
         CHECK(removed == 2);
         CHECK(!QDir(base + QStringLiteral("/v0")).exists());
-        CHECK(!QDir(base + QStringLiteral("/v2")).exists());
-        CHECK(QDir(base + QStringLiteral("/v1")).exists());
+        CHECK(!QDir(base + QStringLiteral("/v1")).exists());
+        CHECK(QDir(base + QStringLiteral("/v2")).exists());
     }
 
     // 9. wipeAll：删掉全部 store 目录，rootDir 自身和 .locks 保留（A11）。
@@ -397,20 +544,27 @@ int main()
         CHECK(r.alphaChecked);
     }
 
-    // P2-2：命中判据统一——RGBA(colorType=6) 旧缓存未验 alpha 不算就绪；
-    // 非 RGBA 只看 complete（busy 轮询复用同一口径）。
+    // P2-2 / M1：命中判据统一——requiredChannels=0（PNG 动态）要求 complete &&
+    // alphaChecked && channels∈{3,4}；3/4 要求 complete && channels 精确匹配。
     {
         TileStore::Manifest ready;
         ready.complete = true;
-        ready.alphaChecked = false;
-        CHECK(!TileStore::manifestReadyForHit(ready, 6));   // RGBA 未验 → 未就绪
         ready.alphaChecked = true;
-        CHECK(TileStore::manifestReadyForHit(ready, 6));
+        ready.channels = 3;
+        CHECK(TileStore::manifestReadyForHit(ready, 0));
+        CHECK(TileStore::manifestReadyForHit(ready, 3));
+        CHECK(!TileStore::manifestReadyForHit(ready, 4));
         ready.alphaChecked = false;
-        CHECK(TileStore::manifestReadyForHit(ready, 2));    // RGB 不看 alphaChecked
-        CHECK(TileStore::manifestReadyForHit(ready, 0));    // 灰度同样
+        CHECK(!TileStore::manifestReadyForHit(ready, 0));   // 未验 alpha → 未就绪
+        CHECK(TileStore::manifestReadyForHit(ready, 3));    // 静态 3ch 不看 alphaChecked
+        ready.channels = 4;
+        ready.alphaChecked = true;
+        CHECK(TileStore::manifestReadyForHit(ready, 0));
+        CHECK(TileStore::manifestReadyForHit(ready, 4));
+        CHECK(!TileStore::manifestReadyForHit(ready, 3));
         ready.complete = false;
-        CHECK(!TileStore::manifestReadyForHit(ready, 2));   // 未完成一律未就绪
+        CHECK(!TileStore::manifestReadyForHit(ready, 0));   // 未完成一律未就绪
+        CHECK(!TileStore::manifestReadyForHit(ready, 4));
     }
 
     // P2-1：quarantineStore 改名成功后立即回收，不留 .stale-build-* 垃圾目录；

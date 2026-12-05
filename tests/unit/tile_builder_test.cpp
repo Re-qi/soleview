@@ -81,6 +81,22 @@ QString makeOpaqueRgbaPng(const QString &dir, const QString &name, int w, int h)
     return src.save(path, "PNG") ? path : QString();
 }
 
+// 真透明 RGBA PNG（colorType=6）：左下 1/4 全透明（alpha=0），其余不透明。
+QString makeTransparentRgbaPng(const QString &dir, const QString &name, int w, int h,
+                               int transparentTop, int transparentRight)
+{
+    QImage src(w, h, QImage::Format_ARGB32);
+    src.fill(QColor(30, 120, 200, 255));
+    for (int y = transparentTop; y < h; ++y) {
+        QRgb *line = reinterpret_cast<QRgb *>(src.scanLine(y));
+        for (int x = 0; x < qMin(transparentRight, w); ++x) {
+            line[x] = qRgba(0, 0, 0, 0);
+        }
+    }
+    const QString path = dir + QLatin1Char('/') + name;
+    return src.save(path, "PNG") ? path : QString();
+}
+
 TileStore::Key keyFor(const QString &path)
 {
     const QFileInfo fi(path);
@@ -620,16 +636,23 @@ int main(int argc, char **argv)
         TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/v1"));
     }
 
-    // K5：单图上限 min(3×源,500MB) 与超限后的 l0=0 降级（隔离根）。
+    // M1：单图上限 = min(1 GiB, max(3×源字节, 4×像素))；<8 MiB 源不设限。
     {
         struct CapReset
         {
             ~CapReset() { TileBuilder::setTestPerImageCapBytes(0); }
         } capReset;
-        CHECK(TileBuilder::perImageCapBytes(100LL << 20) == 300LL << 20);
-        CHECK(TileBuilder::perImageCapBytes(400LL << 20) == 500LL << 20);
-        CHECK(TileBuilder::perImageCapBytes(1LL << 20) == 0);   // 小图不设限
-        CHECK(TileBuilder::perImageCapBytes(0) == 0);
+        // 3×源（300 MiB）> 4×像素（48 MB）→ 按 3×源。
+        CHECK(TileBuilder::perImageCapBytes(100LL << 20, QSize(4000, 3000)) == 300LL << 20);
+        // 4×像素（384,000,000 B）> 3×源（300 MiB）→ 按 4×像素，高压缩源不被截断。
+        CHECK(TileBuilder::perImageCapBytes(100LL << 20, QSize(12000, 8000))
+              == qint64(4) * 12000 * 8000);
+        // max 超硬顶 → 收到 1 GiB。
+        CHECK(TileBuilder::perImageCapBytes(600LL << 20, QSize(20000, 12000))
+              == (1LL << 30));
+        // 小图（<8 MiB）不设限。
+        CHECK(TileBuilder::perImageCapBytes(1LL << 20, QSize(12000, 8000)) == 0);
+        CHECK(TileBuilder::perImageCapBytes(0, QSize()) == 0);
 
         QTemporaryDir capDir;
         CHECK(capDir.isValid());
@@ -783,6 +806,124 @@ int main(int argc, char **argv)
             CHECK(TileStore::load(k, &built));
             CHECK(built.complete);
             CHECK(built.alphaChecked);
+        }
+        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/v1"));
+    }
+
+    // M1-A：900×600 透明 RGBA PNG（左下 1/4 alpha=0）→ 4 B/px RGBA 瓦片。
+    {
+        QTemporaryDir alphaDir;
+        CHECK(alphaDir.isValid());
+        TileStore::setRootOverride(alphaDir.path() + QStringLiteral("/tiles/v2"));
+        const QString src = makeTransparentRgbaPng(alphaDir.path(),
+                                                   QStringLiteral("rgba-transparent.png"),
+                                                   900, 600, 300, 450);
+        CHECK(!src.isEmpty());
+        if (!src.isEmpty()) {
+            const RegionProvider::PngFacts facts = RegionProvider::probeFacts(src);
+            CHECK(facts.valid);
+            CHECK(facts.colorType == 6);
+
+            QString err;
+            CHECK(TileBuilder::build(src, nullptr, &err));
+            CHECK(err.isEmpty());
+            const TileStore::Key k = keyFor(src);
+            TileStore::Manifest m;
+            CHECK(TileStore::load(k, &m));
+            CHECK(m.complete);
+            CHECK(m.alphaChecked);
+            CHECK(m.channels == 4);          // 真透明：4 B/px，不再回落整图
+            CHECK(m.levels.size() == 2);     // 900×600 → 最小边 600 → 2 层
+
+            // L0 块 (0,2) 覆盖 y=512..599，整块在透明区。
+            const QImage t02 = TileStore::readTile(m, 0, 0, 2, &err);
+            CHECK(!t02.isNull());
+            CHECK(t02.format() == QImage::Format_RGBA8888);
+            CHECK(t02.height() == 88);
+            CHECK(t02.pixelColor(0, 0).alpha() == 0);
+            CHECK(t02.pixelColor(200, 40).alpha() == 0);
+
+            // L0 块 (0,1)：y=256..511，上 44 行不透明、其余透明。
+            const QImage t01 = TileStore::readTile(m, 0, 0, 1, &err);
+            CHECK(!t01.isNull());
+            CHECK(t01.pixelColor(0, 0) == QColor(30, 120, 200, 255));
+            CHECK(t01.pixelColor(0, 44).alpha() == 0);
+
+            // 不透明区像素准确（右上）。
+            const QImage t20 = TileStore::readTile(m, 0, 2, 0, &err);
+            CHECK(!t20.isNull());
+            CHECK(t20.format() == QImage::Format_RGBA8888);
+            CHECK(t20.pixelColor(100, 100) == QColor(30, 120, 200, 255));
+
+            // L1（450×300）：透明区 alpha=0，不透明区 alpha=255。
+            const QImage l1 = TileStore::readTile(m, 1, 0, 0, &err);
+            CHECK(!l1.isNull());
+            CHECK(l1.format() == QImage::Format_RGBA8888);
+            CHECK(l1.pixelColor(0, 0).alpha() == 255);
+            CHECK(l1.pixelColor(0, 200).alpha() == 0);
+        }
+        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/v1"));
+    }
+
+    // M1-B：同尺寸 alpha 全 255 的 RGBA PNG → 仍 3 B/px（channels=3，不膨胀）。
+    {
+        QTemporaryDir opaqueDir;
+        CHECK(opaqueDir.isValid());
+        TileStore::setRootOverride(opaqueDir.path() + QStringLiteral("/tiles/v2"));
+        const QString src = makeOpaqueRgbaPng(opaqueDir.path(),
+                                              QStringLiteral("rgba-opaque.png"), 900, 600);
+        CHECK(!src.isEmpty());
+        if (!src.isEmpty()) {
+            const RegionProvider::PngFacts facts = RegionProvider::probeFacts(src);
+            CHECK(facts.colorType == 6);
+            QString err;
+            CHECK(TileBuilder::build(src, nullptr, &err));
+            CHECK(err.isEmpty());
+            const TileStore::Key k = keyFor(src);
+            TileStore::Manifest m;
+            CHECK(TileStore::load(k, &m));
+            CHECK(m.complete);
+            CHECK(m.alphaChecked);
+            CHECK(m.channels == 3);
+            const QImage t00 = TileStore::readTile(m, 0, 0, 0, &err);
+            CHECK(!t00.isNull());
+            CHECK(t00.format() == QImage::Format_RGB888);
+            CHECK(t00.pixelColor(10, 10) == QColor(180, 40, 30));
+        }
+        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/v1"));
+    }
+
+    // M1-C：奇数高度透明 PNG（600×513，下 213 行全透明）→ 每层尾块写出且 alpha=0。
+    {
+        QTemporaryDir oddAlphaDir;
+        CHECK(oddAlphaDir.isValid());
+        TileStore::setRootOverride(oddAlphaDir.path() + QStringLiteral("/tiles/v2"));
+        const QString src = makeTransparentRgbaPng(oddAlphaDir.path(),
+                                                   QStringLiteral("rgba-odd.png"),
+                                                   600, 513, 300, 600);
+        CHECK(!src.isEmpty());
+        if (!src.isEmpty()) {
+            QString err;
+            CHECK(TileBuilder::build(src, nullptr, &err));
+            CHECK(err.isEmpty());
+            const TileStore::Key k = keyFor(src);
+            TileStore::Manifest m;
+            CHECK(TileStore::load(k, &m));
+            CHECK(m.complete);
+            CHECK(m.l0Complete);
+            CHECK(m.channels == 4);
+            CHECK(m.rowsDoneL0 == 513);
+            // L0 尾块 y=512 单行全透明。
+            const QImage l0tail = TileStore::readTile(m, 0, 0, 2, &err);
+            CHECK(!l0tail.isNull());
+            CHECK(l0tail.height() == 1);
+            CHECK(l0tail.format() == QImage::Format_RGBA8888);
+            CHECK(l0tail.pixelColor(0, 0).alpha() == 0);
+            // L1（300×257）尾块 y=256 单行全透明。
+            const QImage l1tail = TileStore::readTile(m, 1, 0, 1, &err);
+            CHECK(!l1tail.isNull());
+            CHECK(l1tail.height() == 1);
+            CHECK(l1tail.pixelColor(0, 0).alpha() == 0);
         }
         TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/v1"));
     }

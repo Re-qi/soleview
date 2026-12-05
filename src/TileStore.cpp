@@ -176,7 +176,7 @@ QString rootDir()
     if (base.isEmpty()) {
         base = QDir::tempPath() + QStringLiteral("/SoleView-cache");
     }
-    return base + QStringLiteral("/tiles/v1");
+    return base + QStringLiteral("/tiles/v2");
 }
 
 void setRootOverride(const QString &dir)
@@ -220,11 +220,19 @@ bool hasInvalidMarker(const Key &key)
     return key.valid() && QFile::exists(invalidMarkerPath(key));
 }
 
-bool manifestReadyForHit(const Manifest &m, int pngColorType)
+bool manifestReadyForHit(const Manifest &m, int requiredChannels)
 {
-    // RGBA（PNG colorType=6）必须已验 alpha：旧版本缓存没有 alphaChecked 字段，
-    // 不能当成就绪命中，否则会把不透明旧块装到透明图上。
-    return m.complete && !(pngColorType == 6 && !m.alphaChecked);
+    if (!m.complete) {
+        return false;
+    }
+    if (requiredChannels == 3 || requiredChannels == 4) {
+        // 通道数静态已知（JPEG/BMP/条带 TIFF）：必须与 manifest 完全一致，
+        // 否则 3ch 缓存会被装到透明图上（或反之）。
+        return m.channels == requiredChannels;
+    }
+    // PNG 动态判定：首遍实测过 alpha 且通道数合法才算就绪；旧版本缓存没有
+    // alphaChecked 字段，不能当成就绪命中，否则会把不透明旧块装到透明图上。
+    return m.alphaChecked && (m.channels == 3 || m.channels == 4);
 }
 
 bool markInvalid(const Key &key, qint64 expectedBuiltAt, QString *err)
@@ -297,6 +305,11 @@ bool load(const Key &key, Manifest *out)
         return false;
     }
     const QJsonObject o = doc.object();
+    // 存储格式代次：只有 version:2 的根（tiles/v2）才认。旧 v1 目录虽然根已换，
+    // 但如果被手工搬进来或 env 根混用，也绝不能按新块头去读。
+    if (o.value(QStringLiteral("version")).toInt(-1) != 2) {
+        return false;
+    }
     Manifest m;
     m.key = key;
     const QJsonObject src = o.value(QStringLiteral("source")).toObject();
@@ -309,6 +322,11 @@ bool load(const Key &key, Manifest *out)
     m.complete = o.value(QStringLiteral("complete")).toBool();
     m.l0Complete = o.value(QStringLiteral("l0Complete")).toBool();
     m.alphaChecked = o.value(QStringLiteral("alphaChecked")).toBool();
+    // 缺 channels 一律按 3 兼容（旧字段/第三方工具写的 manifest 不会炸）。
+    m.channels = o.value(QStringLiteral("channels")).toInt(3);
+    if (m.channels != 3 && m.channels != 4) {
+        m.channels = 3;
+    }
     m.rowsDoneL0 = o.value(QStringLiteral("rowsDoneL0")).toInt();
     m.bytes = qint64(o.value(QStringLiteral("bytes")).toDouble());
     m.builtAt = qint64(o.value(QStringLiteral("builtAt")).toDouble());
@@ -337,12 +355,13 @@ bool writeManifest(const Key &key, const Manifest &m, QString *err)
         levels.append(levelToJson(l));
     }
     QJsonObject o;
-    o.insert(QStringLiteral("version"), 1);
+    o.insert(QStringLiteral("version"), 2);
     o.insert(QStringLiteral("source"), src);
     o.insert(QStringLiteral("levels"), levels);
     o.insert(QStringLiteral("complete"), m.complete);
     o.insert(QStringLiteral("l0Complete"), m.l0Complete);
     o.insert(QStringLiteral("alphaChecked"), m.alphaChecked);
+    o.insert(QStringLiteral("channels"), m.channels == 4 ? 4 : 3);
     o.insert(QStringLiteral("rowsDoneL0"), m.rowsDoneL0);
     o.insert(QStringLiteral("bytes"), double(m.bytes));
     o.insert(QStringLiteral("builtAt"), double(m.builtAt > 0 ? m.builtAt
@@ -402,33 +421,39 @@ void unprotect(const Key &key)
     }
 }
 
-bool writeTile(const Key &key, int level, int tx, int ty, const QImage &rgb,
+bool writeTile(const Key &key, int level, int tx, int ty, const QImage &tile,
                QString *err)
 {
-    if (!key.valid() || rgb.isNull() || level < 0 || level >= kMaxLevels) {
+    if (!key.valid() || tile.isNull() || level < 0 || level >= kMaxLevels) {
         if (err) {
             *err = QStringLiteral("无效的瓦片参数");
         }
         return false;
     }
-    const QImage src = (rgb.format() == QImage::Format_RGB888)
-                           ? rgb
-                           : rgb.convertToFormat(QImage::Format_RGB888);
+    // 只有两种落盘口径：3ch RGB888（不透明图，3 B/px）与 4ch RGBA8888
+    // （带 alpha 的图，4 B/px，内存序 R,G,B,A）。其它格式按有无 alpha 归一化。
+    QImage src = tile;
+    if (src.format() != QImage::Format_RGB888 && src.format() != QImage::Format_RGBA8888) {
+        src = src.convertToFormat(src.hasAlphaChannel() ? QImage::Format_RGBA8888
+                                                        : QImage::Format_RGB888);
+    }
     if (src.isNull()) {
         if (err) {
             *err = QStringLiteral("像素格式转换失败");
         }
         return false;
     }
-    // 头 + 3 字节/像素紧凑装载：QImage 每行有 4 字节对齐填充，必须逐行拷。
+    const int channels = (src.format() == QImage::Format_RGBA8888) ? 4 : 3;
+    // 头 + 通道紧凑装载：QImage 每行有 4 字节对齐填充，必须逐行拷。
     const int w = src.width();
     const int h = src.height();
-    const int rowBytes = w * 3;
+    const int rowBytes = w * channels;
     QByteArray raw(rowBytes * h, Qt::Uninitialized);
     for (int y = 0; y < h; ++y) {
         std::memcpy(raw.data() + qsizetype(y) * rowBytes, src.constScanLine(y),
                     size_t(rowBytes));
     }
+    // CRC 覆盖解压后的全部 rawBytes（3ch 或 4ch 全量，不只 RGB 三通道）。
     const quint32 crc = crc32Of(reinterpret_cast<const uchar *>(raw.constData()),
                                 raw.size());
 
@@ -439,7 +464,7 @@ bool writeTile(const Key &key, int level, int tx, int ty, const QImage &rgb,
         ds.writeRawData(kMagic, 4);
         ds << quint16(level) << quint16(tx) << quint16(ty)
            << quint16(w) << quint16(h);
-        ds << quint8(3) << quint8(1);           // channels=RGB, codec=deflate
+        ds << quint8(channels) << quint8(1);    // codec=deflate
         ds << quint32(raw.size()) << quint32(crc);
     }
     payload.append(qCompress(raw, 1));   // 1 级：4500 块时 3 级 deflate 是建层主耗时
@@ -502,8 +527,16 @@ QImage readTile(const Manifest &m, int level, int tx, int ty, QString *err)
     quint8 channels = 0, codec = 0;
     quint32 rawBytes = 0, crc = 0;
     ds >> lv >> hx >> hy >> w >> h >> channels >> codec >> rawBytes >> crc;
+    // 通道只认 3/4；rawBytes 必须与 w×h×channels 严格相等，否则按坏块处理。
     if (lv != quint16(level) || hx != quint16(tx) || hy != quint16(ty)
-        || channels != 3 || codec != 1 || w == 0 || h == 0) {
+        || (channels != 3 && channels != 4) || codec != 1 || w == 0 || h == 0) {
+        if (err) {
+            *err = QStringLiteral("瓦片头信息不符");
+        }
+        return QImage();
+    }
+    const qint64 expectBytes = qint64(w) * qint64(h) * qint64(channels);
+    if (qint64(rawBytes) != expectBytes) {
         if (err) {
             *err = QStringLiteral("瓦片头信息不符");
         }
@@ -523,14 +556,15 @@ QImage readTile(const Manifest &m, int level, int tx, int ty, QString *err)
         }
         return QImage();
     }
-    QImage img(int(w), int(h), QImage::Format_RGB888);
+    QImage img(int(w), int(h), channels == 4 ? QImage::Format_RGBA8888
+                                             : QImage::Format_RGB888);
     if (img.isNull()) {
         if (err) {
             *err = QStringLiteral("像素缓冲分配失败");
         }
         return QImage();
     }
-    const int rowBytes = int(w) * 3;
+    const int rowBytes = int(w) * int(channels);
     for (int y = 0; y < int(h); ++y) {
         std::memcpy(img.scanLine(y), raw.constData() + qsizetype(y) * rowBytes,
                     size_t(rowBytes));
@@ -779,10 +813,13 @@ int sweepOldVersions()
     const QDir root(rootDir());
     const QString parentPath = QFileInfo(root.absolutePath()).absolutePath();
     const QDir parent(parentPath);
+    // 只保留当前根目录名（默认 v2）：升级首启回收 v1/v0；回滚到旧版本时
+    // 旧版同样只留自己的 v1，把 v2 整棵删掉，用户看到的是「缓存重建」。
+    const QString keepName = QFileInfo(rootDir()).fileName();
     int removed = 0;
     const QFileInfoList subs = parent.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
     for (const QFileInfo &fi : subs) {
-        if (fi.fileName() == QLatin1String("v1")) {
+        if (fi.fileName() == keepName) {
             continue;
         }
         if (QDir(fi.absoluteFilePath()).removeRecursively()) {

@@ -1,15 +1,13 @@
 #include "RegionProvider.h"
 
+#include "TileRowPump.h"
+
 #include <QFile>
 #include <QFileInfo>
 
 #include <cstring>
 
 #include <vector>
-
-#ifdef HAS_LIBPNG
-#include <png.h>
-#endif
 
 namespace {
 
@@ -44,31 +42,6 @@ QSize clampTarget(const QSize &src, const QSize &maxSize)
 
 #ifdef HAS_LIBPNG
 
-// QFile 读回调：绕开 fopen，中文路径在 Windows 上不会失配。
-struct PngIo
-{
-    QFile *file = nullptr;
-};
-
-void pngReadCallback(png_structp png, png_bytep out, png_size_t bytes)
-{
-    auto *io = static_cast<PngIo *>(png_get_io_ptr(png));
-    if (!io || !io->file) {
-        png_error(png, "no io");
-        return;
-    }
-    if (io->file->read(reinterpret_cast<char *>(out), qint64(bytes)) != qint64(bytes)) {
-        png_error(png, "read short");
-    }
-}
-
-void pngErrorCallback(png_structp png, png_const_charp msg)
-{
-    Q_UNUSED(msg);
-    // 走 libpng 的 longjmp 出口，让 readOverview 统一清理
-    png_longjmp(png, 1);
-}
-
 QImage readPngOverview(const QString &path, const QSize &maxSize,
                        QString *errOut, RegionProvider::TileSink *sink,
                        bool *hasAlphaOut)
@@ -76,141 +49,57 @@ QImage readPngOverview(const QString &path, const QSize &maxSize,
     if (hasAlphaOut) {
         *hasAlphaOut = false;
     }
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly)) {
-        if (errOut) *errOut = QStringLiteral("open failed");
+    // sink 路径按 wantsAlpha 决定是否保留 alpha（透明 PNG 建 4ch RGBA 瓦片）；
+    // 无 sink 的全览永远保留 alpha（首屏 / 垫底帧）。
+    TileRowPump::PngRowPump pump(path, sink ? sink->wantsAlpha() : true);
+    QString openErr;
+    if (!pump.open(&openErr)) {
+        if (errOut) *errOut = openErr;
         return QImage();
     }
-
-    png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr,
-                                             pngErrorCallback, nullptr);
-    if (!png) {
-        if (errOut) *errOut = QStringLiteral("png_create_read_struct failed");
-        return QImage();
-    }
-    png_infop info = png_create_info_struct(png);
-    if (!info) {
-        png_destroy_read_struct(&png, nullptr, nullptr);
-        if (errOut) *errOut = QStringLiteral("png_create_info_struct failed");
-        return QImage();
-    }
-
-    PngIo io;
-    io.file = &file;
-    // setjmp 必须在这里，且之后的任何 libpng 调用都可能跳回此处
-    if (setjmp(png_jmpbuf(png))) {
-        png_destroy_read_struct(&png, &info, nullptr);
-        if (errOut) *errOut = QStringLiteral("libpng error");
-        return QImage();
-    }
-
-    png_set_read_fn(png, &io, pngReadCallback);
-    png_read_info(png, info);
-
-    const png_uint_32 width = png_get_image_width(png, info);
-    const png_uint_32 height = png_get_image_height(png, info);
-    if (width == 0 || height == 0) {
-        png_destroy_read_struct(&png, &info, nullptr);
-        if (errOut) *errOut = QStringLiteral("empty image");
-        return QImage();
-    }
-
-    // 交错图要按 pass 读完才会得到完整像素，采样很容易错位；
-    // 这类图直接交回全量路径（交错的大 PNG 极少）。
-    if (png_get_interlace_type(png, info) != PNG_INTERLACE_NONE) {
-        png_destroy_read_struct(&png, &info, nullptr);
-        if (errOut) *errOut = QStringLiteral("interlaced not supported");
-        return QImage();
-    }
-
-    const int colorType = png_get_color_type(png, info);
-    const int bitDepth = png_get_bit_depth(png, info);
-
-    // 带 alpha 的图（含 tRNS）：供 #73 首屏的全览必须保留透明通道；
-    // 瓦片 sink 仍只消费 RGB，探测首遍只读 alpha 不写盘。
-    const bool hasAlpha = (colorType & PNG_COLOR_MASK_ALPHA) != 0
-                          || png_get_valid(png, info, PNG_INFO_tRNS) != 0;
-    const bool keepAlphaOutput = hasAlpha && !sink;
-
-    if (bitDepth == 16) {
-        png_set_strip_16(png);   // 全览只要 8 位
-    }
-    if (colorType == PNG_COLOR_TYPE_PALETTE) {
-        png_set_palette_to_rgb(png);
-    }
-    if (colorType == PNG_COLOR_TYPE_GRAY && bitDepth < 8) {
-        png_set_expand_gray_1_2_4_to_8(png);
-    }
-    if (colorType == PNG_COLOR_TYPE_GRAY || colorType == PNG_COLOR_TYPE_GRAY_ALPHA) {
-        png_set_gray_to_rgb(png);
-    }
-    // 探测首遍与 #73 全览都保留 alpha；只有瓦片 sink 仍 strip（瓦片层只收 RGB）。
-    if (hasAlpha && !hasAlphaOut && sink) {
-        png_set_strip_alpha(png);
-    }
-    png_read_update_info(png, info);
-
-    const int channels = png_get_channels(png, info);
-    if (channels < 1 || channels > 4) {
-        png_destroy_read_struct(&png, &info, nullptr);
-        if (errOut) *errOut = QStringLiteral("unsupported channels");
-        return QImage();
-    }
-    const png_size_t rowBytes = png_get_rowbytes(png, info);
-    if (rowBytes < png_size_t(width) * png_size_t(channels)) {
-        png_destroy_read_struct(&png, &info, nullptr);
-        if (errOut) *errOut = QStringLiteral("rowbytes too small");
-        return QImage();
-    }
-
-    const QSize target = clampTarget(QSize(int(width), int(height)), maxSize);
+    const QSize src = pump.size();
+    const int width = src.width();
+    const int height = src.height();
+    const int channels = pump.channels();
+    const QSize target = clampTarget(src, maxSize);
+    const bool keepAlphaOutput = !sink && channels == 4;
     QImage out(target, keepAlphaOutput ? QImage::Format_ARGB32 : QImage::Format_RGB32);
     if (out.isNull()) {
-        png_destroy_read_struct(&png, &info, nullptr);
         if (errOut) *errOut = QStringLiteral("alloc failed");
         return QImage();
     }
 
-    std::vector<uchar> row(static_cast<size_t>(rowBytes));
-    // #25 K2b：流式建层用的 ARGB 行带（仅 sink 非空时分配）。
-    std::vector<QRgb> band;
+    std::vector<uchar> row(size_t(width) * size_t(channels));
+    // #25 K2b：流式建层用的行带（仅 sink 非空时分配），每像素 channels 字节。
+    std::vector<uchar> band;
     int bandRows = 0;
     if (sink) {
-        band.resize(size_t(width) * size_t(256));
+        band.resize(size_t(width) * size_t(TileRowPump::kBandRows) * size_t(channels));
     }
     auto flushBand = [&](int rows) -> bool {
         if (!sink || rows <= 0) {
             return true;
         }
-        sink->onBandReady(0, rows, reinterpret_cast<const uchar *>(band.data()),
-                          int(width));
+        sink->onBandReady(0, rows, band.data(), width);
         return !sink->isCancelled();
     };
     const qint64 srcH = qint64(height);
     const int outH = target.height();
     int outRow = 0;
-    bool alphaSeen = false;
-    for (png_uint_32 y = 0; y < height; ++y) {
-        png_read_row(png, row.data(), nullptr);
-        // RGBA 头不等于真实透明：只在首个 <255 的 alpha 前扫描，PBRMAX 全 255 仍走瓦片。
-        if (!alphaSeen && channels == 4) {
-            for (png_uint_32 x = 0; x < width; ++x) {
-                if (row[size_t(x) * 4 + 3] != 255) {
-                    alphaSeen = true;
-                    break;
-                }
+    for (int y = 0; y < height; ++y) {
+        QString rowErr;
+        if (pump.readRows(1, row.data(), &rowErr) != 1) {
+            if (errOut) {
+                *errOut = rowErr.isEmpty() ? QStringLiteral("read short") : rowErr;
             }
+            return QImage();
         }
         if (sink) {
-            QRgb *dst = band.data() + size_t(bandRows) * size_t(width);
-            for (png_uint_32 x = 0; x < width; ++x) {
-                const uchar *p = row.data() + size_t(x) * size_t(channels);
-                dst[x] = (channels >= 3) ? qRgb(p[0], p[1], p[2])
-                                         : qRgb(p[0], p[0], p[0]);
-            }
-            if (++bandRows == 256) {
+            // 展开态直接进带缓冲：3ch 不透明图零额外拷贝，4ch RGBA 原样保留 alpha。
+            std::memcpy(band.data() + size_t(bandRows) * size_t(width) * size_t(channels),
+                        row.data(), size_t(width) * size_t(channels));
+            if (++bandRows == TileRowPump::kBandRows) {
                 if (!flushBand(bandRows)) {
-                    png_destroy_read_struct(&png, &info, nullptr);
                     if (errOut) *errOut = QStringLiteral("cancelled");
                     return QImage();
                 }
@@ -227,8 +116,7 @@ QImage readPngOverview(const QString &path, const QSize &maxSize,
                 if (keepAlphaOutput && channels == 4) {
                     line[x] = qRgba(p[0], p[1], p[2], p[3]);
                 } else {
-                    line[x] = (channels >= 3) ? qRgb(p[0], p[1], p[2])
-                                              : qRgb(p[0], p[0], p[0]);
+                    line[x] = qRgb(p[0], p[1], p[2]);
                 }
             }
             ++outRow;
@@ -236,13 +124,10 @@ QImage readPngOverview(const QString &path, const QSize &maxSize,
     }
     if (sink && bandRows > 0) {
         if (!flushBand(bandRows)) {
-            png_destroy_read_struct(&png, &info, nullptr);
             if (errOut) *errOut = QStringLiteral("cancelled");
             return QImage();
         }
     }
-    png_read_end(png, nullptr);
-    png_destroy_read_struct(&png, &info, nullptr);
 
     if (outRow != outH) {
         // 行数对不上说明采样判据被破坏，宁可回退也不要交出半张图
@@ -254,7 +139,7 @@ QImage readPngOverview(const QString &path, const QSize &maxSize,
     // 2046×578，用户会以为文件被改小了。
     out.setText(QStringLiteral("soleview/sourceWidth"), QString::number(width));
     out.setText(QStringLiteral("soleview/sourceHeight"), QString::number(height));
-    if (hasAlphaOut) *hasAlphaOut = alphaSeen;
+    if (hasAlphaOut) *hasAlphaOut = pump.alphaSeen();
     return out;
 }
 
@@ -352,7 +237,7 @@ bool tileEligible(const PngFacts &facts, bool sdrOnly)
         return false;   // 16bit 需另做取位，第一刀不接
     }
     // RGBA 头不等于有透明像素（PBRMAX 就是全 255 的 RGBA）；实际 alpha 由
-    // TileBuilder 首遍解码检测，出现 <255 时以 "alpha-present" 回落 #73 保透明。
+    // TileBuilder 首遍解码检测：出现 <255 时建 4ch RGBA 瓦片，全 255 仍 3ch。
     if (facts.colorType != 0 && facts.colorType != 2 && facts.colorType != 6) {
         return false;   // 调色板 / gray+alpha 留给后续
     }
