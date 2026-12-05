@@ -264,6 +264,77 @@ QString makeIccJpeg(const QString &dir, const QString &name, const QByteArray &b
     return path;
 }
 
+// 在 SOI 之后插入 APP1/EXIF，IFD0 偏移故意写成 0xFFFFFFFE：32 位 +2 会回绕成 0，
+// 校验 64 位边界比较后不崩且按「解析不了」回落 orientation=1。
+QString makeWrappedIfdJpeg(const QString &dir, const QString &name, const QByteArray &baseline)
+{
+    QByteArray tiff;
+    tiff.append('I');
+    tiff.append('I');
+    put16(tiff, 42);
+    put32(tiff, 0xFFFFFFFEu);
+
+    QByteArray payload("Exif\0\0", 6);
+    payload.append(tiff);
+    QByteArray segment;
+    segment.append(char(0xFF));
+    segment.append(char(0xE1));
+    put16be(segment, quint16(2 + payload.size()));
+    segment.append(payload);
+
+    const QString path = dir + QLatin1Char('/') + name;
+    if (!writeAll(path, baseline.left(2) + segment + baseline.mid(2))) {
+        return QString();
+    }
+    return path;
+}
+
+// 手写 8bpp BMP：biClrUsed=2（文件只带 2 项调色板），像素索引故意写 200。
+// 正确实现应按 2^8 定长预置调色板，越界索引读黑而不是越界访问。
+QString makeIndexOverflowBmp(const QString &dir, const QString &name, int w, int h, int index)
+{
+    const int stride = int(((qint64(8) * w + 31) / 32) * 4);
+    const quint32 paletteEntries = 2;
+    const quint32 pixelOffset = 14 + 40 + paletteEntries * 4;
+    const quint32 imageBytes = quint32(stride) * quint32(h);
+
+    QByteArray out;
+    out.append('B');
+    out.append('M');
+    put32(out, pixelOffset + imageBytes);
+    put16(out, 0);
+    put16(out, 0);
+    put32(out, pixelOffset);
+    put32(out, 40);
+    put32(out, quint32(w));
+    put32(out, quint32(h));
+    put16(out, 1);
+    put16(out, 8);
+    put32(out, 0);   // BI_RGB
+    put32(out, imageBytes);
+    put32(out, 2835);
+    put32(out, 2835);
+    put32(out, paletteEntries);
+    put32(out, 0);
+    out.append(char(0xFF)); out.append(char(0xFF)); out.append(char(0xFF)); out.append(char(0));  // 0=白
+    out.append(char(0x00)); out.append(char(0x00)); out.append(char(0xFF)); out.append(char(0));  // 1=红
+    for (int y = 0; y < h; ++y) {
+        QByteArray line(stride, '\0');
+        uchar *p = reinterpret_cast<uchar *>(line.data());
+        for (int x = 0; x < w; ++x) {
+            p[x] = uchar(index);
+        }
+        out.append(line);
+    }
+
+    const QString path = dir + QLatin1Char('/') + name;
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly) || f.write(out) != out.size()) {
+        return QString();
+    }
+    return path;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -568,7 +639,72 @@ int main(int argc, char **argv)
         }
     }
 
+    // ---------- 9. EXIF IFD 偏移 0xFFFFFFFE：不回绕、不越界读，回落 orientation=1 ----------
+    {
+        const QImage img = makePattern(320, 240);
+        const QString base = makeJpeg(tmp.path(), QStringLiteral("wrap-plain.jpg"), img, false);
+        CHECK(!base.isEmpty());
+        if (!base.isEmpty()) {
+            const QString path = makeWrappedIfdJpeg(tmp.path(), QStringLiteral("wrap-ifd.jpg"),
+                                                    readAll(base));
+            CHECK(!path.isEmpty());
+            if (!path.isEmpty()) {
+                const TileRowPump::JpegFacts facts = TileRowPump::probeJpeg(path);
+                CHECK(facts.valid);
+                CHECK(facts.orientation == 1);
+                CHECK(TileRowPump::jpegTileEligible(facts, true));
+            }
+        }
+    }
+
+    // ---------- 10. 8bpp BMP biClrUsed=2 + 像素索引 200：不崩，越界索引取默认黑 ----------
+    {
+        const int w = 8;
+        const int h = 8;
+        const QString path = makeIndexOverflowBmp(tmp.path(), QStringLiteral("bmp8-idx200.bmp"),
+                                                  w, h, 200);
+        CHECK(!path.isEmpty());
+        if (!path.isEmpty()) {
+            const TileRowPump::BmpFacts facts = TileRowPump::probeBmp(path);
+            CHECK(facts.valid);
+            CHECK(facts.bitsPerPixel == 8);
+            CHECK(facts.colorsUsed == 2);
+            QString err;
+            CHECK(TileBuilder::build(path, nullptr, &err));
+            CHECK(err.isEmpty());
+            const TileStore::Key key = keyFor(path);
+            TileStore::Manifest m;
+            CHECK(TileStore::load(key, &m));
+            CHECK(m.complete);
+            QImage black(w, h, QImage::Format_RGB32);
+            black.fill(QColor(0, 0, 0));
+            CHECK(maxTileDiff(m, black) == 0);
+        }
+    }
+
+    // ---------- 11. 截断 JPEG：伪 EOI 不得伪造底部行写出 complete=1 瓦片 ----------
+    {
+        const QImage img = makePattern(1200, 900);
+        const QString base = makeJpeg(tmp.path(), QStringLiteral("trunc-base.jpg"), img, false);
+        CHECK(!base.isEmpty());
+        if (!base.isEmpty()) {
+            const QByteArray full = readAll(base);
+            CHECK(full.size() > 200);
+            const QByteArray cut = full.left(full.size() * 3 / 5);
+            const QString path = tmp.path() + QStringLiteral("/truncated.jpg");
+            CHECK(writeAll(path, cut));
+            QString err;
+            CHECK(!TileBuilder::build(path, nullptr, &err));
+            CHECK(!err.isEmpty());
+            CHECK(err == QStringLiteral("jpeg truncated"));
+            const TileStore::Key key = keyFor(path);
+            TileStore::Manifest m;
+            CHECK(!TileStore::load(key, &m) || !m.complete);
+        }
+    }
+
     TileStore::setRootOverride(QString());
+
 
     if (g_failures == 0) {
         std::printf("tilerowpump.pure: PASS\n");

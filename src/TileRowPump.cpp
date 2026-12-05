@@ -84,13 +84,15 @@ int exifOrientation(const uchar *data, quint32 len)
     } else {
         return 1;
     }
-    auto rd16 = [&](quint32 off) -> quint32 {
-        if (off + 2 > n) return 0;
+    // 偏移来自文件（攻击者可控 32 位值），边界一律用 64 位比较：否则
+    // off/ifd 取 0xFFFFFFFE 等值时 +2/+4/+12 会回绕，判据失效并越界读。
+    auto rd16 = [&](quint64 off) -> quint32 {
+        if (off + 2 > quint64(n)) return 0;
         return little ? (quint32(t[off]) | (quint32(t[off + 1]) << 8))
                       : ((quint32(t[off]) << 8) | quint32(t[off + 1]));
     };
-    auto rd32 = [&](quint32 off) -> quint32 {
-        if (off + 4 > n) return 0;
+    auto rd32 = [&](quint64 off) -> quint32 {
+        if (off + 4 > quint64(n)) return 0;
         return little ? (quint32(t[off]) | (quint32(t[off + 1]) << 8)
                         | (quint32(t[off + 2]) << 16) | (quint32(t[off + 3]) << 24))
                       : ((quint32(t[off]) << 24) | (quint32(t[off + 1]) << 16)
@@ -100,13 +102,13 @@ int exifOrientation(const uchar *data, quint32 len)
         return 1;
     }
     const quint32 ifd = rd32(4);
-    if (ifd + 2 > n) {
+    if (quint64(ifd) + 2 > quint64(n)) {
         return 1;
     }
     const quint32 count = rd16(ifd);
     for (quint32 i = 0; i < count; ++i) {
-        const quint32 e = ifd + 2 + i * 12;
-        if (e + 12 > n) {
+        const quint64 e = quint64(ifd) + 2 + quint64(i) * 12;
+        if (e + 12 > quint64(n)) {
             break;
         }
         if (rd16(e) == 0x0112) {
@@ -607,16 +609,6 @@ bool JpegRowPump::open(QString *err)
     f.arithmetic = d->cinfo.arith_code != FALSE;
     f.colorSpace = int(d->cinfo.jpeg_color_space);
     f.orientation = orientationFromMarkers(&d->cinfo);
-    const QByteArray icc = iccProfileFromMarkers(&d->cinfo);
-    if (!icc.isEmpty()) {
-        const QColorSpace cs = QColorSpace::fromIccProfile(icc);
-        // 无效 / == sRGB 都按 DisplayFrame 同口径直通：不转换也不设色彩空间。
-        if (cs.isValid() && cs != QColorSpace::SRgb) {
-            f.hasIcc = true;
-            f.icc = cs;
-            d->colorSpace = cs;
-        }
-    }
 
     // 结构性白名单（与 ICC/Orientation 策略无关，进得越早越安全）：
     // progressive/算术编码不可流式，CMYK/YCCK 无法按 JCS_RGB 直接出 3 通道。
@@ -640,6 +632,20 @@ bool JpegRowPump::open(QString *err)
     }
     d->cinfo.out_color_space = JCS_RGB;
     jpeg_start_decompress(&d->cinfo);
+    // ICC 解析放在最后一次可能 longjmp 的 libjpeg 调用之后：这样 setjmp 保护区里
+    // 不再有 QByteArray/QColorSpace 这类非平凡局部对象跨 longjmp，消除 C++ UB。
+    {
+        const QByteArray icc = iccProfileFromMarkers(&d->cinfo);
+        if (!icc.isEmpty()) {
+            const QColorSpace cs = QColorSpace::fromIccProfile(icc);
+            // 无效 / == sRGB 都按 DisplayFrame 同口径直通：不转换也不设色彩空间。
+            if (cs.isValid() && cs != QColorSpace::SRgb) {
+                f.hasIcc = true;
+                f.icc = cs;
+                d->colorSpace = cs;
+            }
+        }
+    }
     if (d->cinfo.output_components != 3) {
         d->failed = true;
         if (err) *err = QStringLiteral("jpeg output is not rgb");
@@ -698,7 +704,15 @@ int JpegRowPump::readRows(int want, uchar *dst, QString *err)
         }
         ++d->rowsRead;
     }
-    if (d->rowsRead >= height && !d->io.eoiInserted) {
+    if (d->io.eoiInserted) {
+        // 扫描数据没读完就 EOF，jpegFillInput 注入了伪 EOI。libjpeg 会据此“伪造”
+        // 剩余行并照常返回，若只管行数就会把伪行写成 complete=1 的残缺金字塔。
+        // 这里显式判失败，交给 TileBuilder 回落整图。
+        d->failed = true;
+        if (err) *err = QStringLiteral("jpeg truncated");
+        return -1;
+    }
+    if (d->rowsRead >= height) {
         jpeg_finish_decompress(&d->cinfo);
     }
     return n;
@@ -758,24 +772,30 @@ bool BmpRowPump::open(QString *err)
         return false;
     }
     if (f.bitsPerPixel <= 8) {
+        // 调色板按 2^bpp 定长预置全黑：畸形 BMP 的 biClrUsed 可以小于索引取值域，
+        // 若按 biClrUsed 缩容，像素索引就会越过 palette 末尾越界读。定长后任何
+        // 1/4/8bpp 索引天然在界内，文件里缺的项保持 qRgb(0,0,0)。
+        const int paletteSize = 1 << f.bitsPerPixel;
         const int count = f.colorsUsed > 0
                               ? int(qMin<quint32>(f.colorsUsed, 256))
-                              : (1 << f.bitsPerPixel);
+                              : paletteSize;
+        const int fill = qMin(count, paletteSize);
         const qint64 paletteOffset = 14 + qint64(f.headerSize);
-        d->palette.resize(count);
+        d->palette.resize(paletteSize);
+        d->palette.fill(qRgb(0, 0, 0));
         if (!d->file.seek(paletteOffset)) {
             d->failed = true;
             if (err) *err = QStringLiteral("bmp palette seek");
             return false;
         }
-        QByteArray entries = d->file.read(qint64(count) * 4);
-        if (entries.size() < count * 4) {
+        QByteArray entries = d->file.read(qint64(fill) * 4);
+        if (entries.size() < fill * 4) {
             d->failed = true;
             if (err) *err = QStringLiteral("bmp palette short");
             return false;
         }
         const uchar *p = reinterpret_cast<const uchar *>(entries.constData());
-        for (int i = 0; i < count; ++i) {
+        for (int i = 0; i < fill; ++i) {
             d->palette[i] = qRgb(p[i * 4 + 2], p[i * 4 + 1], p[i * 4 + 0]);
         }
     }
