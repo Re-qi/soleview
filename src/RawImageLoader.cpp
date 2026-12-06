@@ -11,6 +11,7 @@
 
 #include <QBuffer>
 #include <QByteArray>
+#include <QColorSpace>
 #include <QFile>
 #include <QFileInfo>
 #include <QImageReader>
@@ -227,6 +228,88 @@ QImage applyExifOrientation(const QImage &img, int orientation)
 
 } // namespace
 
+bool hasValidCameraWb(const float camMul[4])
+{
+    if (camMul == nullptr) {
+        return false;
+    }
+    // 只检查 R/G/B 三通道：Fuji RAF 第 4 通道常为 0，属于正常情况，不据此回退。
+    for (int i = 0; i < 3; ++i) {
+        if (!std::isfinite(camMul[i]) || camMul[i] <= 0.0f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+QImage normalizeRawThumbnailColorSpace(const QImage &img)
+{
+    if (img.isNull()) {
+        return img;
+    }
+    const QColorSpace cs = img.colorSpace();
+    if (!cs.isValid() || cs == QColorSpace::SRgb) {
+        return img;   // 隐式共享，不复制像素
+    }
+    // AdobeRGB / Display P3 等内嵌预览统一落回 sRGB；必须在 worker 线程做完，
+    // GUI 侧只拿显示就绪帧（不把 DisplayFrame::prepare 塞进 finishPreview）。
+    QImage out = img;
+    out.convertToColorSpace(QColorSpace::SRgb);
+    return out;
+}
+
+bool isTiffContainerRawPreview(const QString &path, const QSize &decodedSize)
+{
+    if (decodedSize.width() <= 0 || decodedSize.height() <= 0) {
+        return false;
+    }
+    // Stage 1：只对 .tif/.tiff 生效，绝不把 tif/tiff 加进 rawFileExtensions()。
+    const QString suffix = QFileInfo(path).suffix().toLower();
+    if (suffix != QLatin1String("tif") && suffix != QLatin1String("tiff")) {
+        return false;
+    }
+    if (QFileInfo(path).size() <= 1024 * 1024) {
+        return false;
+    }
+    // 实测 5 个 TIFF 容器样本：Kodak 内嵌预览短边 128/104，Nikon D800 全幅
+    // TIFF 短边 2456/3680/4912；512 把所有样本泾渭分开。
+    if (qMin(decodedSize.width(), decodedSize.height()) > 512) {
+        return false;
+    }
+#ifndef HAS_LIBRAW
+    return false;
+#else
+    // Stage 2：轻量 open_file（只跑 identify，不 unpack/dcraw_process）做实证。
+    LibRaw raw;
+    if (openRawFile(raw, path) != LIBRAW_SUCCESS) {
+        raw.recycle();
+        return false;
+    }
+    const libraw_iparams_t &idata = raw.imgdata.idata;
+    const libraw_image_sizes_t &sizes = raw.imgdata.sizes;
+    // 必须在 recycle() 之前把需要的字段拷出来。
+    const QString make = QString::fromLatin1(idata.make);
+    const QString model = QString::fromLatin1(idata.model);
+    const unsigned filters = idata.filters;
+    const unsigned isFoveon = idata.is_foveon;
+    const unsigned dngVersion = idata.dng_version;
+    const int fullW = qMax(int(sizes.iwidth), int(sizes.raw_width));
+    const int fullH = qMax(int(sizes.iheight), int(sizes.raw_height));
+    raw.recycle();
+
+    // 正验证：必须被 LibRaw 识别为相机 RAW 容器。普通 TIFF / 多页 TIFF /
+    // 平铺 TIFF / 巨幅 TIFF 的 make/model 为空且无传感器阵列，必在此被挡下。
+    if (make.isEmpty() || model.isEmpty()
+        || (filters == 0 && isFoveon == 0 && dngVersion == 0)
+        || fullW <= 0 || fullH <= 0) {
+        return false;
+    }
+    const double scale = qMin(double(fullW) / double(decodedSize.width()),
+                              double(fullH) / double(decodedSize.height()));
+    return scale > 1.5;
+#endif
+}
+
 QImage loadRawImage(const QString &path, QString *errorOut, bool toneMapSdr,
                     const std::function<bool()> &isCancelled)
 {
@@ -239,7 +322,20 @@ QImage loadRawImage(const QString &path, QString *errorOut, bool toneMapSdr,
     // 且全图落地时与内嵌缩略图发生明显色差跳变。
     raw.imgdata.params.use_camera_wb = 1;
     raw.imgdata.params.use_auto_wb = 0;
-    raw.imgdata.params.output_color = 1;
+    raw.imgdata.params.output_color = 1;   // 1 = sRGB
+    // 输出固定 8bit：绝不设 16 —— 16bit 会撑破 DecodeLimits 的 7 B/px 预算，
+    // 且会触发 toneMap16ToRgb888 的 ACES 曲线（SDR RAW 不该走 HDR tone map）。
+    raw.imgdata.params.output_bps = 8;
+    raw.imgdata.params.highlight = 2;      // blend，保高光细节
+    raw.imgdata.params.half_size = 0;      // 全尺寸，不降采样
+    // A/B 实测（11 个真实机种，内嵌 JPEG 预览 vs 全解码 luma/通道平衡）：
+    // |Δluma| 均值 nb0=24.28 / nb1=61.73（g45）、nb0=22.78 / nb1=50.46（g24）；
+    // nb1 还把暗样本（Fuji X-E2 预览 luma=68.3）压到 14.1/24.1，nb0 为 52.6/66.7。
+    raw.imgdata.params.no_auto_bright = 0;
+    // gamm={1/2.4,12.92}（sRGB 标准曲线）比 {0.45,4.5} 的 |Δluma| 均值
+    // 22.78 vs 24.28，且 X-E2 / Kodak DCS560C 分别 1.58 / 0.03（g45: 15.75 / 13.04）。
+    raw.imgdata.params.gamm[0] = 1.0 / 2.4;
+    raw.imgdata.params.gamm[1] = 12.92;
     if (isCancelled) {
         raw.set_progress_handler(rawProgressCallback,
                                  const_cast<std::function<bool()> *>(&isCancelled));
@@ -256,6 +352,15 @@ QImage loadRawImage(const QString &path, QString *errorOut, bool toneMapSdr,
         }
         raw.recycle();
         return QImage();
+    }
+    // 安全回退必须严格放在 unpack() 之后：cam_mul 只有解包后才可靠。
+    // 极少数机型（如 Kodak DCS460D）cam_mul=[0,1,0,0]，此时 use_camera_wb
+    // 会产生异常增益；改用 auto_wb。Fuji X-T1/X-E2 的 [541,302,540,0] 等
+    // 第 4 通道为 0 的正常样本不会触发（只检查 0..2）。
+    if (raw.imgdata.params.use_camera_wb
+        && !hasValidCameraWb(raw.imgdata.color.cam_mul)) {
+        raw.imgdata.params.use_camera_wb = 0;
+        raw.imgdata.params.use_auto_wb = 1;
     }
     if (raw.dcraw_process() != LIBRAW_SUCCESS) {
         if (errorOut && !(isCancelled && isCancelled())) {
@@ -430,7 +535,9 @@ QImage loadRawThumbnail(const QString &path)
         }
     }
     raw.recycle();
-    return img;
+    // 内嵌预览可能是 AdobeRGB / Display P3：在 worker 线程内归一到 sRGB，
+    // 与全图路径 DisplayFrame::prepare 的 ICC→sRGB 口径一致，避免缩略图偏色。
+    return normalizeRawThumbnailColorSpace(img);
 #else
     Q_UNUSED(path);
     return QImage();

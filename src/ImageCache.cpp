@@ -397,18 +397,14 @@ struct MemoryReserve
 };
 
 // TIFF 容器套 RAW（Kodak DCS 等）：Qt 的 tiff 插件会按内容嗅探读出内嵌小缩略图
-//（常见 156×104 / 160×120）并「成功」返回，全尺寸图永远上不了屏。判「文件大但
-// 读出的图过小」即视为内嵌预览。门限取短边<200px 且文件>1MB，全尺寸图短边动辄
-// 上千、正常小图文件通常<1MB，两边都泾渭分明，不会误伤。
+//（实测 DCS460D=192×128 / DCS560C=156×104）并「成功」返回，全尺寸图永远上不了屏。
+// 判定收窄为两阶段：Stage 1 只认 .tif/.tiff + >1MB + 短边<=512（Nikon D800 全幅
+// TIFF 短边 2456..4912，普通 TIFF/多页/平铺/巨幅 TIFF 全被挡在外面）；Stage 2
+// 用 LibRaw 轻量识别做正验证，必须是相机 RAW 容器且全尺寸 > 预览 1.5× 才为真。
+// 实现在 RawImageLoader（LibRaw 的家），两阶段均可被单元测试直接调用。
 bool isEmbeddedPreview(const QString &path, const QSize &size)
 {
-    if (size.width() <= 0 || size.height() <= 0) {
-        return false;
-    }
-    if (qMin(size.width(), size.height()) >= 200) {
-        return false;
-    }
-    return QFileInfo(path).size() > 1024 * 1024;
+    return isTiffContainerRawPreview(path, size);
 }
 
 } // namespace
@@ -1645,8 +1641,9 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
                     }
                 }
                 // TIFF 容器套 RAW（Kodak DCS 等）：QImageReader 读出内嵌小缩略图并
-                // 「成功」返回（见 isEmbeddedPreview），全尺寸图永远上不了屏。这里
-                // 回落 libraw 解全尺寸；libraw 解不出（比如普通 TIFF）就保留原图。
+                // 「成功」返回，全尺寸图永远上不了屏。两阶段守卫（见 isEmbeddedPreview）
+                // 确认是相机 RAW 容器才回落 libraw 解全尺寸；普通 TIFF / 多页 TIFF /
+                // 平铺 TIFF / 巨幅 TIFF 一律不进 libraw，保留原图。
                 if (!rawImg.isNull() && isEmbeddedPreview(path, rawImg.size())) {
                     QString rawErr;
                     QImage rawTry = loadRawImage(path, &rawErr, hdrTonemap,
