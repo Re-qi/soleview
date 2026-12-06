@@ -115,8 +115,8 @@ public:
     QWidget *themeScopeForLiveChange() const;
     // Tab 语义单点（真实快捷键与 --smoke tab 共用）：PSD→图层面板，普通图→信息 HUD
     void onTabPressed();
-    // 应用激活状态变化（changeEvent 与 --smoke deactivate 共用）：失活收起信息 HUD。
-    // #68：应用内对话框（设置窗）激活时视为「仍在用本程序」，不收 HUD。
+    // 应用激活状态变化（changeEvent 与 --smoke deactivate 共用）：
+    // 信息 HUD 为主窗口内子浮层，应用失活时保持可见不自动收起。
     void onActivationChanged(bool active);
     // #68：失活瞬间是否由本应用内的顶层窗（典型设置窗）取得焦点。
     // 切到别的程序时 QApplication::activeWindow() 为 null → false → 照原设计收 HUD。

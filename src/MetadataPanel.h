@@ -43,7 +43,7 @@ class PerfBar;
 // 动效：开 110ms（透明度 0→1、缩放 0.99→1，原点左上）；关 85ms 仅淡出；
 //       系统减少动效时直接切换。HudEffect 常驻（静息时只画阴影）。
 // 交互：非模态浮层，画布焦点保留；Esc 优先关闭由 MainWindow::keyPressEvent 分支；
-//       应用失活由 MainWindow::onActivationChanged 调 hideNow()。
+//       应用失活（点桌面或切到别的应用）保持可见，仅由 Tab / Esc / 关闭按钮 / 菜单关闭。
 // 布局：宽度自适应 [314, 340]，确需扩宽 ≤440 且受 MainWindow 下发的可用宽约束；
 //       位置（含全屏贴顶）由 MainWindow::applyChromeLayout 决定，不参与
 //       updateCanvasInsets，不挤压画布。
@@ -79,10 +79,10 @@ public:
     // 可用宽度约束（MainWindow 按「窗口宽 - 左边距 - 右侧余量」下发）
     void setAvailableWidth(int w);
 
-    // 显隐语义（Tab/关闭按钮/Esc/失焦统一走这三条路径）：
+    // 显隐语义（Tab/关闭按钮/Esc 统一走这三条路径）：
     //   showHud()  显示并播 110ms 开启动效（减少动效时直接显示）
     //   dismiss()  动画关闭（85ms 淡出）+ 发 closed 同步菜单勾选
-    //   hideNow()  失活等场景直接隐藏（无动画）+ 发 closed
+    //   hideNow()  需要无动画立即隐藏时使用 + 发 closed
     void showHud();
     void dismiss();
     void hideNow();
