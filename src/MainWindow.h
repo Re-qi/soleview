@@ -663,6 +663,7 @@ private:
     bool m_closing = false;   // closeEvent 已接受：所有晚到 GUI 回投一律丢弃
     bool m_tileL0FallbackDone = false;   // L0 缺失时每会话仅 1 次整图回退
     bool m_pngL0Complete = false;        // 当前瓦片源 L0 是否全量落盘
+    bool m_tileOnDemandL0 = false;       // 当前瓦片源 L0 走按需流式（manifest.minDiskLevel>0）
     bool pyramidActive() const;
     bool tileManagedActive() const;
     QSize currentImageLogicalSize() const;
@@ -679,6 +680,10 @@ private:
     // A9：按 showImage 的 fitAfter 分支预测本次装图落定后的有效倍率。warm 必须先于
     // showImage，不能拿当前画布（上一张图）的场景坐标算层/块；返回 <=0 表示无法预测。
     qreal projectedTileZoom(const QString &path, const QSize &sourceSize) const;
+    // 瓦片路径统一回退：限内图照旧回落整图；超过整图门限的巨图绝不整图解码，
+    // 只保留降采样视图并在状态栏说明（K2③：12 亿像素整图会把进程拖死）。
+    void fallbackFromTile(const QString &path, const QSize &sourceSize, int seq,
+                          const QString &reason);
     // A11：打开完成 / 建层完成后 2s、每 10 分钟，统一延迟到后台做 pruneTo。
     // 多次触发由同一个 singleShot 合并；目录遍历绝不进打开路径/读块路径。
     void scheduleTileStoreMaintenance();

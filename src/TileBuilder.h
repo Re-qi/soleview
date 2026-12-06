@@ -21,8 +21,9 @@
 
 namespace TileBuilder {
 
-// 建层过程中最多保留的层数（L0 + 5 级降采样，最小边到 ~350px 停）。
-constexpr int kMaxLevels = 6;
+// 建层过程中最多保留的层数：与 TileStore 同源（L0 + 7 级降采样，最小边到 ~350px 停）。
+// 32000×9038 仍在 6 层；40000×30131 这类巨图可以到 8 层。
+constexpr int kMaxLevels = TileStore::kMaxLevels;
 
 // K3 T2/T4：overview 生产回传 seam。在 worker 线程被调用一次，回调运行在 Heavy
 // 车道；只允许用 QImage（隐式共享、只读安全）做 queued 回投，禁止触碰 QWidget。
@@ -41,6 +42,14 @@ int levelCountFor(const QSize &source);
 
 // 纯函数（单测用）：32000×9038 → 6 层，各层最小边 9038/4519/2260/1130/565/283。
 QSize levelSize(const QSize &source, int level);
+
+// 纯函数（单测用）：首建时从哪一层开始全量落盘。
+//   * supportsOnDemand=false（PNG/JPEG/BMP，或不支持按需流式的源）→ 0（全层落盘，零回退）；
+//   * 普通尺寸且整座金字塔原始字节装得进单图预算 → 0；
+//   * 巨图 → 从最细的层开始找第一个「余下各层原始字节 + 10% 余量 <= 预算」的层，
+//     level < 返回值的层不落盘，交给运行时按需流式解码；都不满足则返回 levels-1。
+int chooseMinDiskLevel(const QSize &src, int levels, int channels,
+                       qint64 imageCap, bool supportsOnDemand);
 
 // 单图落盘上限 = min(1 GiB, max(3×源文件字节, 4×像素))（M1 拍板 A）。
 // 4×像素是「3 B/px 全金字塔不压缩」的原始上界；高压缩源（JPEG）不再被 3× 截断。

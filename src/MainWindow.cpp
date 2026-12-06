@@ -789,11 +789,16 @@ MainWindow::MainWindow(QWidget *parent, bool gpuCanvas)
             && m_tilePreviewPath != m_currentPath) {
             // K3 §12/§6.3：首建在飞时整条 zoom 整图解门抑制；瓦片冷开期间同样
             // 不得抢跑整图，100% 由装源后的 L0 瓦片兑现。
+            // K2③：按需层模式（minDiskLevel > 0）或超出整图门限的巨图，L0 永远不在
+            // 磁盘上也不会补，这里既不打点也不能把 legacyZoomGate 重新打开（否则
+            // 放大到 ≥95% 就会去请求一张 12 亿像素的整图）。
+            const bool l0Unavailable =
+                m_tileOnDemandL0 || DecodeLimits::exceeds(currentImageLogicalSize());
             bool legacyZoomGate = true;
             if (Config::instance().tileRetireLegacy()
                 && m_cache->isTileManaged(m_currentPath)) {
                 legacyZoomGate = false;   // 瓦片已接管 L0，旧升级不发火
-                if (!m_pngL0Complete && !m_tileL0FallbackDone) {
+                if (!m_pngL0Complete && !m_tileL0FallbackDone && !l0Unavailable) {
                     // L0 缺失：每会话仅 1 次回退，打点说明（A7 不计红）。
                     m_tileL0FallbackDone = true;
                     PerfProbe::mark(PerfProbe::currentSeq(), "tile-l0-fallback",
@@ -801,7 +806,7 @@ MainWindow::MainWindow(QWidget *parent, bool gpuCanvas)
                     legacyZoomGate = true;
                 }
             }
-            if (legacyZoomGate) {
+            if (legacyZoomGate && !DecodeLimits::exceeds(currentImageLogicalSize())) {
                 // 必须走 requestFullResolution：全览帧在主帧缓存里，普通 requestFull
                 // 会判定命中、把降采样图重发一遍（实测就是这样：decode-start 没发生，
                 // show-full 却多了一次）。
@@ -5005,6 +5010,8 @@ void MainWindow::loadAsync(const QString &path, bool preempt)
     m_pyramid.reset();
     m_pyramidPath.clear();
     m_iccFallbackPath.clear();
+    m_pngL0Complete = false;
+    m_tileOnDemandL0 = false;
     // K3 T4：PNG 首建在飞若被切图打断，置取消令牌让 build() 在 256 行带边界停下。
     if (m_pngCancel) {
         m_pngCancel->store(true);
@@ -5150,7 +5157,8 @@ void MainWindow::startPyramidProbe(const QString &path, const QSize &previewSize
             const PyramidInfo &pInfo = engine->info();
             const QSize pSize = pInfo.size();
             const bool useIcc = Config::instance().imageIcc();
-            if (!DecodeLimits::exceeds(pSize)
+            // 条带 TIFF 走瓦片管线：巨图按 exceedsTilePipeline 放行（从不整图驻留）。
+            if (!DecodeLimits::exceedsTilePipeline(pSize)
                 && RegionProvider::wantsOverview(pSize, previewSize)
                 && PyramidMath::stripTileEligible(pInfo, useIcc)) {
                 TileRowPump::SourceInfo sinfo;
@@ -5223,10 +5231,9 @@ void MainWindow::startPyramidLoad(const QString &path,
         }
         if (overview.isNull()) {
             // 不假装能开：总览都拼不出来就退回原有安全路径（TooLarge / 正常解码）。
+            // 超整图门限的巨图只保留提示，绝不整图解码（见 fallbackFromTile）。
             PerfProbe::mark(seq, "pyramid-fallback", "overview-null");
-            m_pyramid.reset();
-            m_pyramidPath.clear();
-            m_cache->requestFull(path, m_lastPreviewSize, true, false);
+            fallbackFromTile(path, sourceSize, seq, QStringLiteral("overview-null"));
             return;
         }
         m_canvas->setPendingTiled(engine, sourceSize);
@@ -5248,6 +5255,38 @@ bool MainWindow::tileManagedActive() const
 {
     return m_pyramid && !m_pyramidPath.isEmpty() && m_pyramidPath == m_currentPath
            && dynamic_cast<TileStoreSource *>(m_pyramid.get()) != nullptr;
+}
+
+// 瓦片路径的统一回退点：限内图照旧回落整图解码（行为与改造前逐字节一致）；
+// 超整图门限的巨图绝不整图解码——12 亿像素的 RGB 反应堆式分配会直接拖死进程，
+// 这里只保留屏上的降采样视图，并在状态栏说清楚为什么没有细节。
+void MainWindow::fallbackFromTile(const QString &path, const QSize &sourceSize, int seq,
+                                  const QString &reason)
+{
+    m_pngL0Complete = false;
+    m_tileOnDemandL0 = false;
+    if (!DecodeLimits::exceeds(sourceSize)) {
+        PerfProbe::mark(seq, "tile-fallback", reason.toUtf8().constData());
+        m_pyramid.reset();
+        m_pyramidPath.clear();
+        m_cache->setTileManaged(path, false);
+        m_cache->requestFull(path, m_lastPreviewSize, true, false);
+        return;
+    }
+    PerfProbe::mark(seq, "tile-fallback-no-full", reason.toUtf8().constData());
+    if (m_loadWaitTimer) {
+        m_loadWaitTimer->stop();   // 不再等整图：等待提示没有意义
+    }
+    m_pyramid.reset();
+    m_pyramidPath.clear();
+    m_pyramidProbePath.clear();
+    m_cache->setTileManaged(path, false);
+    if (m_tilePreviewPath == path || (!m_currentImage.isNull() && m_displayedPath == path)) {
+        showLoadStatus(tr("超大图瓦片未就绪（%1），当前保留降采样视图").arg(reason), true);
+    } else {
+        onLoadFailed(path, tr("超大图瓦片打开失败（%1）").arg(reason),
+                     LoadErrorCategory::None);
+    }
 }
 
 // K3 T4：大图瓦片分派统一入口（§6.2 双状态机）；M1 起同时服务透明 PNG 的
@@ -5320,10 +5359,9 @@ void MainWindow::openTiledStore(const QString &path, const QSize &previewSize,
             }
             const QImage overview = watcher->result();
             if (overview.isNull()) {
-                PerfProbe::mark(seq, "tile-fallback", "overview-unreadable");
-                m_pyramidPath.clear();
-                m_cache->setTileManaged(path, false);
-                m_cache->requestFull(path, m_lastPreviewSize, true, false);
+                // 命中分支的源图尺寸在 manifest 里（info.size() 就是 manifest.source）。
+                fallbackFromTile(path, manifest.source, seq,
+                                 QStringLiteral("overview-unreadable"));
                 return;
             }
             // A9：tile-store-hit 移到 installPngTile 的 warm 回投之后打，
@@ -5350,7 +5388,8 @@ void MainWindow::openTiledStore(const QString &path, const QSize &previewSize,
     PngBuildBridge *bridge = pngBuildBridge();
     auto *watcher = new QFutureWatcher<bool>(this);
     connect(watcher, &QFutureWatcher<bool>::finished, this,
-            [this, watcher, token, path, key, seq, errPtr, cancel, requiredChannels]() {
+            [this, watcher, token, path, key, seq, errPtr, cancel, requiredChannels,
+             info]() {
         watcher->deleteLater();
         if (m_closing || token != m_pyramidProbeToken || path != m_currentPath) {
             return;
@@ -5367,7 +5406,8 @@ void MainWindow::openTiledStore(const QString &path, const QSize &previewSize,
                 auto *timer = new QTimer(this);
                 auto elapsed = std::make_shared<int>(0);
                 connect(timer, &QTimer::timeout, this,
-                        [this, timer, elapsed, token, path, key, seq, requiredChannels]() {
+                        [this, timer, elapsed, token, path, key, seq, requiredChannels,
+                         info]() {
                     *elapsed += 300;
                     if (m_closing || token != m_pyramidProbeToken || path != m_currentPath) {
                         timer->stop();
@@ -5387,33 +5427,30 @@ void MainWindow::openTiledStore(const QString &path, const QSize &previewSize,
                             installPngTile(path, key, polled, seq, /*warm=*/true);
                         } else {
                             PerfProbe::mark(seq, "tile-build", "busy-timeout");
-                            m_pyramidPath.clear();
-                            m_cache->requestFull(path, m_lastPreviewSize, true, false);
+                            fallbackFromTile(path, info.size(), seq,
+                                             QStringLiteral("busy-timeout"));
                         }
                     }
                 });
                 timer->start(300);
                 return;
             }
-            PerfProbe::mark(seq, "tile-fallback", errPtr->toUtf8().constData());
-            m_pyramidPath.clear();
-            m_cache->setTileManaged(path, false);
-            m_cache->requestFull(path, m_lastPreviewSize, true, false);
+            fallbackFromTile(path, info.size(), seq, *errPtr);
             return;
         }
         TileStore::Manifest built;
         if (!TileStore::load(key, &built) || !built.complete) {
-            PerfProbe::mark(seq, "tile-fallback", "manifest-missing");
-            m_pyramidPath.clear();
-            m_cache->requestFull(path, m_lastPreviewSize, true, false);
+            fallbackFromTile(path, info.size(), seq, QStringLiteral("manifest-missing"));
             return;
         }
-        // 首建完成的可观测证据：levels + L0 是否全量（超单图上限时 l0=0）。
+        // 首建完成的可观测证据：levels + L0 是否全量（超单图上限/按需层时 l0=0）
+        // + 从哪一层开始全量落盘（min_disk>0 表示更细的层走源条带按需解码）。
         PerfProbe::mark(seq, "tile-build",
-                        QStringLiteral("levels=%1 l0=%2 channels=%3")
+                        QStringLiteral("levels=%1 l0=%2 channels=%3 min_disk=%4")
                             .arg(built.levels.size())
                             .arg(built.l0Complete ? 1 : 0)
                             .arg(built.channels)
+                            .arg(built.minDiskLevel)
                             .toUtf8().constData());
         installPngTile(path, key, built, seq, /*warm=*/true);
     });
@@ -5518,16 +5555,17 @@ void MainWindow::installPngTile(const QString &path, const TileStore::Key &key,
         overview = reader.read();
     }
     if (overview.isNull()) {
-        // overview 缺失/损坏：现场补一帧（Heavy）；仍失败回落整图。
-        PerfProbe::mark(seq, "tile-fallback", "overview-unreadable");
-        m_pyramidPath.clear();
-        m_cache->setTileManaged(path, false);
-        m_cache->requestFull(path, m_lastPreviewSize, true, false);
+        // overview 缺失/损坏：源图尺寸只能取 manifest.source；限内图现场补一帧整图，
+        // 超整图门限的巨图不整图解码（见 fallbackFromTile）。
+        fallbackFromTile(path, manifest.source, seq, QStringLiteral("overview-unreadable"));
         return;
     }
     scheduleTileStoreMaintenance();   // A11：二次打开命中 / 首建完成后 2s 延迟 prune
     const QSize sourceSize = manifest.source;
     auto src = std::make_shared<TileStoreSource>(key, manifest, overview, seq);
+    // 按需层（level < minDiskLevel）在运行时现解，颜色口径必须与建层一致：
+    // 建层逐带做过 ICC→sRGB，这里每块小瓦片也要按同开关转换（关 ICC 的视图必须照办）。
+    src->setUseIcc(Config::instance().imageIcc());
     m_pyramid = src;
     m_pyramidPath = path;
     // K5：瓦片优先淘汰器，复用 ImageCache 的同款线程口径（跨线程投递，不 Blocking）。
@@ -5598,6 +5636,8 @@ void MainWindow::installPngTile(const QString &path, const TileStore::Key &key,
         (*runAttempt)();
     });
     m_pngL0Complete = manifest.l0Complete;
+    // 按需层模式：L0 与更细的层压根不在磁盘上，zoomChanged 绝不能再去请求整图。
+    m_tileOnDemandL0 = manifest.minDiskLevel > 0;
     m_cache->setTileManaged(path, true);
 
     // K3 §12.2：装源前检测首建窗口内用户是否已手动缩放/平移。

@@ -24,7 +24,9 @@ class QJsonObject;
 namespace TileStore {
 
 constexpr int kTileSize = 256;
-constexpr int kMaxLevels = 6;   // L0 + 5 级 2×2 降采样（最小边缩到 ~350px 停）
+// L0 + 7 级 2×2 降采样：32000×9038 仍在第 6 层（最小边 282px）停下，
+// 40000×30131 这类巨图则能一路缩到 ~235px，全览不再靠超高倍下采样硬凑。
+constexpr int kMaxLevels = 8;
 
 // A6′② / A11：磁盘瓦片总量上限 2 GiB。只在延迟/后台路径用它 pruneTo()，
 // 绝不在打开路径或读块路径上遍历目录。
@@ -65,6 +67,10 @@ struct Manifest
     // 瓦片像素通道数：3=RGB888（不透明图，3 B/px），4=RGBA8888（带透明像素，4 B/px）。
     // version:1 的旧 manifest 没有该字段，读回按 3 兼容。
     int channels = 3;
+    // 首建时**不落盘**的最细层边界：level < minDiskLevel 的层没有瓦片文件，
+    // 由 TileStoreSource 按需从源条带 TIFF 流式解码。0 = 全层落盘（普通图行为）。
+    // 旧 version:2 manifest 没有该字段，读回按 0 兼容（老缓存照常整层命中）。
+    int minDiskLevel = 0;
     int rowsDoneL0 = 0;          // 首建被取消时已写完的 L0 行数
     qint64 bytes = 0;
     qint64 builtAt = 0;

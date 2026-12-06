@@ -288,6 +288,49 @@ int main()
         CHECK(legacyChannels.channels == 3);
     }
 
+    // 5d. K2③：manifest.minDiskLevel 往返 + 旧 v2 manifest 缺该字段时按 0 兼容。
+    {
+        const auto key = makeKey(QStringLiteral("D:/x/md.png"), 370, 37);
+        TileStore::Manifest m;
+        m.key = key;
+        m.source = QSize(40000, 30131);
+        m.channels = 3;
+        m.complete = true;
+        m.l0Complete = false;
+        m.minDiskLevel = 2;
+        CHECK(TileStore::writeManifest(key, m));
+
+        const QString path = TileStore::storeDir(key) + QStringLiteral("/manifest.json");
+        QFile f(path);
+        CHECK(f.open(QIODevice::ReadOnly));
+        QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
+        f.close();
+        CHECK(o.value(QStringLiteral("minDiskLevel")).toInt() == 2);
+        CHECK(o.value(QStringLiteral("l0Complete")).toBool() == false);
+
+        TileStore::Manifest back;
+        CHECK(TileStore::load(key, &back));
+        CHECK(back.minDiskLevel == 2);
+
+        // 负数写不出手（writeManifest 夹到 >= 0）。
+        m.minDiskLevel = -5;
+        CHECK(TileStore::writeManifest(key, m));
+        CHECK(TileStore::load(key, &back));
+        CHECK(back.minDiskLevel == 0);
+
+        // 旧 v2 manifest（没有 minDiskLevel 字段）→ 读回 0，全层落盘口径不破坏。
+        o.remove(QStringLiteral("minDiskLevel"));
+        o.insert(QStringLiteral("version"), 2);
+        {
+            QFile w(path);
+            CHECK(w.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            w.write(QJsonDocument(o).toJson(QJsonDocument::Compact));
+        }
+        TileStore::Manifest legacy;
+        CHECK(TileStore::load(key, &legacy));
+        CHECK(legacy.minDiskLevel == 0);
+    }
+
     // 6. 目录字节统计 + 单图删除。
     {
         const auto key = makeKey(QStringLiteral("D:/x/s.png"), 400, 40);

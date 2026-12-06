@@ -616,7 +616,7 @@ if(BUILD_TESTING)
         src/RegionProvider.cpp
         src/TileRowPump.cpp)
     target_include_directories(soleview-pngfacts-test PRIVATE src)
-    target_link_libraries(soleview-pngfacts-test PRIVATE Qt6::Gui Qt6::Network)
+    target_link_libraries(soleview-pngfacts-test PRIVATE Qt6::Gui Qt6::Concurrent Qt6::Network)
     if(LIBPNG_FOUND)
         target_include_directories(soleview-pngfacts-test PRIVATE ${LIBPNG_INCLUDE_DIRS})
         target_compile_definitions(soleview-pngfacts-test PRIVATE ${SOLEVIEW_PNG_DEFS})
@@ -685,6 +685,8 @@ if(BUILD_TESTING)
     add_executable(soleview-tiffstriptile-test
         tests/unit/tiff_strip_tile_test.cpp
         src/ITileSource.h
+        src/TileStoreSource.cpp
+        src/TileStoreSource.h
         src/PyramidEngine.cpp
         src/PyramidEngine.h
         src/TiffClientIo.cpp

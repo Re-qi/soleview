@@ -212,6 +212,17 @@ public:
     int readRows(int want, uchar *dst, QString *err) override;
     bool alphaSeen() const override;
 
+    // 随机行段读取（按需层用）：从 startRow 起读 rowCount 行到 dst（紧密 rowBytes 行距）。
+    // 只解码覆盖该行段的条带，**不改** rowsRead / previewCache，因此可任意跳读。
+    // 单条带未压缩旁路直接 64 位 seek + read；压缩条带按条带内从头顺序解码，
+    // 条带首行在 startRow 之前的行解到内部临时行（LZW/Deflate + Predictor 的有状态
+    // 解压必须按条带内顺序走，但条带之间在文件里彼此独立）。
+    bool readRowRange(int startRow, int rowCount, uchar *dst, QString *err);
+
+    // 仅供测试：覆盖多线程条带解码的像素阈值（0 = 恢复默认 16 MP）。
+    // 小夹具上把阈值压低即可在几十毫秒内验证 MT 与单线程逐字节等价。
+    static void setTestMtMinPixels(quint64 minPixels);
+
     // 冷 miss 首帧：只解最多 maxStrips 个均匀分布、可独立解码的条带，盒式降采样成
     // 一张长边 ≤ maxDim 的预览，并把解出的条带缓存给随后 readRows() 的顺序全量遍复用。
     // 硬限额：maxCacheBytes 限制缓存，单条带解码缓冲另有内部上限；绝不为一条巨大条带
