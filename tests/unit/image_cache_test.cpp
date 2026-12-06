@@ -18,10 +18,12 @@
 #include "TileRowPump.h"
 
 #include <QApplication>
+#include <QColorSpace>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
+#include <QFileInfo>
 #include <QImage>
 #include <QImageIOHandler>
 #include <QImageReader>
@@ -29,7 +31,9 @@
 #include <QTemporaryDir>
 #include <QTimer>
 
+#include <cmath>
 #include <cstdio>
+#include <limits>
 
 static int g_failures = 0;
 
@@ -273,6 +277,83 @@ QString writeStripTiffRgb(const QTemporaryDir &dir, const QString &name, int w, 
     u32(0);                           // next IFD
     u16(8); u16(8); u16(8);           // BitsPerSample 数组
     f.write(QByteArray(int(pixelBytes), char(0x40)));
+    f.close();
+    return path;
+}
+
+// 普通 TIFF：先用 writeStripTiffRgb 生成一张合法的 160×120，再往尾部填 2MB
+// 垃圾，模拟「文件 >1MB 但 QImageReader 只解出小图」——旧的短边<200 启发式
+// 会误判成 RAW 内嵌预览，新的两阶段守卫必须靠 LibRaw 实证把它挡下。
+QString writePaddedSmallTiff(const QTemporaryDir &dir, const QString &name)
+{
+    const QString path = writeStripTiffRgb(dir, name, 160, 120);
+    QFile f(path);
+    CHECK_MSG(f.open(QIODevice::Append), "填充普通 TIFF 失败");
+    CHECK(f.write(QByteArray(2 * 1024 * 1024, char(0))) == 2 * 1024 * 1024);
+    f.close();
+    return path;
+}
+
+// 多页 TIFF：IFD0=160×120（小页 0），IFD1=200×150，尾部再填 2MB。
+// QImageReader 报的 size() 是小页 0，文件却 >1MB；LibRaw 认不出这是相机
+// RAW 容器，守卫必须 false，绝不能回落 loadRawImage。
+QString writeMultiPageTiff(const QTemporaryDir &dir, const QString &name)
+{
+    const QString path = dir.filePath(name);
+    QFile f(path);
+    CHECK_MSG(f.open(QIODevice::WriteOnly), "多页 TIFF 素材保存失败");
+    auto u16 = [&f](quint16 v) {
+        const char b[2] = { char(v & 0xFF), char((v >> 8) & 0xFF) };
+        f.write(b, 2);
+    };
+    auto u32 = [&f](quint32 v) {
+        const char b[4] = { char(v & 0xFF), char((v >> 8) & 0xFF),
+                            char((v >> 16) & 0xFF), char((v >> 24) & 0xFF) };
+        f.write(b, 4);
+    };
+    auto shortTag = [&](quint16 tag, quint16 value) {
+        u16(tag); u16(3); u32(1); u16(value); u16(0);
+    };
+    auto longTag = [&](quint16 tag, quint32 value) {
+        u16(tag); u16(4); u32(1); u32(value);
+    };
+
+    const int w0 = 160, h0 = 120, w1 = 200, h1 = 150;
+    const quint32 ifd0 = 8;
+    const quint32 ifd1 = ifd0 + 2 + 10 * 12 + 4;
+    const quint32 bits0 = ifd1 + 2 + 10 * 12 + 4;
+    const quint32 bits1 = bits0 + 6;
+    const quint32 px0 = bits1 + 6;
+    const quint32 px0Bytes = quint32(w0 * h0 * 3);
+    const quint32 px1 = px0 + px0Bytes;
+    const quint32 px1Bytes = quint32(w1 * h1 * 3);
+
+    auto writeIfd = [&](int w, int h, quint32 bitsOff, quint32 pxOff,
+                        quint32 pxBytes, quint32 next) {
+        u16(10);
+        longTag(256, quint32(w));
+        longTag(257, quint32(h));
+        u16(258); u16(3); u32(3); u32(bitsOff);   // BitsPerSample[3]
+        shortTag(259, 1);                        // 未压缩
+        shortTag(262, 2);                        // RGB
+        longTag(273, pxOff);
+        shortTag(277, 3);
+        longTag(278, quint32(h));
+        longTag(279, pxBytes);
+        shortTag(284, 1);                        // contiguous
+        u32(next);
+    };
+
+    f.write("II", 2);
+    u16(42);
+    u32(ifd0);
+    writeIfd(w0, h0, bits0, px0, px0Bytes, ifd1);
+    writeIfd(w1, h1, bits1, px1, px1Bytes, 0);
+    u16(8); u16(8); u16(8);
+    u16(8); u16(8); u16(8);
+    f.write(QByteArray(int(px0Bytes), char(0x40)));
+    f.write(QByteArray(int(px1Bytes), char(0x80)));
+    f.write(QByteArray(2 * 1024 * 1024, char(0)));
     f.close();
     return path;
 }
@@ -1137,6 +1218,78 @@ int main(int argc, char **argv)
     }
 
     BootPreloader::reset();
+
+    // —— PR-1 A：cam_mul 安全回退判定（valid / 零 / 负 / NaN / Inf） ——
+    {
+        const float fujiXt1[] = { 0.541f, 0.302f, 0.540f, 0.0f }; // 第4通道0不算无效
+        const float zero[] = { 0.0f, 1.0f, 1.0f, 1.0f };
+        const float negative[] = { 1.0f, -1.0f, 1.0f, 1.0f };
+        const float nan[] = { 1.0f, std::numeric_limits<float>::quiet_NaN(), 1.0f, 1.0f };
+        const float inf[] = { 1.0f, 1.0f, std::numeric_limits<float>::infinity(), 1.0f };
+        const float kodakDcs460d[] = { 0.0f, 1.0f, 0.0f, 0.0f }; // 实测 DCS460D
+        CHECK(hasValidCameraWb(fujiXt1));
+        CHECK(!hasValidCameraWb(zero));
+        CHECK(!hasValidCameraWb(negative));
+        CHECK(!hasValidCameraWb(nan));
+        CHECK(!hasValidCameraWb(inf));
+        CHECK(!hasValidCameraWb(kodakDcs460d));
+        CHECK(!hasValidCameraWb(nullptr));
+    }
+
+    // —— PR-1 B：TIFF 容器 RAW 兜底守卫负例（普通 / 多页 / 大图 / 非 tif） ——
+    // 守卫返回 false 即证明 ImageCache 的调用点绝不会进 loadRawImage。
+    {
+        const QString padded = writePaddedSmallTiff(tmp, QStringLiteral("pr1-padded-small.tif"));
+        const QSize paddedSize = QImageReader(padded).size();
+        CHECK(paddedSize == QSize(160, 120));
+        CHECK(QFileInfo(padded).size() > 1024 * 1024);
+        CHECK(!isTiffContainerRawPreview(padded, paddedSize));
+
+        const QString multi = writeMultiPageTiff(tmp, QStringLiteral("pr1-multipage.tif"));
+        const QSize multiSize = QImageReader(multi).size();
+        CHECK(multiSize == QSize(160, 120));   // 小页 0
+        CHECK(QFileInfo(multi).size() > 1024 * 1024);
+        CHECK(!isTiffContainerRawPreview(multi, multiSize));
+
+        const QString small = writeStripTiffRgb(tmp, QStringLiteral("pr1-small.tif"), 64, 48);
+        CHECK(!isTiffContainerRawPreview(small, QImageReader(small).size()));
+        const QString png = writePng(tmp, QStringLiteral("pr1-not-tiff.png"),
+                                     QSize(64, 48), Qt::red);
+        CHECK(!isTiffContainerRawPreview(png, QSize(64, 48)));
+
+        // 短边 >512：模拟 9000×8000 平铺 TIFF / 巨幅 TIFF，Stage 1 直接挡下。
+        const QString big = writeStripTiffRgb(tmp, QStringLiteral("pr1-big.tif"), 600, 600);
+        CHECK(!isTiffContainerRawPreview(big, QSize(600, 600)));
+
+        CHECK(!isTiffContainerRawPreview(padded, QSize()));
+        CHECK(!isTiffContainerRawPreview(padded, QSize(-1, 100)));
+    }
+
+    // —— PR-1 C：RAW 内嵌缩略图 AdobeRGB → sRGB 归一（worker 线程内完成） ——
+    {
+        QImage adobe(8, 8, QImage::Format_RGB888);
+        adobe.fill(QColor(200, 60, 40));
+        adobe.setColorSpace(QColorSpace(QColorSpace::AdobeRgb));
+        CHECK(adobe.colorSpace().isValid());
+        CHECK(adobe.colorSpace() == QColorSpace(QColorSpace::AdobeRgb));
+
+        const QImage normalized = normalizeRawThumbnailColorSpace(adobe);
+        CHECK(!normalized.isNull());
+        CHECK(normalized.colorSpace() == QColorSpace::SRgb);
+        CHECK(normalized.pixel(4, 4) != adobe.pixel(4, 4));   // 像素确实被转换
+
+        QImage srgb(8, 8, QImage::Format_RGB888);
+        srgb.fill(QColor(200, 60, 40));
+        srgb.setColorSpace(QColorSpace::SRgb);
+        const QImage same = normalizeRawThumbnailColorSpace(srgb);
+        CHECK(same.colorSpace() == QColorSpace::SRgb);
+        CHECK(same.pixel(4, 4) == srgb.pixel(4, 4));
+
+        QImage noCs(8, 8, QImage::Format_RGB888);
+        noCs.fill(Qt::green);
+        CHECK(normalizeRawThumbnailColorSpace(noCs).pixel(4, 4) == noCs.pixel(4, 4));
+        CHECK(normalizeRawThumbnailColorSpace(QImage()).isNull());
+    }
 
     if (g_failures == 0) {
         std::printf("imagecache.pure: PASS\n");
