@@ -20,7 +20,8 @@ namespace ExtraImageLoader {
 
 // 扩展名是否属于本模块主解码路径（跳过 QImageReader 直接走 ExtraImageLoader）。
 // 包含：qoi, hdr, pic, dds, jxr, wdp, hdp, wmf, emf, ani, pcx, sgi, rgb, rgba,
-// bw, int, inta, pam, pfm, ras, sun, ff, xwd, dpx, apng,
+// bw, int, inta, pam, pfm, pbm, pgm, ppm, pnm, xbm, xpm, ras, sun, ff, xwd,
+// dpx, apng,
 // 以及 T3 的 jp2, j2k, j2c, jpf, jpx, jxl, exr, kra, ora。
 bool isExtraPath(const QString &path);
 

@@ -8,6 +8,7 @@
 #include "SvgLoader.h"
 
 #include <QApplication>
+#include <QColor>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -37,6 +38,29 @@ static int g_failures = 0;
             std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
         } \
     } while (0)
+
+// 把合成字节写成临时文件再走 ExtraImageLoader::load（派发按扩展名）。
+static QImage decodeFormat(QTemporaryDir &dir, const QString &name, const QByteArray &bytes,
+                           LoadErrorCategory *cat = nullptr, QString *err = nullptr)
+{
+    const QString path = dir.filePath(name);
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly)) {
+        ++g_failures;
+        return QImage();
+    }
+    if (f.write(bytes) != bytes.size()) {
+        ++g_failures;
+        return QImage();
+    }
+    f.close();
+    return ExtraImageLoader::load(path, QSize(), err, cat);
+}
+
+static bool sameColor(const QImage &img, int x, int y, int r, int g, int b, int alpha = 255)
+{
+    return img.pixelColor(x, y) == QColor(r, g, b, alpha);
+}
 
 #ifdef Q_OS_WIN
 static bool createTestJxr(const QString &outPath)
@@ -311,6 +335,318 @@ int main(int argc, char **argv)
                 std::fprintf(stderr, "Expected null for %s, got %dx%d\n", badName, img.width(), img.height());
             }
             CHECK(img.isNull());
+        }
+    }
+
+    // 9. Netpbm P1–P6：ASCII / 二进制 / 注释 / maxval / 边界与异常
+    {
+        QTemporaryDir tmp;
+        CHECK(tmp.isValid());
+
+        // P1：ASCII bitmap，1=黑 0=白，行尾注释也跳过
+        {
+            const QByteArray data("P1\n# header\n3 2\n1 0 1 # tail\n0 1 0\n");
+            const QImage img = decodeFormat(tmp, QStringLiteral("t.pbm"), data);
+            CHECK(!img.isNull());
+            if (!img.isNull()) {
+                CHECK(img.format() == QImage::Format_Grayscale8);
+                CHECK(img.width() == 3 && img.height() == 2);
+                CHECK(sameColor(img, 0, 0, 0, 0, 0));
+                CHECK(sameColor(img, 1, 0, 255, 255, 255));
+                CHECK(sameColor(img, 2, 0, 0, 0, 0));
+                CHECK(sameColor(img, 0, 1, 255, 255, 255));
+                CHECK(sameColor(img, 1, 1, 0, 0, 0));
+            }
+        }
+        // P2：ASCII graymap，任意 maxval 15 + token 间注释
+        {
+            const QByteArray data("P2\n# a\n2 # b\n1\n# c\n15\n0 15\n");
+            const QImage img = decodeFormat(tmp, QStringLiteral("t.pgm"), data);
+            CHECK(!img.isNull());
+            if (!img.isNull()) {
+                CHECK(img.width() == 2 && img.height() == 1);
+                CHECK(sameColor(img, 0, 0, 0, 0, 0));
+                CHECK(sameColor(img, 1, 0, 255, 255, 255));
+            }
+        }
+        // P3：ASCII pixmap
+        {
+            const QByteArray data("P3\n2 1\n255\n255 0 0 0 128 0\n");
+            const QImage img = decodeFormat(tmp, QStringLiteral("t.ppm"), data);
+            CHECK(!img.isNull());
+            if (!img.isNull()) {
+                CHECK(img.format() == QImage::Format_RGB888);
+                CHECK(sameColor(img, 0, 0, 255, 0, 0));
+                CHECK(sameColor(img, 1, 0, 0, 128, 0));
+            }
+        }
+        // P4：二进制 bitmap，MSB-first + 每行补齐；9 像素/行需 2 字节/行
+        {
+            QByteArray data("P4\n9 2\n");
+            data.append(char(0x80)); data.append(char(0x00));   // x0 黑（bit7）
+            data.append(char(0x01)); data.append(char(0x00));   // x7 黑（bit0）
+            const QImage img = decodeFormat(tmp, QStringLiteral("t4.pbm"), data);
+            CHECK(!img.isNull());
+            if (!img.isNull()) {
+                CHECK(img.width() == 9 && img.height() == 2);
+                CHECK(sameColor(img, 0, 0, 0, 0, 0));
+                CHECK(sameColor(img, 7, 0, 255, 255, 255));
+                CHECK(sameColor(img, 7, 1, 0, 0, 0));
+                CHECK(sameColor(img, 0, 1, 255, 255, 255));
+                CHECK(sameColor(img, 8, 1, 255, 255, 255));
+            }
+        }
+        // P5 8bit：像素首字节恰为 0x20/0x0A，头部后只能吃一个空白
+        {
+            QByteArray data("P5\n2 1\n255\n");
+            data.append(char(0x20)); data.append(char(0x0A));
+            const QImage img = decodeFormat(tmp, QStringLiteral("t5.pgm"), data);
+            CHECK(!img.isNull());
+            if (!img.isNull()) {
+                CHECK(sameColor(img, 0, 0, 32, 32, 32));
+                CHECK(sameColor(img, 1, 0, 10, 10, 10));
+            }
+        }
+        // P5 16bit big-endian，maxval 1023
+        {
+            QByteArray data("P5\n2 1\n1023\n");
+            data.append(char(0x00)); data.append(char(0x00));
+            data.append(char(0x03)); data.append(char(0xFF));
+            const QImage img = decodeFormat(tmp, QStringLiteral("t5w.pgm"), data);
+            CHECK(!img.isNull());
+            if (!img.isNull()) {
+                CHECK(sameColor(img, 0, 0, 0, 0, 0));
+                CHECK(sameColor(img, 1, 0, 255, 255, 255));
+            }
+        }
+        // P1 连续位（无空格 "101"）与 # 注释贴数字
+        {
+            const QImage img = decodeFormat(tmp, QStringLiteral("t1p.pbm"),
+                                            QByteArray("P1\n3#c\n1\n101\n"));
+            CHECK(!img.isNull());
+            if (!img.isNull()) {
+                CHECK(img.width() == 3 && img.height() == 1);
+                CHECK(sameColor(img, 0, 0, 0, 0, 0));
+                CHECK(sameColor(img, 1, 0, 255, 255, 255));
+                CHECK(sameColor(img, 2, 0, 0, 0, 0));
+            }
+        }
+        // P6 8bit
+        {
+            QByteArray data("P6\n2 1\n255\n");
+            data.append(char(0xFF)); data.append(char(0x00)); data.append(char(0x00));
+            data.append(char(0x00)); data.append(char(0x80)); data.append(char(0x00));
+            const QImage img = decodeFormat(tmp, QStringLiteral("t6.ppm"), data);
+            CHECK(!img.isNull());
+            if (!img.isNull()) {
+                CHECK(sameColor(img, 0, 0, 255, 0, 0));
+                CHECK(sameColor(img, 1, 0, 0, 128, 0));
+            }
+        }
+        // P6 16bit big-endian，maxval 65535
+        {
+            QByteArray data("P6\n1 1\n65535\n");
+            data.append(char(0xFF)); data.append(char(0xFF));   // R = 65535
+            data.append(char(0x00)); data.append(char(0x00));   // G = 0
+            data.append(char(0xFF)); data.append(char(0xFF));   // B = 65535
+            const QImage img = decodeFormat(tmp, QStringLiteral("t6w.ppm"), data);
+            CHECK(!img.isNull());
+            if (!img.isNull()) CHECK(sameColor(img, 0, 0, 255, 0, 255));
+        }
+        // 截断 / 非法 maxval / 非法采样 / 二进制边界缺空白 / 超大尺寸
+        {
+            LoadErrorCategory cat = LoadErrorCategory::None;
+            QImage img = decodeFormat(tmp, QStringLiteral("bad1.pgm"),
+                                      QByteArray("P5\n3 1\n255\n") + QByteArray(2, char(0x01)),
+                                      &cat);
+            CHECK(img.isNull() && cat == LoadErrorCategory::Corrupt);
+
+            cat = LoadErrorCategory::None;
+            img = decodeFormat(tmp, QStringLiteral("bad2.ppm"),
+                               QByteArray("P6\n1 1\n0\n") + QByteArray(3, char(0x01)),
+                               &cat);
+            CHECK(img.isNull() && cat == LoadErrorCategory::Corrupt);
+
+            cat = LoadErrorCategory::None;
+            img = decodeFormat(tmp, QStringLiteral("bad3.pbm"), QByteArray("P1\n1 1\n2\n"), &cat);
+            CHECK(img.isNull() && cat == LoadErrorCategory::Corrupt);
+
+            cat = LoadErrorCategory::None;
+            QByteArray noSep("P5\n1 1\n255");
+            noSep.append(char(0x01));
+            img = decodeFormat(tmp, QStringLiteral("bad4.pgm"), noSep, &cat);
+            CHECK(img.isNull() && cat == LoadErrorCategory::Corrupt);
+
+            cat = LoadErrorCategory::None;
+            img = decodeFormat(tmp, QStringLiteral("huge.pgm"),
+                               QByteArray("P5\n99999 99999\n255\n"), &cat);
+            CHECK(img.isNull() && cat == LoadErrorCategory::TooLarge);
+        }
+    }
+
+    // 10. XBM：LSB-first、非 8 倍数宽度的行填充、十进制/十六进制混用与异常
+    {
+        QTemporaryDir tmp;
+        CHECK(tmp.isValid());
+        {
+            const QByteArray data("#define icon_width 9\n#define icon_height 2\n"
+                                  "static char icon_bits[] = {\n0x80, 0x00,\n0x01, 0x00\n};\n");
+            const QImage img = decodeFormat(tmp, QStringLiteral("t.xbm"), data);
+            CHECK(!img.isNull());
+            if (!img.isNull()) {
+                CHECK(img.format() == QImage::Format_Grayscale8);
+                CHECK(img.width() == 9 && img.height() == 2);
+                // XBM 是 LSB-first：0x80 -> x7 黑，0x01 -> x0 黑。
+                CHECK(sameColor(img, 7, 0, 0, 0, 0));
+                CHECK(sameColor(img, 0, 0, 255, 255, 255));
+                CHECK(sameColor(img, 0, 1, 0, 0, 0));
+                CHECK(sameColor(img, 8, 1, 255, 255, 255));   // 行尾补位恒白
+            }
+        }
+        {
+            const QByteArray data("#define b_width 8\n#define b_height 1\n"
+                                  "static char b_bits[] = { 255, 0x00 };\n");
+            const QImage img = decodeFormat(tmp, QStringLiteral("t2.xbm"), data);
+            CHECK(!img.isNull());
+            if (!img.isNull()) {
+                CHECK(sameColor(img, 0, 0, 0, 0, 0));   // 十进制 255 全黑
+                CHECK(sameColor(img, 7, 0, 0, 0, 0));
+            }
+        }
+        // XBM #define 后接制表符
+        {
+            const QByteArray data("#define t_width\t3\n#define t_height\t1\n"
+                                  "static char t_bits[] = { 0x05 };\n");
+            const QImage img = decodeFormat(tmp, QStringLiteral("t3.xbm"), data);
+            CHECK(!img.isNull());
+            if (!img.isNull()) {
+                CHECK(img.width() == 3 && img.height() == 1);
+                CHECK(sameColor(img, 0, 0, 0, 0, 0));
+                CHECK(sameColor(img, 1, 0, 255, 255, 255));
+                CHECK(sameColor(img, 2, 0, 0, 0, 0));
+            }
+        }
+        {
+            LoadErrorCategory cat = LoadErrorCategory::None;
+            QImage img = decodeFormat(tmp, QStringLiteral("bad.xbm"),
+                                      QByteArray("#define x_width 8\nstatic char x_bits[]={0xff};"),
+                                      &cat);
+            CHECK(img.isNull() && cat == LoadErrorCategory::Corrupt);
+            cat = LoadErrorCategory::None;
+            img = decodeFormat(tmp, QStringLiteral("trunc.xbm"),
+                               QByteArray("#define x_width 16\n#define x_height 1\n"
+                                          "static char x_bits[]={0xff};"), &cat);
+            CHECK(img.isNull() && cat == LoadErrorCategory::Corrupt);
+            cat = LoadErrorCategory::None;
+            img = decodeFormat(tmp, QStringLiteral("invalid.xbm"),
+                               QByteArray("#define x_width 8\n#define x_height 1\n"
+                                          "static char x_bits[]={0xzz};"), &cat);
+            CHECK(img.isNull() && cat == LoadErrorCategory::Corrupt);
+        }
+    }
+
+    // 11. XPM：cpp=1/2、None 透明、#RGB/#RRGGBB/#RRRRGGGGBBBB/命名色/g 回退与异常
+    {
+        QTemporaryDir tmp;
+        CHECK(tmp.isValid());
+        {
+            const QByteArray data("static char *x[] = {\n"
+                                  "\"2 1 2 1\",\n"
+                                  "\"a c #FF0000\",\n"
+                                  "\"b c None\",\n"
+                                  "\"ab\"\n};\n");
+            const QImage img = decodeFormat(tmp, QStringLiteral("t.xpm"), data);
+            CHECK(!img.isNull());
+            if (!img.isNull()) {
+                CHECK(img.format() == QImage::Format_ARGB32);
+                CHECK(sameColor(img, 0, 0, 255, 0, 0, 255));
+                CHECK(sameColor(img, 1, 0, 0, 0, 0, 0));
+            }
+        }
+        {
+            const QByteArray data("static char *x[] = {\n"
+                                  "\"4 1 4 2\",\n"
+                                  "\"aa c red\",\n"
+                                  "\"bb c #0f0\",\n"
+                                  "\"cc c #FFFF00000000\",\n"
+                                  "\"dd g #808080\",\n"
+                                  "\"aabbccdd\"\n};\n");
+            const QImage img = decodeFormat(tmp, QStringLiteral("t2.xpm"), data);
+            CHECK(!img.isNull());
+            if (!img.isNull()) {
+                CHECK(img.width() == 4 && img.height() == 1);
+                CHECK(sameColor(img, 0, 0, 255, 0, 0, 255));
+                CHECK(sameColor(img, 1, 0, 0, 255, 0, 255));
+                CHECK(sameColor(img, 2, 0, 255, 0, 0, 255));
+                CHECK(sameColor(img, 3, 0, 128, 128, 128, 255));
+            }
+        }
+        // XPM 注释含引号、多键混写（s/m/c，优先 c）与带空格色名 "light gray"
+        {
+            const QByteArray data("/* \"fake header comment\" */\n"
+                                  "// \"line comment\"\n"
+                                  "static char *x[] = {\n"
+                                  "\"2 1 2 1\",\n"
+                                  "\"a s bg m black c light gray\",\n"
+                                  "\"b m white c #112233\",\n"
+                                  "\"ab\"\n};\n");
+            const QImage img = decodeFormat(tmp, QStringLiteral("t3.xpm"), data);
+            CHECK(!img.isNull());
+            if (!img.isNull()) {
+                CHECK(img.width() == 2 && img.height() == 1);
+                CHECK(sameColor(img, 0, 0, 211, 211, 211, 255));
+                CHECK(sameColor(img, 1, 0, 0x11, 0x22, 0x33, 255));
+            }
+        }
+        {
+            LoadErrorCategory cat = LoadErrorCategory::None;
+            QImage img = decodeFormat(tmp, QStringLiteral("bad.xpm"),
+                                      QByteArray("static char *x[] = {\"2 1 1 1\",\"a c red\",\"a\"};"),
+                                      &cat);
+            CHECK(img.isNull() && cat == LoadErrorCategory::Corrupt);
+            cat = LoadErrorCategory::None;
+            img = decodeFormat(tmp, QStringLiteral("bad2.xpm"),
+                               QByteArray("static char *x[] = {\"1 1 1 1\",\"a c notacolor\",\"b\"};"),
+                               &cat);
+            CHECK(img.isNull() && cat == LoadErrorCategory::Corrupt);
+            cat = LoadErrorCategory::None;
+            img = decodeFormat(tmp, QStringLiteral("bad3.xpm"),
+                               QByteArray("static char *x[] = {\"1 1 1 1\",\"a c red\",\"b\"};"),
+                               &cat);
+            CHECK(img.isNull() && cat == LoadErrorCategory::Corrupt);
+        }
+    }
+
+    // 12. 白名单：新格式走 ExtraImageLoader；jpm 实测被 libopenjp2 拒绝，不暴露。
+    {
+        const QStringList allExts = DirectoryLoader::imageExtensions();
+        for (const char *ext : { "*.pbm", "*.pgm", "*.ppm", "*.pnm", "*.xbm", "*.xpm" }) {
+            const QString pattern = QLatin1String(ext);
+            CHECK(allExts.contains(pattern));
+            CHECK(ExtraImageLoader::isExtraPath(QStringLiteral("a.") + pattern.mid(1)));
+        }
+        CHECK(!ExtraImageLoader::isExtraPath(QStringLiteral("a.jpm")));
+        CHECK(allExts.contains(QStringLiteral("*.jfif")));
+        CHECK(allExts.contains(QStringLiteral("*.jfi")));
+        CHECK(allExts.contains(QStringLiteral("*.jif")));
+    }
+
+    // 13. 真 JPEG 字节另存 .jfif/.jfi/.jif：现有 QImageReader 内容嗅探仍可用
+    {
+        QTemporaryDir tmp;
+        CHECK(tmp.isValid());
+        QImage src(16, 12, QImage::Format_RGB888);
+        src.fill(QColor(220, 20, 20));   // 整幅强红，避开 JPEG 色度子采样对单像素的影响
+        for (const char *name : { "jpeg.jfif", "jpeg.jfi", "jpeg.jif" }) {
+            const QString path = tmp.filePath(QLatin1String(name));
+            CHECK(src.save(path, "JPEG"));
+            QImageReader reader(path);
+            const QImage img = reader.read();
+            CHECK(!img.isNull());
+            if (!img.isNull()) {
+                CHECK(img.width() == 16 && img.height() == 12);
+                CHECK(img.pixelColor(8, 6).red() > 128);
+            }
         }
     }
 
