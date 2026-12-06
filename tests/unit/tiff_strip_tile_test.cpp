@@ -21,6 +21,7 @@
 #include "TileStore.h"
 
 #include <QColorSpace>
+#include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
@@ -415,6 +416,17 @@ int main(int argc, char **argv)
 {
     qputenv("QT_QPA_PLATFORM", "offscreen");
     QGuiApplication app(argc, argv);
+
+    // GUI 预览状态回归的隔离夹具：9000×8000 LZW 条带 TIFF（wantsOverview 为真，
+    // 走 openTiledStore 冷 miss 路径）。只写测试工作目录，不碰真实素材。
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--make-preview-fixture")) {
+        const QString out = QString::fromLocal8Bit(argv[2]);
+        QDir().mkpath(QFileInfo(out).absolutePath());
+        const QImage img = makeGradient(9000, 8000);
+        const QString path = writeStripTiff(QFileInfo(out).absolutePath(),
+                                            QFileInfo(out).fileName(), img, 5, 16, 3, -1);
+        return path.isEmpty() ? 1 : 0;
+    }
 
     QTemporaryDir tmp;
     CHECK(tmp.isValid());

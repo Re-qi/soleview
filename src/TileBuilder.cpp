@@ -16,6 +16,7 @@
 #include <QImageReader>
 #include <QLockFile>
 #include <QSet>
+#include <QThread>
 #include <QVector>
 #include <QtConcurrent>
 #include <QMutex>
@@ -804,6 +805,7 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
     // 失败/取消/非 TIFF 一律跳过，继续原路径；ICC 由预览自身用同一 profile 转 sRGB，
     // 最终全量遍仍按每带转换。预览不落盘、不标 complete，也不改随后的全量遍。
     // 解出的条带由 pump 缓存给全量遍复用。
+    bool tiffPreviewEmitted = false;
     if (info.format == TileRowPump::Format::Tiff && onOverview) {
         const int viewLong = (previewSize.isValid() && previewSize.width() > 0
                               && previewSize.height() > 0)
@@ -835,7 +837,17 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
                                 QString::number(double(previewCache) / (1024.0 * 1024.0),
                                                 'f', 1));
                 onOverview(preview);
+                tiffPreviewEmitted = true;
             }
+        }
+    }
+    // QA 定点回归用：早帧回投后把全量遍按住一段时间，给 GUI 侧留出确定窗口
+    // 检查「预览只显示、不写源图」。正式运行不设该环境变量，零开销。
+    if (tiffPreviewEmitted) {
+        const int holdMs = qEnvironmentVariableIntValue(
+            "SOLEVIEW_TILE_TEST_HOLD_AFTER_PREVIEW_MS");
+        if (holdMs > 0) {
+            QThread::msleep(static_cast<unsigned long>(holdMs));
         }
     }
 

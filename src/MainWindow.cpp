@@ -3679,7 +3679,7 @@ QMenu *MainWindow::buildContextMenu()
     // 通过 CtxMenu 动态属性挂上去，不改动作本体文字，同一动作挂在顶栏其他
     // 菜单不受本次视觉重构影响。每次弹菜单现读配置（下一次打开即生效）。
     const Config &cfg = Config::instance();
-    const bool hasImage = !m_currentImage.isNull();
+    const bool hasImage = !m_currentImage.isNull() || previewPixelsPending();
 
     auto *menu = new CtxMenu(this);
     menu->setMinWidth(256);
@@ -4935,6 +4935,9 @@ void MainWindow::loadAsync(const QString &path, bool preempt)
     m_pyramidProbePath.clear();
     m_hdrRefreshPath.clear();
     m_currentPath = path;
+    // 新加载开始：旧的瓦片早帧/快速预览状态一律作废，防止迟到遮挡或动作卡死。
+    clearTilePreviewState();
+    m_previewOnlyPath.clear();
     // #67：每次显式跳转/翻页开一条新的性能时间线（open 时刻 = 请求时刻）。
     perfBeginLoad(path);
     m_frames->clear();
@@ -5054,6 +5057,12 @@ QSize MainWindow::currentImageLogicalSize() const
 {
     if (pyramidActive()) {
         return m_pyramid->info().size();
+    }
+    // 瓦片冷开早帧：源图尺寸从预览 QImage 的 sourceWidth/sourceHeight 取，
+    // 但位图本身仍是稀疏预览；状态栏/100% 标尺不能退回上一张。
+    if (!m_tilePreviewPath.isEmpty() && m_tilePreviewPath == m_currentPath
+        && m_previewSourceSize.isValid()) {
+        return m_previewSourceSize;
     }
     // #73：大图走全览降采样时，画布里的位图比源图小，但文件的真实像素尺寸是
     // 挂在图上的 sourceWidth/sourceHeight。状态栏与 100% 必须按源尺寸报，
@@ -5241,6 +5250,10 @@ void MainWindow::openTiledStore(const QString &path, const QSize &previewSize,
     m_pendingSpreadSecond.clear();
     m_previewOnlyPath.clear();
     m_pyramidPath = path;   // pyramidActive() 依赖它，否则逻辑尺寸退回 overview 尺寸
+    // 瓦片冷开：从建层开始到 installPngTile 装源之间，画布上的早帧/2048 总览
+    // 都不是全分辨率；登记为像素动作待完成态。
+    m_tilePreviewPath = path;
+    m_previewSourceSize = info.size();
     m_loadFailed = false;
     hideLoadStatus();
     if (m_currentImage.isNull() && m_emptyState) {
@@ -5413,7 +5426,15 @@ void MainWindow::openTiledStore(const QString &path, const QSize &previewSize,
                 }
                 guard->m_canvas->setTileRequestsEnabled(false);
                 guard->m_cache->setTileManaged(path, false);   // overview 帧不是瓦片源
-                guard->showImage(overview, path, /*preview=*/false);
+                if (overview.text(QStringLiteral("soleview/previewKind"))
+                    == QLatin1String("tiff-sparse")) {
+                    // 稀疏早帧：只显示，不写 m_sourceImage/m_currentImage。
+                    guard->showTilePreview(overview, path);
+                } else {
+                    // 既有末尾 2048 总览：仍走完整装图（此时 m_tilePreviewPath 还在，
+                    // 像素动作继续被拦住，直到 installPngTile 装好瓦片源）。
+                    guard->showImage(overview, path, /*preview=*/false);
+                }
             }, Qt::QueuedConnection);
         }, useIcc, previewSize);
     }));
@@ -6330,6 +6351,9 @@ void MainWindow::onLoadFailed(const QString &path, const QString &error,
 
     // 失败文案统一落到既有持久提示（空状态 / 页码旁浮标签），不加新控件。
     auto showFailure = [this](const QString &text) {
+        // 失败一律解除瓦片早帧/快速预览待完成态，防止按钮或迟到帧被卡在预览语义。
+        clearTilePreviewState();
+        m_previewOnlyPath.clear();
         // 与 showImage 对称：同步失败同样会早于 main.cpp 的 deferPaint 判定，
         // 不清标志会白锁窗口 500 ms。
         m_startupFastPreview = false;
@@ -6544,6 +6568,53 @@ void MainWindow::positionLoadStatus()
     }
 }
 
+// 瓦片冷开早帧：明确「仅显示」语义。不能走 showImage 的完整装图分支，否则
+// 633×307 的稀疏帧会写进 m_sourceImage/m_currentImage，保存/复制/旋转会误用。
+// 这里复用 PNG 快帧的 preview 显示通路，并额外留下 m_tilePreviewPath，直到
+// installPngTile 把瓦片源真正装好；这段时间像素动作由 guardPreviewPixels 拦住。
+void MainWindow::showTilePreview(const QImage &image, const QString &path)
+{
+    if (image.isNull() || path.isEmpty() || !m_canvas) {
+        return;
+    }
+    m_tilePreviewPath = path;
+    const int sw = image.text(QStringLiteral("soleview/sourceWidth")).toInt();
+    const int sh = image.text(QStringLiteral("soleview/sourceHeight")).toInt();
+    m_previewSourceSize = (sw > 0 && sh > 0) ? QSize(sw, sh) : QSize();
+    m_loadFailed = false;
+    hideLoadStatus();
+    showImage(image, path, /*preview=*/true);
+    updateInfoOverlay();
+}
+
+void MainWindow::clearTilePreviewState()
+{
+    m_tilePreviewPath.clear();
+    m_previewSourceSize = QSize(0, 0);
+}
+
+bool MainWindow::previewPixelsPending() const
+{
+    if (!m_currentPath.isEmpty() && m_tilePreviewPath == m_currentPath
+        && !m_tilePreviewPath.isEmpty()) {
+        return true;
+    }
+    return !m_currentPath.isEmpty() && m_previewOnlyPath == m_currentPath
+           && !m_previewOnlyPath.isEmpty();
+}
+
+bool MainWindow::guardPreviewPixels(const QString &action)
+{
+    if (!previewPixelsPending()) {
+        return false;
+    }
+    if (m_toast) {
+        m_toast->showMessage(tr("高清画面尚未完成，暂不能%1").arg(action),
+                             Chrome::Toast::Tone::Info);
+    }
+    return true;
+}
+
 void MainWindow::showImage(const QImage &image, const QString &path, bool preview,
                            bool fitAfter)
 {
@@ -6599,6 +6670,10 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
         QTimer::singleShot(260, this, [this, upgradePath]() {
             if (!m_cache || upgradePath != m_currentPath
                 || m_previewOnlyPath != upgradePath) {
+                return;
+            }
+            // 瓦片冷开自己会沿原全量建层装源；绝不能在后台再抢跑一次整图解码。
+            if (!m_tilePreviewPath.isEmpty() && m_tilePreviewPath == upgradePath) {
                 return;
             }
             m_cache->requestFull(upgradePath, m_lastPreviewSize, false, false);
@@ -6678,6 +6753,19 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
     }
     m_currentImage = display;
     m_displayedPyramid = pyramidActive() && path == m_pyramidPath;
+    if (!m_tilePreviewPath.isEmpty() && m_tilePreviewPath == path) {
+        if (m_displayedPyramid) {
+            // 瓦片源已装好：从现在起走既有瓦片模式，像素动作恢复由 m_displayedPyramid 决定。
+            clearTilePreviewState();
+        } else {
+            // 非瓦片全量回退：全分辨率帧一到就解除预览态；2048 总览（宽 < 源宽）
+            // 继续被预览态保护，直到 installPngTile。
+            const int sw = display.text(QStringLiteral("soleview/sourceWidth")).toInt();
+            if (sw <= 0 || display.width() >= sw) {
+                clearTilePreviewState();
+            }
+        }
+    }
     if (m_displayedPyramid) {
         m_spreadSinglePages.insert(path);
     }
@@ -9999,6 +10087,35 @@ void MainWindow::runSmokeCommand(const QString &cmd)
             actToggleMeta->setChecked(true);
         }
     }
+    else if (c == QLatin1String("noop")) {
+        // 冒烟定时序列的占位命令（用于把两条 previewstate 拉开）。
+    }
+    else if (c == QLatin1String("previewstate")) {
+        // 定向回归探针：只读状态，不改图、不写源。字段供 CTest 断言。
+        QDir().mkpath(QStringLiteral("Temp"));
+        QFile f(QStringLiteral("Temp/preview-state.txt"));
+        if (f.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
+            QTextStream ts(&f);
+            const bool pending = !m_tilePreviewPath.isEmpty()
+                                 && m_tilePreviewPath == m_currentPath;
+            const bool previewOnly = !m_previewOnlyPath.isEmpty()
+                                     && m_previewOnlyPath == m_currentPath;
+            ts << "pending=" << (pending ? 1 : 0)
+               << " previewOnly=" << (previewOnly ? 1 : 0)
+               << " tile=" << (m_displayedPyramid ? 1 : 0)
+               << " guarded=" << (previewPixelsPending() ? 1 : 0)
+               << " srcw=" << m_sourceImage.width()
+               << " srch=" << m_sourceImage.height()
+               << " curw=" << m_currentImage.width()
+               << " curh=" << m_currentImage.height()
+               << " lastw=" << m_lastShownPixelSize.width()
+               << " lasth=" << m_lastShownPixelSize.height()
+               << " srcsize=" << m_previewSourceSize.width()
+               << "x" << m_previewSourceSize.height()
+               << " netrot=" << m_netRotation << "\n";
+            f.close();
+        }
+    }
     // 验收探针：切换信息 HUD 可见性（= Tab 真实链路：showHud/dismiss+菜单同步），
     // 验证折叠态跨翻图/重开保持
     else if (c == QLatin1String("infotoggle")) {
@@ -12130,6 +12247,9 @@ void MainWindow::rotateImage(int degrees)
     if (m_sourceImage.isNull() || !m_canvas) {
         return;
     }
+    if (guardPreviewPixels(tr("旋转"))) {
+        return;
+    }
     const QPointF n = m_canvas->viewCenterNormalized();
 
     // 净角度累加后取模：反复转 90° 四次回到 0，且每次都从**源图**重算，
@@ -12189,6 +12309,9 @@ void MainWindow::resetGeometry()
     if (m_sourceImage.isNull() || !m_canvas) {
         return;
     }
+    if (guardPreviewPixels(tr("旋转复位"))) {
+        return;
+    }
     if (m_netRotation == 0 && !m_flipH && !m_flipV) {
         if (m_toast) {
             m_toast->showMessage(tr("图像未旋转"));
@@ -12218,6 +12341,9 @@ void MainWindow::onFlipH()
     if (m_sourceImage.isNull()) {
         return;
     }
+    if (guardPreviewPixels(tr("翻转"))) {
+        return;
+    }
     const QPointF n = m_canvas->viewCenterNormalized();
     m_flipH = !m_flipH;
     m_composedOrientation = RotateLossless::composeFlipH(m_composedOrientation);
@@ -12229,6 +12355,9 @@ void MainWindow::onFlipH()
 void MainWindow::onFlipV()
 {
     if (m_sourceImage.isNull()) {
+        return;
+    }
+    if (guardPreviewPixels(tr("翻转"))) {
         return;
     }
     const QPointF n = m_canvas->viewCenterNormalized();
@@ -12277,6 +12406,9 @@ void MainWindow::trySaveLossless()
     if (m_currentPath.isEmpty() || m_sourceImage.isNull()) {
         return;
     }
+    if (guardPreviewPixels(tr("无损保存"))) {
+        return;
+    }
     const RotateLossless::Probe probe = RotateLossless::probe(m_currentPath);
     if (!probe.supported) {
         if (!m_autoSaveSkipSeen.contains(probe.reason)) {
@@ -12320,6 +12452,9 @@ void MainWindow::trySaveLossless()
 
 void MainWindow::onEffect(int mode)
 {
+    if (guardPreviewPixels(tr("图片效果"))) {
+        return;
+    }
     m_effect = mode;
     applyEffect();
 }
@@ -12335,6 +12470,10 @@ void MainWindow::applyEffect()
 void MainWindow::applyAdjustments(const QPointF &anchor)
 {
     if (m_originalImage.isNull()) {
+        return;
+    }
+    // 最后一道防线：预览/总览未装源时，任何像素派生都不得覆盖画面。
+    if (previewPixelsPending()) {
         return;
     }
     QImage img = m_originalImage;
@@ -12368,6 +12507,9 @@ void MainWindow::onNegative()
     if (m_originalImage.isNull() || !m_canvas) {
         return;
     }
+    if (guardPreviewPixels(tr("反色"))) {
+        return;
+    }
     m_negative = !m_negative;
     applyAdjustments(m_canvas->viewCenterNormalized());
     if (m_toast) {
@@ -12379,6 +12521,9 @@ void MainWindow::onNegative()
 void MainWindow::onGamma()
 {
     if (m_originalImage.isNull() || !m_canvas) {
+        return;
+    }
+    if (guardPreviewPixels(tr("Gamma 调整"))) {
         return;
     }
     GammaDialog dlg(m_gamma, this);
@@ -12892,6 +13037,9 @@ void MainWindow::setSpreadMode(int mode)
 // 模式切换/取消的内部实现，当前没有可达入口。
 void MainWindow::onCrop()
 {
+    if (guardPreviewPixels(tr("裁剪"))) {
+        return;
+    }
     leavePictureBorderless();
     m_cropMode = !m_cropMode;
     m_canvas->setCropMode(m_cropMode);
@@ -12905,6 +13053,9 @@ void MainWindow::onCrop()
 
 void MainWindow::applyCrop()
 {
+    if (guardPreviewPixels(tr("裁剪"))) {
+        return;
+    }
     const QRect r = m_canvas->selectionRect();
     if (r.isEmpty() || r.width() < 2 || r.height() < 2) {
         m_toast->showMessage(tr("请先框选裁剪区域"), Chrome::Toast::Tone::Warning);
@@ -12918,6 +13069,9 @@ void MainWindow::applyCrop()
 void MainWindow::onResize()
 {
     if (m_currentImage.isNull()) {
+        return;
+    }
+    if (guardPreviewPixels(tr("调整大小"))) {
         return;
     }
     if (pyramidActive()) {
@@ -13516,6 +13670,9 @@ void MainWindow::onCopyToClipboard()
     if (m_currentImage.isNull()) {
         return;
     }
+    if (guardPreviewPixels(tr("复制到剪贴板"))) {
+        return;
+    }
     if (m_displayedPyramid) {
         m_toast->showMessage(tr("巨图瓦片浏览模式暂不支持该操作"), Chrome::Toast::Tone::Error);
         return;
@@ -13534,6 +13691,9 @@ void MainWindow::onCopyExif()
         m_toast->showMessage(tr("请先打开图片"), Chrome::Toast::Tone::Warning);
         return;
     }
+    if (guardPreviewPixels(tr("复制 EXIF"))) {
+        return;
+    }
     const QString text = m_metadata ? m_metadata->copyText() : QString();
     if (text.isEmpty()) {
         m_toast->showMessage(tr("该图片没有可复制的信息"), Chrome::Toast::Tone::Warning);
@@ -13545,7 +13705,7 @@ void MainWindow::onCopyExif()
 
 void MainWindow::onCopyImagePath()
 {
-    if (m_currentImage.isNull()) {
+    if (m_currentPath.isEmpty()) {
         m_toast->showMessage(tr("请先打开图片"), Chrome::Toast::Tone::Warning);
         return;
     }
@@ -13568,6 +13728,9 @@ void MainWindow::onCopyVisibleImage()
         m_toast->showMessage(tr("请先打开图片"), Chrome::Toast::Tone::Warning);
         return;
     }
+    if (guardPreviewPixels(tr("复制可见图像"))) {
+        return;
+    }
     // 「画布当前所见」= viewport 自渲染帧：含视图缩放/旋转/效果/裁剪的合成分辨率，
     // 与 Ctrl+C 复制的 m_currentImage（原图合成帧）有意区分。
     const QImage frame = m_canvas->viewport()->grab().toImage();
@@ -13581,7 +13744,7 @@ void MainWindow::onCopyVisibleImage()
 
 void MainWindow::onCopyImageFile()
 {
-    if (m_currentImage.isNull()) {
+    if (m_currentPath.isEmpty()) {
         m_toast->showMessage(tr("请先打开图片"), Chrome::Toast::Tone::Warning);
         return;
     }
@@ -13695,6 +13858,9 @@ void MainWindow::onCopyCurrentFrame()
     }
     if (m_currentImage.isNull()) {
         m_toast->showMessage(tr("复制当前帧失败"), Chrome::Toast::Tone::Error);
+        return;
+    }
+    if (guardPreviewPixels(tr("复制当前帧"))) {
         return;
     }
     QGuiApplication::clipboard()->setImage(m_currentImage);
@@ -13845,6 +14011,9 @@ void MainWindow::onSaveAs()
     if (m_currentImage.isNull()) {
         return;
     }
+    if (guardPreviewPixels(tr("另存为"))) {
+        return;
+    }
     if (m_displayedPyramid) {
         m_toast->showMessage(tr("巨图瓦片浏览模式暂不支持该操作"), Chrome::Toast::Tone::Error);
         return;
@@ -13919,6 +14088,9 @@ void MainWindow::onPrint()
     if (m_currentImage.isNull()) {
         return;
     }
+    if (guardPreviewPixels(tr("打印"))) {
+        return;
+    }
     if (m_displayedPyramid) {
         // 瓦片模式下 m_currentImage 是低清总览，不能当原图打印/导出 PDF。
         m_toast->showMessage(tr("巨图瓦片浏览模式暂不支持原图打印"), Chrome::Toast::Tone::Error);
@@ -13940,6 +14112,9 @@ void MainWindow::onPrint()
 void MainWindow::onPrintPreview()
 {
     if (m_currentImage.isNull()) {
+        return;
+    }
+    if (guardPreviewPixels(tr("打印预览"))) {
         return;
     }
     if (m_displayedPyramid) {
