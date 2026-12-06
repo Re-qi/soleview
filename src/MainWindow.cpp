@@ -5010,6 +5010,8 @@ void MainWindow::loadAsync(const QString &path, bool preempt)
     m_pyramid.reset();
     m_pyramidPath.clear();
     m_iccFallbackPath.clear();
+    m_pngL0Complete = false;
+    m_tileOnDemandL0 = false;
     // K3 T4：PNG 首建在飞若被切图打断，置取消令牌让 build() 在 256 行带边界停下。
     if (m_pngCancel) {
         m_pngCancel->store(true);
@@ -5261,6 +5263,8 @@ bool MainWindow::tileManagedActive() const
 void MainWindow::fallbackFromTile(const QString &path, const QSize &sourceSize, int seq,
                                   const QString &reason)
 {
+    m_pngL0Complete = false;
+    m_tileOnDemandL0 = false;
     if (!DecodeLimits::exceeds(sourceSize)) {
         PerfProbe::mark(seq, "tile-fallback", reason.toUtf8().constData());
         m_pyramid.reset();
@@ -5431,7 +5435,6 @@ void MainWindow::openTiledStore(const QString &path, const QSize &previewSize,
                 timer->start(300);
                 return;
             }
-            PerfProbe::mark(seq, "tile-fallback", errPtr->toUtf8().constData());
             fallbackFromTile(path, info.size(), seq, *errPtr);
             return;
         }

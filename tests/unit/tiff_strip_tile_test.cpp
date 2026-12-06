@@ -1164,6 +1164,23 @@ int main(int argc, char **argv)
             CHECK(!oor.isEmpty());
             CHECK(!pump.readRowRange(-1, 20, buf.data(), &oor));
             CHECK(!pump.readRowRange(0, 0, buf.data(), &oor));
+
+            // 开启 MT 阈值的 readRowRange：同样必须与源图逐字节一致。
+            TileRowPump::TiffStripRowPump::setTestMtMinPixels(1);
+            std::vector<uchar> mtBuf(size_t(300) * size_t(w) * 3);
+            QString mtErr;
+            CHECK(pump.readRowRange(13, 300, mtBuf.data(), &mtErr));
+            TileRowPump::TiffStripRowPump::setTestMtMinPixels(0);
+            CHECK(mtErr.isEmpty());
+            bool mtSame = true;
+            for (int r = 0; r < 300 && mtSame; ++r) {
+                const uchar *src = img.constScanLine(13 + r);
+                if (std::memcmp(mtBuf.data() + size_t(r) * size_t(w) * 3, src,
+                                size_t(w) * 3) != 0) {
+                    mtSame = false;
+                }
+            }
+            CHECK(mtSame);
         }
     }
 
@@ -1323,13 +1340,16 @@ int main(int argc, char **argv)
             CHECK(mFull.l0Complete);
             QImage expL1a;
             QImage expL1b;
+            QImage expL1c;
             {
                 QString terr;
                 expL1a = TileStore::readTile(mFull, 1, 0, 0, &terr);
                 expL1b = TileStore::readTile(mFull, 1, 1, 0, &terr);
+                expL1c = TileStore::readTile(mFull, 1, 2, 1, &terr);
             }
             CHECK(!expL1a.isNull());
             CHECK(!expL1b.isNull());
+            CHECK(!expL1c.isNull());
 
             TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/ondemand2"));
             TileBuilder::setTestPerImageCapBytes(400000);
@@ -1365,16 +1385,47 @@ int main(int argc, char **argv)
             const QImage l1a = src2->cachedTile(1, 0, 0);
             CHECK(!l1a.isNull());
             CHECK(l1a.size() == QSize(256, 256));
-            // 与全层落盘的预建 L1(0,0) 逐字节一致（同口径 2×2 盒式降采样）。
-            bool bytesEqual = l1a.format() == expL1a.format();
-            for (int y = 0; y < l1a.height() && bytesEqual; ++y) {
-                const int rowBytes = l1a.width() * 3;
-                if (std::memcmp(l1a.constScanLine(y), expL1a.constScanLine(y),
-                                size_t(rowBytes)) != 0) {
-                    bytesEqual = false;
+            // 还要验证 tx > 0 的按需降采样块（(1,1,0) 与右下角尾块 (1,2,1)），
+            // 防止列偏移漏加 srcX0 导致右侧瓦片重复左侧像素。
+            const auto waitTile = [&](int lv, int tx, int ty) {
+                QImage t = src2->cachedTile(lv, tx, ty);
+                if (!t.isNull()) {
+                    return t;
                 }
-            }
-            CHECK(bytesEqual);
+                QElapsedTimer wclock;
+                wclock.start();
+                while (wclock.elapsed() < 5000) {
+                    app.processEvents();
+                    t = src2->cachedTile(lv, tx, ty);
+                    if (!t.isNull()) {
+                        return t;
+                    }
+                    QThread::msleep(10);
+                }
+                return QImage();
+            };
+            const QImage l1b = waitTile(1, 1, 0);
+            const QImage l1c = waitTile(1, 2, 1);
+            CHECK(!l1b.isNull());
+            CHECK(!l1c.isNull());
+            const auto tilesMatch = [](const QImage &a, const QImage &b) {
+                if (a.isNull() || b.isNull() || a.size() != b.size()
+                    || a.format() != b.format()) {
+                    return false;
+                }
+                const int rowBytes = a.width() * 3;
+                for (int y = 0; y < a.height(); ++y) {
+                    if (std::memcmp(a.constScanLine(y), b.constScanLine(y),
+                                    size_t(rowBytes)) != 0) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            // 与全层落盘的预建 L1 逐字节一致（同口径 2×2 盒式降采样）。
+            CHECK(tilesMatch(l1a, expL1a));
+            CHECK(tilesMatch(l1b, expL1b));
+            CHECK(tilesMatch(l1c, expL1c));
             CHECK(src2->consecutiveBadBlocks() == 0);
             CHECK(!src2->invalidationRequested());
         }

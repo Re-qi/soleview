@@ -1034,6 +1034,68 @@ struct TiffStripRowPump::Impl
         }
         return int(mtWorkers.size());
     }
+
+    // 统一解码一组条带到 [startRow, startRow+rowCount) 对应的 dst 中：
+    // 达阈值走阈值门控多线程，否则单线程顺序走主句柄。readRows 与 readRowRange 共用。
+    bool decodeStripList(const QVector<int> &strips, uchar *dst, int startRow, int rowCount)
+    {
+        if (strips.isEmpty()) {
+            return true;
+        }
+        const int height = size.height();
+        const int rps = qMax(1, rowsPerStrip);
+        const int stripCount = qMax(1, (height + rps - 1) / rps);
+        const qint64 stripBytes = qint64(rps) * qint64(rowBytes);
+        const int workers = qBound(1, QThread::idealThreadCount() - 2, 6);
+        const bool mtEligible =
+            !bypass && workers > 1 && stripCount >= kMtMinStrips && stripBytes > 0
+            && stripBytes <= kMaxMtStripBytes
+            && quint64(size.width()) * quint64(height) >= mtMinPixels()
+            && strips.size() >= kMtMinBandStrips;
+        if (mtEligible) {
+            const int wantHandles = qMin(workers, int(strips.size()));
+            const int handles = ensureMtWorkers(wantHandles);
+            if (handles >= 2) {
+                std::atomic<bool> mtFailed{false};
+                const int slices = qMin(handles, int(strips.size()));
+                QVector<int> sliceIds(slices);
+                for (int i = 0; i < slices; ++i) {
+                    sliceIds[i] = i;
+                }
+                const int total = int(strips.size());
+                QtConcurrent::blockingMap(sliceIds, [&](int &k) {
+                    if (mtFailed.load(std::memory_order_relaxed)) {
+                        return;
+                    }
+                    const int begin = total * k / slices;
+                    const int end = total * (k + 1) / slices;
+                    if (begin >= end) {
+                        return;
+                    }
+                    std::vector<uchar> scratchRow(size_t(rowBytes), uchar(0));
+                    TIFF *wtif = mtWorkers[size_t(k)].tif;
+                    for (int si = begin; si < end; ++si) {
+                        if (mtFailed.load(std::memory_order_relaxed)) {
+                            return;
+                        }
+                        if (!decodeStripInto(wtif, strips.at(si), dst, startRow, rowCount,
+                                             scratchRow.data())) {
+                            mtFailed.store(true, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                });
+                return !mtFailed.load(std::memory_order_relaxed);
+            }
+        }
+        std::vector<uchar> scratchRow(size_t(rowBytes), uchar(0));
+        for (int s : strips) {
+            if (!decodeStripInto(tif, s, dst, startRow, rowCount, scratchRow.data())) {
+                return false;
+            }
+        }
+        return true;
+    }
 #endif
     ~Impl()
     {
@@ -1255,7 +1317,6 @@ int TiffStripRowPump::readRows(int want, uchar *dst, QString *err)
     // ① 首帧预览缓存的条带逐行命中；未命中的行按条带号聚合成待解码条带。
     //    条带号随行号单调递增，同一行的条带只入列一次。
     QVector<int> uncachedStrips;
-    std::vector<uchar> cachedRow(size_t(n), 0);
     for (int i = 0; i < n; ++i) {
         const int rowIndex = startRow + i;
         uchar *row = dst + size_t(i) * size_t(step);
@@ -1268,7 +1329,6 @@ int TiffStripRowPump::readRows(int want, uchar *dst, QString *err)
             if (inStrip >= 0 && inStrip < cs.rows && need <= qint64(cs.bytes.size())) {
                 std::memcpy(row, cs.bytes.constData() + size_t(inStrip) * size_t(step),
                             size_t(step));
-                cachedRow[size_t(i)] = 1;
                 // 整条带消费完即释放，峰值只保留尚未读到的采样条带。
                 if (inStrip + 1 >= cs.rows) {
                     d->previewCacheBytes -= qint64(cs.bytes.size());
@@ -1285,78 +1345,11 @@ int TiffStripRowPump::readRows(int want, uchar *dst, QString *err)
         }
     }
 
-    // ② 阈值门控多线程：每个 worker 只用自己的 TIFF 句柄 + 局部 scratchRow，
-    //    把条带列表按 worker 数切成互不重叠的连续切片并行解码，解码循环内零互斥。
-    //    不同条带写向 dst 的行范围天然互不重叠，因此无需任何同步。
-    bool done = false;
-    if (!uncachedStrips.isEmpty()) {
-        const int stripCount = qMax(1, (height + rps - 1) / rps);
-        const qint64 stripBytes = qint64(rps) * qint64(step);
-        const int workers = qBound(1, QThread::idealThreadCount() - 2, 6);
-        const bool mtEligible =
-            workers > 1 && stripCount >= kMtMinStrips && stripBytes > 0
-            && stripBytes <= kMaxMtStripBytes
-            && quint64(d->size.width()) * quint64(height) >= mtMinPixels()
-            && uncachedStrips.size() >= kMtMinBandStrips;
-        if (mtEligible) {
-            const int wantHandles = qMin(workers, int(uncachedStrips.size()));
-            const int handles = d->ensureMtWorkers(wantHandles);
-            if (handles >= 2) {
-                std::atomic<bool> failed{false};
-                const int slices = qMin(handles, int(uncachedStrips.size()));
-                QVector<int> sliceIds(slices);
-                for (int i = 0; i < slices; ++i) {
-                    sliceIds[i] = i;
-                }
-                const int total = int(uncachedStrips.size());
-                QtConcurrent::blockingMap(sliceIds, [&](int &k) {
-                    if (failed.load(std::memory_order_relaxed)) {
-                        return;
-                    }
-                    const int begin = total * k / slices;
-                    const int end = total * (k + 1) / slices;
-                    if (begin >= end) {
-                        return;
-                    }
-                    std::vector<uchar> scratchRow(size_t(step), uchar(0));
-                    TIFF *wtif = d->mtWorkers[size_t(k)].tif;
-                    for (int si = begin; si < end; ++si) {
-                        if (failed.load(std::memory_order_relaxed)) {
-                            return;
-                        }
-                        if (!d->decodeStripInto(wtif, uncachedStrips.at(si), dst, startRow, n,
-                                                scratchRow.data())) {
-                            failed.store(true, std::memory_order_relaxed);
-                            return;
-                        }
-                    }
-                });
-                if (failed.load(std::memory_order_relaxed)) {
-                    d->failed = true;
-                    if (err) *err = QStringLiteral("tiff-scanline-read-failed");
-                    return -1;
-                }
-                done = true;
-            }
-        }
-    } else {
-        done = true;   // 全部行都来自预览缓存
-    }
-
-    // ③ 单线程兜底：逐行顺序读（与改造前完全一致，libtiff 内部自行 seek 条带）。
-    if (!done) {
-        for (int i = 0; i < n; ++i) {
-            if (cachedRow[size_t(i)]) {
-                continue;
-            }
-            const int rowIndex = startRow + i;
-            if (TIFFReadScanline(d->tif, dst + size_t(i) * size_t(step),
-                                 uint32_t(rowIndex)) < 0) {
-                d->failed = true;
-                if (err) *err = QStringLiteral("tiff-scanline-read-failed");
-                return -1;
-            }
-        }
+    // ② 其余条带交由 decodeStripList（达阈值走多线程，否则单线程顺序解）。
+    if (!uncachedStrips.isEmpty() && !d->decodeStripList(uncachedStrips, dst, startRow, n)) {
+        d->failed = true;
+        if (err) *err = QStringLiteral("tiff-scanline-read-failed");
+        return -1;
     }
 
     // 本次返回的所有行统一过一遍 alpha 扫描（RGBA 头不等于真有透明像素）。
@@ -1413,14 +1406,16 @@ bool TiffStripRowPump::readRowRange(int startRow, int rowCount, uchar *dst, QStr
     const int rps = qMax(1, d->rowsPerStrip);
     const int strip0 = startRow / rps;
     const int strip1 = (startRow + rowCount - 1) / rps;
-    // 按需跳读：只解覆盖该行段的条带，且每个条带内从首行顺序解到目标行
-    //（Predictor 的有状态解压要求）。这里绝不改 rowsRead / previewCache。
-    std::vector<uchar> scratchRow(size_t(step), uchar(0));
+    // 按需跳读：只解覆盖该行段的条带（达阈值自动走多线程条带解码），
+    // 且绝不改 rowsRead / previewCache。
+    QVector<int> strips;
+    strips.reserve(strip1 - strip0 + 1);
     for (int s = strip0; s <= strip1; ++s) {
-        if (!d->decodeStripInto(d->tif, s, dst, startRow, rowCount, scratchRow.data())) {
-            if (err) *err = QStringLiteral("tiff-scanline-read-failed");
-            return false;
-        }
+        strips.append(s);
+    }
+    if (!d->decodeStripList(strips, dst, startRow, rowCount)) {
+        if (err) *err = QStringLiteral("tiff-scanline-read-failed");
+        return false;
     }
     return true;
 #else

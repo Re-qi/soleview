@@ -281,8 +281,19 @@ void TileStoreSource::pumpOnDemandQueue()
             }
         }
         if (ok && pump) {
-            ok = decodeBandTiles(pump.get(), req.level, req.ty, req.txMin, req.txMax,
-                                 channels, sourceSize, useIcc, &coords, &tiles, &err);
+            try {
+                ok = decodeBandTiles(pump.get(), req.level, req.ty, req.txMin, req.txMax,
+                                     channels, sourceSize, useIcc, &coords, &tiles, &err);
+            } catch (const std::bad_alloc &) {
+                ok = false;
+                err = QStringLiteral("ondemand-oom");
+                coords.clear();
+                tiles.clear();
+            } catch (...) {
+                ok = false;
+                coords.clear();
+                tiles.clear();
+            }
         }
         QMetaObject::invokeMethod(self.get(),
             [self, generation, req, coords, tiles, ok]() {
@@ -524,8 +535,18 @@ bool TileStoreSource::decodeBandTiles(TileRowPump::TiffStripRowPump *pump, int l
         return false;
     }
 
-    // 目标行带（层分辨率）：列范围 [x0Level, x1Level)，行范围 [y0Level, +bandRowsLevel)。
-    std::vector<uchar> levelBand(size_t(bandW) * size_t(bandRowsLevel) * size_t(ch));
+    struct ReserveGuard
+    {
+        qint64 bytes = 0;
+        explicit ReserveGuard(qint64 b) : bytes(b) {}
+        ~ReserveGuard()
+        {
+            if (bytes > 0) {
+                DecodeService::instance().ledger().releaseInFlight(bytes);
+            }
+        }
+    };
+
     const QColorSpace cs = useIcc ? pump->colorSpace() : QColorSpace();
     const bool convert = useIcc && cs.isValid() && cs != QColorSpace::SRgb;
 
@@ -560,16 +581,16 @@ bool TileStoreSource::decodeBandTiles(TileRowPump::TiffStripRowPump *pump, int l
     };
 
     if (level == 0) {
-        // 层 = 源分辨率：一块缓冲覆盖整个行带，直接按列切瓦片。
+        // 层 = 源分辨率：一块缓冲覆盖整个行带，直接按列切瓦片（不分配多余 levelBand）。
         const qint64 chunkBytes = qint64(srcW) * qint64(srcRows) * qint64(ch);
         if (!DecodeService::instance().ledger().reserveInFlight(chunkBytes)) {
             if (err) *err = QStringLiteral("ondemand-budget");
             return false;
         }
+        ReserveGuard reserveGuard(chunkBytes);
         std::vector<uchar> chunkBuf(size_t(srcRows) * size_t(srcW) * size_t(ch));
         const bool readOk = pump->readRowRange(srcY0, srcRows, chunkBuf.data(), err);
         if (!readOk) {
-            DecodeService::instance().ledger().releaseInFlight(chunkBytes);
             return false;
         }
         bool ok = true;
@@ -585,14 +606,15 @@ bool TileStoreSource::decodeBandTiles(TileRowPump::TiffStripRowPump *pump, int l
                 break;
             }
         }
-        DecodeService::instance().ledger().releaseInFlight(chunkBytes);
         if (!ok && err && err->isEmpty()) {
             *err = QStringLiteral("ondemand-tile-alloc");
         }
         return ok;
     }
 
-    // 降采样层：分块读源行段，逐块 2×2 盒式降采样进目标行带（与 Sink::reduceFrom 同口径）。
+    // 降采样层：目标行带（层分辨率）：列范围 [x0Level, x1Level)，行范围 [y0Level, +bandRowsLevel)。
+    std::vector<uchar> levelBand(size_t(bandW) * size_t(bandRowsLevel) * size_t(ch));
+    // 分块读源行段，逐块 2×2 盒式降采样进目标行带（与 Sink::reduceFrom 同口径）。
     const int chunkMaxRows = 256;
     const int srcX0 = x0Level * scale;   // 本行带左边界在源图里的列
     int produced = 0;
@@ -604,10 +626,10 @@ bool TileStoreSource::decodeBandTiles(TileRowPump::TiffStripRowPump *pump, int l
             if (err) *err = QStringLiteral("ondemand-budget");
             return false;
         }
+        ReserveGuard reserveGuard(chunkBytes);
         std::vector<uchar> chunkBuf(size_t(chunkRows) * size_t(srcW) * size_t(ch));
         const bool readOk = pump->readRowRange(curSrcY, chunkRows, chunkBuf.data(), err);
         if (!readOk) {
-            DecodeService::instance().ledger().releaseInFlight(chunkBytes);
             return false;
         }
         const int rowsOut = (chunkRows + scale - 1) / scale;
@@ -620,8 +642,9 @@ bool TileStoreSource::decodeBandTiles(TileRowPump::TiffStripRowPump *pump, int l
             const int sy2 = qMin(sy + 1, chunkRows - 1);
             uchar *line = levelBand.data() + size_t(gy) * size_t(bandW) * size_t(ch);
             for (int ox = 0; ox < bandW; ++ox) {
-                const int sx = ox * scale;                          // 相对本行带左边界
-                const int sx2 = qMin(sx + 1, srcW - 1 - srcX0);      // 右邻列按源图整宽夹取
+                // chunkBuf 从源图第 0 列开始存放，因此源列下标必须加上 srcX0。
+                const int sx = srcX0 + ox * scale;
+                const int sx2 = qMin(sx + 1, srcW - 1);
                 const uchar *p00 = chunkBuf.data()
                     + (size_t(sy) * size_t(srcW) + size_t(sx)) * size_t(ch);
                 const uchar *p01 = chunkBuf.data()
@@ -662,7 +685,6 @@ bool TileStoreSource::decodeBandTiles(TileRowPump::TiffStripRowPump *pump, int l
             }
         }
         produced += rowsOut;
-        DecodeService::instance().ledger().releaseInFlight(chunkBytes);
         curSrcY += chunkRows;
     }
     if (produced < bandRowsLevel) {
