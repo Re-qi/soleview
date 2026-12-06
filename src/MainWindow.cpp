@@ -7210,7 +7210,10 @@ void MainWindow::updateInfoOverlay()
     if (!m_statusOverlay) {
         return;
     }
-    if (m_currentImage.isNull() || m_currentPath.isEmpty()) {
+    const bool previewHasSource = m_tilePreviewPath == m_currentPath
+                                  && m_previewSourceSize.isValid();
+    if (m_currentPath.isEmpty()
+        || (m_currentImage.isNull() && !previewHasSource)) {
         m_statusOverlay->clear();
         return;
     }
