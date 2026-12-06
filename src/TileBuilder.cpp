@@ -187,10 +187,14 @@ QImage bandToTile(const uchar *band, int bandWidth, int rowsInBand, int tx, int 
 class Sink : public RegionProvider::TileSink
 {
 public:
+    // minDiskLevel > 0 时：L0 与比它更细的层都不落盘（也不分配降采样带），
+    // 只有 >= max(1, minDiskLevel) 的层建瓦片；那些不落盘的层由 TileStoreSource
+    // 在需要时从源条带 TIFF 流式解码。0 = 全层落盘（与改造前逐字节一致）。
     Sink(const TileStore::Key &key, const QSize &src, int levels,
-         const std::atomic<bool> *cancel, int channels)
+         const std::atomic<bool> *cancel, int channels, int minDiskLevel = 0)
         : m_key(key), m_src(src), m_levels(levels), m_cancel(cancel)
         , m_channels(channels == 4 ? 4 : 3)
+        , m_minDiskLevel(qBound(0, minDiskLevel, qMax(0, levels - 1)))
     {
         m_sizes.resize(m_levels);
         m_bands.resize(m_levels);
@@ -200,7 +204,7 @@ public:
         for (int l = 0; l < m_levels; ++l) {
             m_sizes[l] = levelSize(src, l);
             m_cols[l] = (m_sizes[l].width() + kTile - 1) / kTile;
-            if (l > 0) {
+            if (l > 0 && l >= qMax(1, m_minDiskLevel)) {
                 // 降采样层自己攒满 256 行才写盘（与 L0 同块高，便于按行定位）
                 m_bands[l].resize(size_t(m_sizes[l].width()) * size_t(kTile)
                                   * size_t(m_channels));
@@ -217,8 +221,11 @@ public:
         if (level != 0 || bandRows <= 0 || m_failed) {
             return;
         }
-        // L0：本带就是 256 行，按行偏移写一整排块。
-        writeBand(0, band, width, bandRows, m_written[0]);
+        // L0：本带就是 256 行，按行偏移写一整排块；按需层模式下 L0 不写盘，
+        // 但仍按 bandRows 记账（completeLevels 的 L0 口径不变）。
+        if (m_minDiskLevel == 0) {
+            writeBand(0, band, width, bandRows, m_written[0]);
+        }
         m_written[0] += bandRows;
         reduceFrom(band, width, bandRows);
     }
@@ -231,7 +238,7 @@ public:
     // 收尾：降采样层最后不足 256 行的残带必须补写，否则每层底部会缺一条。
     void finish()
     {
-        for (int l = 1; l < m_levels && !m_failed; ++l) {
+        for (int l = qMax(1, m_minDiskLevel); l < m_levels && !m_failed; ++l) {
             if (m_rows[l] <= 0) {
                 continue;
             }
@@ -245,9 +252,13 @@ public:
     QString error() const { return m_err; }
     int writtenRowsL0() const { return m_written.empty() ? 0 : m_written[0]; }
     // 每层写出的行数必须等于该层高度；否则 manifest 不能标记 complete。
+    // 按需层模式下只校验真正落盘的层（>= max(1, minDiskLevel)），L0 仍按行记账。
     bool completeLevels() const
     {
         for (int l = 0; l < m_levels; ++l) {
+            if (l > 0 && l < qMax(1, m_minDiskLevel)) {
+                continue;   // 不落盘的层：无行可校验（由运行时按需解码）
+            }
             if (m_written.at(l) != m_sizes.at(l).height()) {
                 return false;
             }
@@ -313,9 +324,10 @@ private:
     // L0 带 → 各降采样层：2×2 盒式平均；每层攒满 256 行写一排块。
     // 3ch 路径逐字节保持原样；4ch 用「预乘平均后再反预乘」，避免透明像素的
     // RGB 把不透明邻居染色（全透明 4 像素输出 (0,0,0,0)，不除零）。
+    // 按需层模式从 max(1, m_minDiskLevel) 起（每层都从 L0 带直接降采样，与更细层无关）。
     void reduceFrom(const uchar *band, int bandWidth, int rows)
     {
-        for (int l = 1; l < m_levels; ++l) {
+        for (int l = qMax(1, m_minDiskLevel); l < m_levels; ++l) {
             const int lw = m_sizes[l].width();
             // 带内取整会让奇数高度在每层丢尾行；按 ceil 计入本带，跨带总和才等于层高
             //（256 行带对所有层都可整除，只有最后一条残带需要向上取整）。
@@ -387,6 +399,7 @@ private:
     std::vector<std::vector<uchar>> m_bands;
     QVector<int> m_rows;      // 当前层已攒的未写行数
     QVector<int> m_written;   // 当前层已写出的行数
+    int m_minDiskLevel = 0;   // < 该层不落盘（按需流式解码）
     bool m_failed = false;
     QString m_err;
 };
@@ -410,7 +423,8 @@ QSize overviewTarget(const QSize &src, const QSize &maxSize)
 // 调用方负责失败时持锁清理（guard.removeOnExit）。sink 内部的 finish() 也在这里做，
 // PNG/JPEG/BMP 三条路径共用同一提交口径。
 bool commitBuild(const TileStore::Key &key, const QSize &src, int levels, Sink *sink,
-                 const QImage &overview, int channels, qint64 imageCap, QString *err)
+                 const QImage &overview, int channels, qint64 imageCap, QString *err,
+                 int minDiskLevel = 0)
 {
     if (sink->failed()) {
         if (err) *err = sink->error();
@@ -444,10 +458,11 @@ bool commitBuild(const TileStore::Key &key, const QSize &src, int levels, Sink *
         m.levels.append(d);
     }
     m.complete = true;
-    m.l0Complete = true;
+    m.l0Complete = (minDiskLevel == 0);
     m.alphaChecked = true;   // 首遍已实测 alpha / JPEG·BMP 静态无 alpha，都可信
     m.channels = channels;
-    m.rowsDoneL0 = rowsL0;
+    m.minDiskLevel = qBound(0, minDiskLevel, qMax(0, levels - 1));
+    m.rowsDoneL0 = (m.minDiskLevel == 0) ? rowsL0 : 0;
     m.builtAt = QDateTime::currentSecsSinceEpoch();
     m.lastUsed = m.builtAt;
 
@@ -482,11 +497,15 @@ bool commitBuild(const TileStore::Key &key, const QSize &src, int levels, Sink *
     // rename 之后再统计，避免漏算 overview.png 体积。
     m.bytes = TileStore::dirBytes(key);
 
-    // Q2 单图上限：只丢 L0 行目录（降采样层与 overview 保留，fit 仍清晰），
-    // 超限时把该图标为 l0=0，100% 走设计允许的一次整图回退，不出错页。
-    if (!enforceImageCap(key, imageCap, &m, src)) {
-        if (err) *err = QStringLiteral("cap-manifest-failed");
-        return false;
+    // Q2 单图上限：只丢 L0 行目录（降采样层与 overview 保留，fit 仍清晰）。
+    // 按需层模式（minDiskLevel > 0）压根没写 L0：巨图的内存/磁盘口径已由
+    // chooseMinDiskLevel 事先压在上限内，这里不再做无意义的递归删行，
+    // 也不再承诺「100% 时回退整图」——那些层改由源条带 TIFF 流式解码。
+    if (m.minDiskLevel == 0) {
+        if (!enforceImageCap(key, imageCap, &m, src)) {
+            if (err) *err = QStringLiteral("cap-manifest-failed");
+            return false;
+        }
     }
 
     TileStore::clearInvalid(key);   // 重建成功：撤掉旧代墓碑，让 complete=1 重新可命中
@@ -518,6 +537,39 @@ QSize levelSize(const QSize &source, int level)
 {
     const int d = 1 << level;
     return QSize((source.width() + d - 1) / d, (source.height() + d - 1) / d);
+}
+
+int chooseMinDiskLevel(const QSize &src, int levels, int channels,
+                       qint64 imageCap, bool supportsOnDemand)
+{
+    // 不支持按需流式的源（PNG/JPEG/BMP）或预算未知：全层落盘，行为零回退。
+    if (!supportsOnDemand || levels <= 1 || imageCap <= 0) {
+        return 0;
+    }
+    const int ch = (channels == 4) ? 4 : 3;
+    // 层尺寸都是 ceil(w/2^l)，int64 求和最多到 ~9e18，20 亿像素级也远未触顶。
+    auto rawBytesFrom = [&](int start) -> qint64 {
+        qint64 sum = 0;
+        for (int l = qMax(0, start); l < levels; ++l) {
+            const QSize ls = levelSize(src, l);
+            sum += qint64(ls.width()) * qint64(ls.height()) * qint64(ch);
+        }
+        return sum;
+    };
+    // 普通尺寸、且整座金字塔原始字节装得进预算：仍然全层落盘（老图命中口径不变）。
+    if (!DecodeLimits::exceeds(src) && rawBytesFrom(0) <= imageCap) {
+        return 0;
+    }
+    // 预留 10 MiB（或预算的 10%）给 overview 与目录元数据，别让瓦片把上限吃满。
+    const qint64 headroom = qMin<qint64>(qint64(10) << 20, imageCap / 10);
+    const qint64 budget = qMax<qint64>(0, imageCap - headroom);
+    for (int start = 1; start < levels; ++start) {
+        const qint64 raw = rawBytesFrom(start);
+        if (raw + raw / 10 <= budget) {
+            return start;
+        }
+    }
+    return levels - 1;
 }
 
 qint64 perImageCapBytes(qint64 sourceBytes, const QSize &sourceSize)
@@ -618,7 +670,10 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
     const QSize src = info.size();
     // 分派层已用 DecodeLimits 拦截过；这里再兜一层，保证任何调用方都不会把
     // 32768×32768 1-bit BMP（10.7 亿像素）送进建层。
-    if (DecodeLimits::exceeds(src)) {
+    // 条带 TIFF 走瓦片管线：任一时刻只持有一条带缓冲，内存与源图总像素无关，
+    // 因此按 exceedsTilePipeline() 放行巨图；PNG/JPEG/BMP 仍是整图口径。
+    const bool tilePipeline = (info.format == TileRowPump::Format::Tiff);
+    if (tilePipeline ? DecodeLimits::exceedsTilePipeline(src) : DecodeLimits::exceeds(src)) {
         if (err) *err = QStringLiteral("too-large");
         return false;
     }
@@ -752,7 +807,9 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
         }
 
         // 第二遍原样重建 Sink + 带 sink 的 readOverview（单遍 inflate 建层）。
-        Sink sink(key, src, levels, cancel, channels);
+        const int minDiskLevel = chooseMinDiskLevel(src, levels, channels, imageCap,
+                                                    /*supportsOnDemand=*/false);
+        Sink sink(key, src, levels, cancel, channels, minDiskLevel);
         QString ovErr;
         const QImage overview2 = RegionProvider::readOverview(path, QSize(2048, 2048),
                                                               &ovErr, &sink);
@@ -763,7 +820,8 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
         }
         // overview1 已回投首屏；overview.png 用 overview1 落盘，保证首屏帧与
         // 缓存垫底帧完全一致；第二遍的 overview2 只用于校验带 sink 路径成功。
-        if (!commitBuild(key, src, levels, &sink, overview1, channels, imageCap, err)) {
+        if (!commitBuild(key, src, levels, &sink, overview1, channels, imageCap, err,
+                         minDiskLevel)) {
             guard.removeOnExit();
             return false;
         }
@@ -857,7 +915,10 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
     const int outH = target.height();
     int outRow = 0;
 
-    Sink sink(key, src, levels, cancel, channels);
+    // 巨图按需层：L0 与比 minDiskLevel 更细的层不落盘，只建 >= minDiskLevel 的层，
+    // 其余层由 TileStoreSource 在需要时从源条带流式解码（磁盘/预算双重受控）。
+    const int minDiskLevel = chooseMinDiskLevel(src, levels, channels, imageCap, tilePipeline);
+    Sink sink(key, src, levels, cancel, channels, minDiskLevel);
     std::vector<uchar> band(size_t(width) * size_t(TileRowPump::kBandRows) * size_t(channels));
     int rowsRead = 0;
     bool cancelled = false;
@@ -878,16 +939,78 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
         }
         // 逐带 ICC→sRGB：与 DisplayFrame::convertToSrgb 同一个 Qt 调用，
         // 保证瓦片像素与普通显示路径一致。QImage 只是行带包装，转换后拷回。
+        // 大带按行段并行：每段构造**独立** QImage（不共享原 buffer），转换后写回
+        // 各自互不重叠的行段；小带仍走单线程，避免调度开销盖过转换本身。
         if (convertBands) {
-            QImage view(band.data(), width, n, width * channels,
-                        channels == 4 ? QImage::Format_RGBA8888 : QImage::Format_RGB888);
-            view.setColorSpace(cs);
-            QImage converted = view;
-            converted.convertToColorSpace(QColorSpace::SRgb);
+            const QImage::Format fmt = channels == 4 ? QImage::Format_RGBA8888
+                                                     : QImage::Format_RGB888;
             const int rowBytes = width * channels;
-            for (int y = 0; y < n; ++y) {
-                std::memcpy(band.data() + size_t(y) * size_t(rowBytes),
-                            converted.constScanLine(y), size_t(rowBytes));
+            const int workers = qBound(1, QThread::idealThreadCount() - 2, 6);
+            if (workers > 1 && n >= 8 && qint64(width) * qint64(n) >= 2000000) {
+                std::atomic<int> chunkFailed{0};
+                const int slices = qMin(workers, n);
+                QVector<int> ids(slices);
+                for (int i = 0; i < slices; ++i) {
+                    ids[i] = i;
+                }
+                QtConcurrent::blockingMap(ids, [&](int &k) {
+                    if (chunkFailed.load(std::memory_order_relaxed) > 0) {
+                        return;
+                    }
+                    const int y0 = n * k / slices;
+                    const int y1 = n * (k + 1) / slices;
+                    if (y1 <= y0) {
+                        return;
+                    }
+                    QImage chunk(width, y1 - y0, fmt);
+                    if (chunk.isNull()) {
+                        chunkFailed.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                    for (int y = y0; y < y1; ++y) {
+                        std::memcpy(chunk.scanLine(y - y0),
+                                    band.data() + size_t(y) * size_t(rowBytes),
+                                    size_t(rowBytes));
+                    }
+                    chunk.setColorSpace(cs);
+                    chunk.convertToColorSpace(QColorSpace::SRgb);
+                    if (chunk.isNull()) {
+                        chunkFailed.fetch_add(1, std::memory_order_relaxed);
+                        return;
+                    }
+                    // Qt 保证转换后仍是 8bit 三/四通道；防御性兜底一次格式归一。
+                    if (chunk.format() != fmt) {
+                        chunk = chunk.convertToFormat(fmt);
+                        if (chunk.isNull()) {
+                            chunkFailed.fetch_add(1, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                    for (int y = y0; y < y1; ++y) {
+                        std::memcpy(band.data() + size_t(y) * size_t(rowBytes),
+                                    chunk.constScanLine(y - y0), size_t(rowBytes));
+                    }
+                });
+                if (chunkFailed.load(std::memory_order_relaxed) > 0) {
+                    // 段内缓冲分配失败：此行带可能有半转换像素，宁可整次建层失败，
+                    // 也绝不写出色彩错误的瓦片（行带里没有原像素可回滚）。
+                    guard.removeOnExit();
+                    if (err) *err = QStringLiteral("icc-convert-failed");
+                    return false;
+                }
+            } else {
+                // 小带单线程：与改造前逐字节一致。
+                QImage view(band.data(), width, n, width * channels, fmt);
+                view.setColorSpace(cs);
+                QImage converted = view;
+                converted.convertToColorSpace(QColorSpace::SRgb);
+                if (converted.format() != fmt) {
+                    converted = converted.convertToFormat(fmt);   // 格式归一，行距才等于 rowBytes
+                }
+                for (int y = 0; y < n; ++y) {
+                    std::memcpy(band.data() + size_t(y) * size_t(rowBytes),
+                                converted.constScanLine(y), size_t(rowBytes));
+                }
             }
         }
         // 同一遍里抽样 overview（判据与 RegionProvider 的 PNG 路径一致）。
@@ -935,7 +1058,8 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
         // 采样判据被破坏/分配失败：按 A8 降级跳过 overview 落盘，仍可写 complete 瓦片。
         overview = QImage();
     }
-    if (!commitBuild(key, src, levels, &sink, overview, channels, imageCap, err)) {
+    if (!commitBuild(key, src, levels, &sink, overview, channels, imageCap, err,
+                     minDiskLevel)) {
         guard.removeOnExit();
         return false;
     }

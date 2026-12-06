@@ -7,19 +7,25 @@
 // 所有权：只由 std::shared_ptr 持有，禁止 QObject parent 托管。
 
 #include "ITileSource.h"
+#include "TileRowPump.h"
 #include "TileStore.h"
 
 #include <QHash>
 #include <QImage>
+#include <QMutex>
 #include <QVector>
 
+#include <atomic>
 #include <memory>
 
-class TileStoreSource : public ITileSource
+class TileStoreSource : public ITileSource,
+                        public std::enable_shared_from_this<TileStoreSource>
 {
     Q_OBJECT
 public:
     // overview 仅作垫底帧载体保留；几何口径由 sourceSize（manifest.source）决定。
+    // manifest.minDiskLevel > 0 时，level < minDiskLevel 的层没有磁盘瓦片，
+    // cachedTile 会改为向 Heavy 车道派「源条带按需流式解码」，结果 queued 回投。
     TileStoreSource(const TileStore::Key &key, const TileStore::Manifest &manifest,
                     const QImage &overview, int perfSeq, QObject *parent = nullptr);
     ~TileStoreSource() override;
@@ -55,6 +61,16 @@ public:
     // K5 账本测试辅助：收紧内存 LRU 上限验证「淘汰后 tileBytes 跟着降」。
     void setCacheLimitBytes(qint64 limit) { m_cacheLimitBytes = qMax<qint64>(0, limit); }
 
+    // K2③：按需层的瓦片是否也要按当前「使用 ICC」开关做 sRGB 转换。
+    // 默认 true（与 TileBuilder 的逐带转换同口径）；关掉 ICC 的视图必须重开一次源。
+    void setUseIcc(bool useIcc) { m_useIcc = useIcc; }
+
+    // level < manifest.minDiskLevel：该层没有磁盘瓦片，靠源条带流式解码。
+    bool isOnDemandLevel(int level) const
+    {
+        return level >= 0 && level < m_manifest.minDiskLevel;
+    }
+
     // A10②：接收方确认这一代已持久化失效后调用；此后本源只读内存 LRU，不再碰磁盘。
     void confirmGenerationInvalidated() { m_stopDiskReads = true; }
 
@@ -71,12 +87,34 @@ private:
     void noteGoodTile();
     // 唯一权威是 m_cache.bytes()：每次缓存变更后用差值回填账本，漏回填下次自动纠正。
     void syncLedgerBytes();
-    void applyWarmResult(int generation, int level,
+    void applyWarmResult(quint64 generation, int level,
                          const QVector<QPair<int, int>> &coords,
                          const QVector<QImage> &tiles,
                          const QVector<QPair<int, int>> &badCoords);
     void emitReadyOnGui(int level, int tx, int ty);
     void emitFailedOnGui(int level, int tx, int ty);
+
+    // —— 按需层（level < manifest.minDiskLevel）的 GUI 线程队列 ——
+    // 一次只跑一条带作业（Heavy 车道串行），视图滚动时按 LIFO 抢最新视口。
+    struct OnDemandBandReq
+    {
+        int level = 0;
+        int ty = 0;
+        int txMin = 0;
+        int txMax = 0;
+    };
+    void enqueueOnDemandBand(int level, int tx, int ty);
+    void pumpOnDemandQueue();
+    void applyOnDemandResult(quint64 generation, const OnDemandBandReq &req,
+                             const QVector<QPair<int, int>> &coords,
+                             const QVector<QImage> &tiles, bool ok);
+    // 空闲（无在飞作业）时立即关掉源文件句柄：Windows 上删图/改名不留占用。
+    void closeOnDemandPumpIfIdle();
+    // 源行段 → 该层的一段行带 → 逐块瓦片。GUI 线程不调用，只在 Heavy 线程跑。
+    static bool decodeBandTiles(TileRowPump::TiffStripRowPump *pump, int level, int ty,
+                                int txMin, int txMax, int channels, const QSize &sourceSize,
+                                bool useIcc, QVector<QPair<int, int>> *coords,
+                                QVector<QImage> *tiles, QString *err);
 
     TileStore::Key m_key;
     TileStore::Manifest m_manifest;
@@ -85,8 +123,9 @@ private:
     PyramidTileCache m_cache;
     int m_perfSeq = 0;
     int m_activeLevel = -1;
-    bool m_enabled = true;
-    quint64 m_generation = 0;
+    // enabled/generation 会被 Heavy 线程的按需作业读取，必须是原子量。
+    std::atomic<bool> m_enabled{true};
+    std::atomic<quint64> m_generation{0};
     QHash<quint64, int> m_failCounts;
     int m_consecutiveBadBlocks = 0;
     quint64 m_lastBadTile = 0;
@@ -94,5 +133,15 @@ private:
     bool m_stopDiskReads = false;   // 请求失效后不再反复读坏块，杜绝重试风暴
     qint64 m_accountedBytes = 0;    // 已记入账本的瓦片字节（delta 基准）
     qint64 m_cacheLimitBytes = 64LL << 20;   // 内存 LRU 上限 64 MiB
+
+    // —— 按需层状态（除 m_onDemandPump 由 m_pumpMutex 保护外，其余仅 GUI 线程访问）——
+    QVector<OnDemandBandReq> m_onDemandPending;   // 队头 = 最新视口（LIFO）
+    OnDemandBandReq m_onDemandInflight;           // txMin < 0 = 没有在飞作业
+    bool m_onDemandRunning = false;
+    QMutex m_pumpMutex;
+    std::shared_ptr<TileRowPump::TiffStripRowPump> m_onDemandPump;
+    bool m_useIcc = true;
+
     static constexpr int kConsecutiveBadThreshold = 2;   // 交接单 §4 A10②
+    static constexpr int kMaxOnDemandBands = 16;         // 待读条带上限（最旧即弃）
 };

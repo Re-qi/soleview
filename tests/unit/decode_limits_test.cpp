@@ -79,6 +79,23 @@ int main()
     CHECK(!DecodeLimits::exceeds(QSize(0, 0)));
     CHECK(!DecodeLimits::exceeds(QSize(-1, -1)));
 
+    // 4b. K2③：瓦片管线门限与整图门限解耦——12 亿像素的条带 TIFF 必须能开瓦片，
+    //     而同一尺寸在整图门限下必须被拦（这两条同时成立才说明两套门限确实分开）。
+    CHECK(!DecodeLimits::exceedsTilePipeline(QSize(40000, 30131)));   // 12.05 亿像素
+    CHECK(DecodeLimits::exceeds(QSize(40000, 30131)));
+    CHECK(DecodeLimits::exceedsTilePipeline(QSize(DecodeLimits::kMaxTileDim,
+                                                  DecodeLimits::kMaxTileDim)));  // 687 亿像素，超总像素上限
+    CHECK(DecodeLimits::exceedsTilePipeline(QSize(DecodeLimits::kMaxTileDim + 1, 100)));
+    CHECK(DecodeLimits::exceedsTilePipeline(QSize(100, DecodeLimits::kMaxTileDim + 1)));
+    CHECK(DecodeLimits::exceedsTilePipeline(QSize(130000, 130000)));   // 169 亿像素，只靠总像素拦
+    CHECK(!DecodeLimits::exceedsTilePipeline(QSize(130000, 120000)));  // 156 亿，压线内
+    CHECK(!DecodeLimits::exceedsTilePipeline(QSize()));                // 尺寸未知同样不判死
+    CHECK(!DecodeLimits::exceedsTilePipeline(QSize(0, 0)));
+    CHECK(!DecodeLimits::exceedsTilePipeline(QSize(-1, -1)));
+    // 常量口径：瓦片门限必须比整图门限宽（否则巨图仍开不了）。
+    CHECK(DecodeLimits::kMaxTileDim > DecodeLimits::kMaxDim);
+    CHECK(DecodeLimits::kMaxTilePixels > DecodeLimits::kMaxPixels);
+
     // 5. 分配上限必须兜得住门限内的最坏情况：4.5 亿像素 × 32 位/像素（RGBA32，
     //    与 estimateMemory 的 4 B/px 口径一致）
     const quint64 worstBytes = DecodeLimits::kMaxPixels * 4ULL;

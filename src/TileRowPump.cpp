@@ -5,9 +5,12 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
+#include <QThread>
 #include <QVector>
+#include <QtConcurrent>
 
 #include <algorithm>
+#include <atomic>
 #include <csetjmp>
 #include <cstring>
 #include <limits>
@@ -913,6 +916,25 @@ const BmpFacts &BmpRowPump::facts() const
 
 // ======================= M3：条带 TIFF =======================
 
+namespace {
+
+// 多线程条带解码的门槛（巨图才值得并行；小图并行只会把带宽浪费在调度上）。
+constexpr quint64 kDefaultMtMinPixels = 16000000ULL;   // 16 MP
+constexpr int kMtMinStrips = 32;                       // 至少 32 条带
+constexpr qint64 kMaxMtStripBytes = 8LL << 20;         // 单条带解码缓冲 ≤ 8 MiB
+constexpr int kMtMinBandStrips = 4;                    // 本次至少 4 条待解码条带
+
+// 测试注入的像素阈值（0 = 恢复默认）。生产路径从不写它。
+std::atomic<quint64> g_mtMinPixels{kDefaultMtMinPixels};
+
+quint64 mtMinPixels()
+{
+    const quint64 v = g_mtMinPixels.load(std::memory_order_relaxed);
+    return v > 0 ? v : kDefaultMtMinPixels;
+}
+
+} // namespace
+
 struct TiffStripRowPump::Impl
 {
     QString path;
@@ -946,10 +968,77 @@ struct TiffStripRowPump::Impl
     }
 #ifdef HAS_LIBTIFF
     TIFF *tif = nullptr;
+
+    // 并发 worker 的独立只读句柄（每个 worker 一把，绝不跨线程共享 TIFF*）。
+    struct MtWorker
+    {
+        QFile *file = nullptr;
+        QByteArray name;
+        TIFF *tif = nullptr;
+    };
+    std::vector<MtWorker> mtWorkers;
+
+    void closeMtWorkers()
+    {
+        for (MtWorker &w : mtWorkers) {
+            if (w.tif) {
+                TIFFClose(w.tif);
+                w.tif = nullptr;
+            }
+            delete w.file;
+            w.file = nullptr;
+        }
+        mtWorkers.clear();
+    }
+
+    // 解一条带：把 [startRow, startRow+rowCount) 与本条带交集的行写进 dst（行距 rowBytes）。
+    // 条带首行在 startRow 之前的行顺序解到 scratchRow —— LZW/Deflate + Predictor 这类
+    // 有状态解压必须在一个条带内部从首行走到目标行；条带之间在 TIFF 文件里彼此独立，
+    // 因此不同 worker 各解各的条带零冲突。
+    bool decodeStripInto(TIFF *wtif, int strip, uchar *dst, int startRow, int rowCount,
+                         uchar *scratchRow) const
+    {
+        const int height = size.height();
+        const int rps = qMax(1, rowsPerStrip);
+        // 行号必须落在 int 内：open() 已拒绝 int 溢出的尺寸，这里只是最后的防线。
+        const qint64 sStart64 = qint64(strip) * qint64(rps);
+        if (sStart64 < 0 || sStart64 > qint64(height)) {
+            return false;
+        }
+        const int sStart = int(sStart64);
+        const int sEnd = int(qMin<qint64>(height, sStart64 + rps));
+        const int readUntil = qMin(sEnd, startRow + rowCount);
+        for (int r = sStart; r < readUntil; ++r) {
+            uchar *target = (r >= startRow)
+                                ? (dst + size_t(r - startRow) * size_t(rowBytes))
+                                : scratchRow;
+            if (TIFFReadScanline(wtif, target, uint32_t(r)) < 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 延迟打开最多 count 个独立只读句柄；返回实际可用数量（不足 2 个即视为不可并行）。
+    int ensureMtWorkers(int count)
+    {
+        while (int(mtWorkers.size()) < count) {
+            mtWorkers.emplace_back();
+            MtWorker &w = mtWorkers.back();
+            QString openErr;
+            w.tif = TiffIo::open(path, &w.file, &w.name, &openErr);
+            if (!w.tif) {
+                mtWorkers.pop_back();
+                break;
+            }
+        }
+        return int(mtWorkers.size());
+    }
 #endif
     ~Impl()
     {
 #ifdef HAS_LIBTIFF
+        closeMtWorkers();
         if (tif) {
             TIFFClose(tif);
             tif = nullptr;
@@ -986,6 +1075,13 @@ bool TiffStripRowPump::open(QString *err)
     uint32_t h = 0;
     if (!TIFFGetField(d->tif, TIFFTAG_IMAGEWIDTH, &w)
         || !TIFFGetField(d->tif, TIFFTAG_IMAGELENGTH, &h) || w == 0 || h == 0) {
+        d->failed = true;
+        if (err) *err = QStringLiteral("tiff-dimensions");
+        return false;
+    }
+    // 尺寸防御：int() 之前先按 uint32 判界，否则 262144 以上的病态尺寸会静默截断。
+    if (w > uint32_t(std::numeric_limits<int>::max())
+        || h > uint32_t(std::numeric_limits<int>::max())) {
         d->failed = true;
         if (err) *err = QStringLiteral("tiff-dimensions");
         return false;
@@ -1119,23 +1215,12 @@ int TiffStripRowPump::readRows(int want, uchar *dst, QString *err)
         return 0;
     }
     const int n = qMin(want, height - d->rowsRead);
+    const int startRow = d->rowsRead;
     const quint64 step = d->rowBytes;
     const int channels = d->channels;
 
-    auto scanAlpha = [&](const uchar *row) {
-        if (channels == 4 && !d->alphaSeen) {
-            const int width = d->size.width();
-            for (int x = 0; x < width; ++x) {
-                if (row[size_t(x) * 4 + 3] != 255) {
-                    d->alphaSeen = true;
-                    break;
-                }
-            }
-        }
-    };
-
     if (d->bypass) {
-        const qint64 off = d->stripOffset + qint64(d->rowsRead) * qint64(step);
+        const qint64 off = d->stripOffset + qint64(startRow) * qint64(step);
         const qint64 wantBytes = qint64(n) * qint64(step);
         if (!d->file->seek(off)
             || d->file->read(reinterpret_cast<char *>(dst), wantBytes) != wantBytes) {
@@ -1143,8 +1228,18 @@ int TiffStripRowPump::readRows(int want, uchar *dst, QString *err)
             if (err) *err = QStringLiteral("tiff-strip-read-short");
             return -1;
         }
-        for (int i = 0; i < n; ++i) {
-            scanAlpha(dst + size_t(i) * size_t(step));
+        // alpha 汇总在统一的尾部扫描里做（与逐行扫描等价）。
+        if (channels == 4 && !d->alphaSeen) {
+            const int width = d->size.width();
+            for (int i = 0; i < n && !d->alphaSeen; ++i) {
+                const uchar *row = dst + size_t(i) * size_t(step);
+                for (int x = 0; x < width; ++x) {
+                    if (row[size_t(x) * 4 + 3] != 255) {
+                        d->alphaSeen = true;
+                        break;
+                    }
+                }
+            }
         }
         d->rowsRead += n;
         return n;
@@ -1156,21 +1251,24 @@ int TiffStripRowPump::readRows(int want, uchar *dst, QString *err)
         if (err) *err = QStringLiteral("pump not open");
         return -1;
     }
+    const int rps = qMax(1, d->rowsPerStrip);
+    // ① 首帧预览缓存的条带逐行命中；未命中的行按条带号聚合成待解码条带。
+    //    条带号随行号单调递增，同一行的条带只入列一次。
+    QVector<int> uncachedStrips;
+    std::vector<uchar> cachedRow(size_t(n), 0);
     for (int i = 0; i < n; ++i) {
-        const int rowIndex = d->rowsRead;
+        const int rowIndex = startRow + i;
         uchar *row = dst + size_t(i) * size_t(step);
-        const int strip = d->rowsPerStrip > 0 ? rowIndex / d->rowsPerStrip : 0;
+        const int strip = rowIndex / rps;
         auto it = d->previewCache.find(strip);
         if (it != d->previewCache.end()) {
             Impl::CachedStrip &cs = it.value();
-            const int inStrip = rowIndex - strip * d->rowsPerStrip;
+            const int inStrip = rowIndex - strip * rps;
             const qint64 need = qint64(inStrip + 1) * qint64(step);
             if (inStrip >= 0 && inStrip < cs.rows && need <= qint64(cs.bytes.size())) {
-                std::memcpy(row,
-                            cs.bytes.constData() + size_t(inStrip) * size_t(step),
+                std::memcpy(row, cs.bytes.constData() + size_t(inStrip) * size_t(step),
                             size_t(step));
-                scanAlpha(row);
-                ++d->rowsRead;
+                cachedRow[size_t(i)] = 1;
                 // 整条带消费完即释放，峰值只保留尚未读到的采样条带。
                 if (inStrip + 1 >= cs.rows) {
                     d->previewCacheBytes -= qint64(cs.bytes.size());
@@ -1182,20 +1280,159 @@ int TiffStripRowPump::readRows(int want, uchar *dst, QString *err)
             d->previewCacheBytes -= qint64(cs.bytes.size());
             d->previewCache.erase(it);
         }
-        if (TIFFReadScanline(d->tif, row, uint32_t(rowIndex)) < 0) {
-            d->failed = true;
-            if (err) *err = QStringLiteral("tiff-scanline-read-failed");
-            return -1;
+        if (uncachedStrips.isEmpty() || uncachedStrips.constLast() != strip) {
+            uncachedStrips.append(strip);
         }
-        scanAlpha(row);
-        ++d->rowsRead;
     }
+
+    // ② 阈值门控多线程：每个 worker 只用自己的 TIFF 句柄 + 局部 scratchRow，
+    //    把条带列表按 worker 数切成互不重叠的连续切片并行解码，解码循环内零互斥。
+    //    不同条带写向 dst 的行范围天然互不重叠，因此无需任何同步。
+    bool done = false;
+    if (!uncachedStrips.isEmpty()) {
+        const int stripCount = qMax(1, (height + rps - 1) / rps);
+        const qint64 stripBytes = qint64(rps) * qint64(step);
+        const int workers = qBound(1, QThread::idealThreadCount() - 2, 6);
+        const bool mtEligible =
+            workers > 1 && stripCount >= kMtMinStrips && stripBytes > 0
+            && stripBytes <= kMaxMtStripBytes
+            && quint64(d->size.width()) * quint64(height) >= mtMinPixels()
+            && uncachedStrips.size() >= kMtMinBandStrips;
+        if (mtEligible) {
+            const int wantHandles = qMin(workers, int(uncachedStrips.size()));
+            const int handles = d->ensureMtWorkers(wantHandles);
+            if (handles >= 2) {
+                std::atomic<bool> failed{false};
+                const int slices = qMin(handles, int(uncachedStrips.size()));
+                QVector<int> sliceIds(slices);
+                for (int i = 0; i < slices; ++i) {
+                    sliceIds[i] = i;
+                }
+                const int total = int(uncachedStrips.size());
+                QtConcurrent::blockingMap(sliceIds, [&](int &k) {
+                    if (failed.load(std::memory_order_relaxed)) {
+                        return;
+                    }
+                    const int begin = total * k / slices;
+                    const int end = total * (k + 1) / slices;
+                    if (begin >= end) {
+                        return;
+                    }
+                    std::vector<uchar> scratchRow(size_t(step), uchar(0));
+                    TIFF *wtif = d->mtWorkers[size_t(k)].tif;
+                    for (int si = begin; si < end; ++si) {
+                        if (failed.load(std::memory_order_relaxed)) {
+                            return;
+                        }
+                        if (!d->decodeStripInto(wtif, uncachedStrips.at(si), dst, startRow, n,
+                                                scratchRow.data())) {
+                            failed.store(true, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                });
+                if (failed.load(std::memory_order_relaxed)) {
+                    d->failed = true;
+                    if (err) *err = QStringLiteral("tiff-scanline-read-failed");
+                    return -1;
+                }
+                done = true;
+            }
+        }
+    } else {
+        done = true;   // 全部行都来自预览缓存
+    }
+
+    // ③ 单线程兜底：逐行顺序读（与改造前完全一致，libtiff 内部自行 seek 条带）。
+    if (!done) {
+        for (int i = 0; i < n; ++i) {
+            if (cachedRow[size_t(i)]) {
+                continue;
+            }
+            const int rowIndex = startRow + i;
+            if (TIFFReadScanline(d->tif, dst + size_t(i) * size_t(step),
+                                 uint32_t(rowIndex)) < 0) {
+                d->failed = true;
+                if (err) *err = QStringLiteral("tiff-scanline-read-failed");
+                return -1;
+            }
+        }
+    }
+
+    // 本次返回的所有行统一过一遍 alpha 扫描（RGBA 头不等于真有透明像素）。
+    if (channels == 4 && !d->alphaSeen) {
+        const int width = d->size.width();
+        for (int i = 0; i < n && !d->alphaSeen; ++i) {
+            const uchar *row = dst + size_t(i) * size_t(step);
+            for (int x = 0; x < width; ++x) {
+                if (row[size_t(x) * 4 + 3] != 255) {
+                    d->alphaSeen = true;
+                    break;
+                }
+            }
+        }
+    }
+    d->rowsRead += n;
     return n;
 #else
     d->failed = true;
     if (err) *err = QStringLiteral("tiff-unsupported");
     return -1;
 #endif
+}
+
+bool TiffStripRowPump::readRowRange(int startRow, int rowCount, uchar *dst, QString *err)
+{
+    Impl *d = m_impl.get();
+    if (!d || d->failed || !dst || startRow < 0 || rowCount <= 0) {
+        if (err) *err = QStringLiteral("tiff-row-range-invalid");
+        return false;
+    }
+    const int height = d->size.height();
+    if (height <= 0 || startRow > height - rowCount) {
+        if (err) *err = QStringLiteral("tiff-row-range-out-of-bounds");
+        return false;
+    }
+    const quint64 step = d->rowBytes;
+    if (d->bypass) {
+        // 单条带未压缩：64 位 seek + read，按行段直取，不经过 libtiff。
+        const qint64 off = d->stripOffset + qint64(startRow) * qint64(step);
+        const qint64 wantBytes = qint64(rowCount) * qint64(step);
+        if (!d->file->seek(off)
+            || d->file->read(reinterpret_cast<char *>(dst), wantBytes) != wantBytes) {
+            if (err) *err = QStringLiteral("tiff-strip-read-short");
+            return false;
+        }
+        return true;
+    }
+#ifdef HAS_LIBTIFF
+    if (!d->tif) {
+        if (err) *err = QStringLiteral("pump not open");
+        return false;
+    }
+    const int rps = qMax(1, d->rowsPerStrip);
+    const int strip0 = startRow / rps;
+    const int strip1 = (startRow + rowCount - 1) / rps;
+    // 按需跳读：只解覆盖该行段的条带，且每个条带内从首行顺序解到目标行
+    //（Predictor 的有状态解压要求）。这里绝不改 rowsRead / previewCache。
+    std::vector<uchar> scratchRow(size_t(step), uchar(0));
+    for (int s = strip0; s <= strip1; ++s) {
+        if (!d->decodeStripInto(d->tif, s, dst, startRow, rowCount, scratchRow.data())) {
+            if (err) *err = QStringLiteral("tiff-scanline-read-failed");
+            return false;
+        }
+    }
+    return true;
+#else
+    if (err) *err = QStringLiteral("tiff-unsupported");
+    return false;
+#endif
+}
+
+void TiffStripRowPump::setTestMtMinPixels(quint64 minPixels)
+{
+    // 0 = 恢复默认真值（16 MP）；只供单测在小夹具上验证 MT 等价性。
+    g_mtMinPixels.store(minPixels, std::memory_order_relaxed);
 }
 
 bool TiffStripRowPump::alphaSeen() const
@@ -1605,6 +1842,13 @@ static bool readTiffStripInfo(const QString &path, PyramidInfo *out)
     uint32_t h = 0;
     if (!TIFFGetField(tif, TIFFTAG_IMAGEWIDTH, &w)
         || !TIFFGetField(tif, TIFFTAG_IMAGELENGTH, &h) || w == 0 || h == 0) {
+        TIFFClose(tif);
+        delete file;
+        return false;
+    }
+    // 尺寸防御：int() 之前先按 uint32 判界，畸形尺寸一律按头无效拒绝。
+    if (w > uint32_t(std::numeric_limits<int>::max())
+        || h > uint32_t(std::numeric_limits<int>::max())) {
         TIFFClose(tif);
         delete file;
         return false;

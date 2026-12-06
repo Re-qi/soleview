@@ -328,6 +328,8 @@ bool load(const Key &key, Manifest *out)
         m.channels = 3;
     }
     m.rowsDoneL0 = o.value(QStringLiteral("rowsDoneL0")).toInt();
+    // 按需层边界：旧 v2 manifest 没有该字段 → 0（全层落盘，命中行为零变化）。
+    m.minDiskLevel = qMax(0, o.value(QStringLiteral("minDiskLevel")).toInt(0));
     m.bytes = qint64(o.value(QStringLiteral("bytes")).toDouble());
     m.builtAt = qint64(o.value(QStringLiteral("builtAt")).toDouble());
     m.lastUsed = qint64(o.value(QStringLiteral("lastUsed")).toDouble());
@@ -362,6 +364,7 @@ bool writeManifest(const Key &key, const Manifest &m, QString *err)
     o.insert(QStringLiteral("l0Complete"), m.l0Complete);
     o.insert(QStringLiteral("alphaChecked"), m.alphaChecked);
     o.insert(QStringLiteral("channels"), m.channels == 4 ? 4 : 3);
+    o.insert(QStringLiteral("minDiskLevel"), qMax(0, m.minDiskLevel));
     o.insert(QStringLiteral("rowsDoneL0"), m.rowsDoneL0);
     o.insert(QStringLiteral("bytes"), double(m.bytes));
     o.insert(QStringLiteral("builtAt"), double(m.builtAt > 0 ? m.builtAt

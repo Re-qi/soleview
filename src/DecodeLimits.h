@@ -70,6 +70,31 @@ inline MemoryEstimate estimateMemory(const QSize &size, int bytesPerPixel = 4)
     return e;
 }
 
+// —— 瓦片管线准入（与整图门限解耦）——
+//
+// 条带 TIFF / 分块 TIFF 走瓦片时从不整图驻留：任一时刻只持有一条带（或一块）的
+// 解码缓冲 + 一张 256×256 的瓦片，内存与「源图总像素」无关。因此瓦片管线的门限
+// 必须与上面那套整图门限彻底分开，否则 40000×30131（12 亿像素）这类巨图会被
+// exceeds() 拦在整图门外，永远开不了。
+//   * 单边 262144：libtiff 的 uint32 行号远未触顶，同 size_t 行缓冲的 64 位寻址
+//     也留足余量；真正约束仍是下面的总像素上限。
+//   * 160 亿像素：262144² 即 687 亿，仍会被总像素上限拦下，不会出现病态尺寸
+//     把 int 行号/字节预算撑爆。
+constexpr int kMaxTileDim = 262144;
+constexpr quint64 kMaxTilePixels = 16000000000ULL;   // 160 亿像素
+
+// 尺寸是否超出**瓦片管线**准入。语义与 exceeds() 一致：越界 true、未知 false。
+inline bool exceedsTilePipeline(const QSize &size)
+{
+    if (!size.isValid() || size.width() <= 0 || size.height() <= 0) {
+        return false;
+    }
+    if (size.width() > kMaxTileDim || size.height() > kMaxTileDim) {
+        return true;
+    }
+    return quint64(size.width()) * quint64(size.height()) > kMaxTilePixels;
+}
+
 // 尺寸是否超出全量解码门限。尺寸未知（无效 / 0）时返回 false：读不到头部就判死
 // 太激进，交给解码器自己给结论。
 inline bool exceeds(const QSize &size)

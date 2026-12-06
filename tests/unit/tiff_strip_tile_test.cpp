@@ -19,19 +19,24 @@
 #include "TileBuilder.h"
 #include "TileRowPump.h"
 #include "TileStore.h"
+#include "TileStoreSource.h"
 
 #include <QColorSpace>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QImage>
+#include <QImageReader>
 #include <QTemporaryDir>
+#include <QThread>
 
 #include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <vector>
 
 extern "C" {
@@ -108,13 +113,15 @@ void twUnmap(thandle_t, void *, toff_t)
 {
 }
 
-TIFF *openWriter(QFile *file, const QString &path, QByteArray *name)
+// mode 缺省 "w"（经典 TIFF）；传 "w8" 写 BigTIFF（magic 43，K2③ 巨图夹具用）。
+TIFF *openWriter(QFile *file, const QString &path, QByteArray *name,
+                 const char *mode = "w")
 {
     if (!file->open(QIODevice::ReadWrite)) {
         return nullptr;
     }
     *name = QFile::encodeName(path);
-    return TIFFClientOpen(name->constData(), "w", file,
+    return TIFFClientOpen(name->constData(), mode, file,
                           twRead, twWrite, twSeek, twClose, twSize, twMap, twUnmap);
 }
 
@@ -123,14 +130,14 @@ TIFF *openWriter(QFile *file, const QString &path, QByteArray *name)
 QString writeStripTiff(const QString &dir, const QString &name, const QImage &img,
                        int compression, int rowsPerStrip, int spp, int extraSamples,
                        int bitsPerSample = 8, const QByteArray &icc = QByteArray(),
-                       int orientation = 1, int predictor = 1)
+                       int orientation = 1, int predictor = 1, bool bigTiff = false)
 {
     const int w = img.width();
     const int h = img.height();
     const QString path = dir + QLatin1Char('/') + name;
     QFile file(path);
     QByteArray cname;
-    TIFF *tif = openWriter(&file, path, &cname);
+    TIFF *tif = openWriter(&file, path, &cname, bigTiff ? "w8" : "w");
     if (!tif) {
         return QString();
     }
@@ -187,12 +194,12 @@ QString writeStripTiff(const QString &dir, const QString &name, const QImage &im
 
 // 分块（tiled）TIFF：RGB8，tileW×tileH 分块，用于验证不抢不撞。
 QString writeTiledTiff(const QString &dir, const QString &name, int w, int h,
-                       int tileW, int tileH, int compression)
+                       int tileW, int tileH, int compression, bool bigTiff = false)
 {
     const QString path = dir + QLatin1Char('/') + name;
     QFile file(path);
     QByteArray cname;
-    TIFF *tif = openWriter(&file, path, &cname);
+    TIFF *tif = openWriter(&file, path, &cname, bigTiff ? "w8" : "w");
     if (!tif) {
         return QString();
     }
@@ -950,6 +957,426 @@ int main(int argc, char **argv)
             TileStore::Manifest m;
             CHECK(!TileStore::load(keyFor(path), &m) || !m.complete);
             CHECK(!QFileInfo::exists(TileStore::storeDir(keyFor(path))));
+        }
+    }
+
+    // ---------- 9. 层数上限提到 8 + chooseMinDiskLevel 纯函数矩阵 ----------
+    {
+        CHECK(TileStore::kMaxLevels == 8);
+        CHECK(TileBuilder::kMaxLevels == TileStore::kMaxLevels);
+        // 32000×9038（最小边 9038）仍在第 6 层停；40000×30131（12 亿像素）能到 8 层。
+        CHECK(TileBuilder::levelCountFor(QSize(32000, 9038)) == 6);
+        CHECK(TileBuilder::levelCountFor(QSize(40000, 30131)) == 8);
+        CHECK(TileBuilder::levelCountFor(QSize(1200, 900)) == 3);
+
+        const qint64 gib = qint64(1) << 30;
+        // eso1242a 同型：8 层 3ch 1 GiB → 从 L2 起全量落盘（L0/L1 按需）。
+        CHECK(TileBuilder::chooseMinDiskLevel(QSize(40000, 30131), 8, 3, gib, true) == 2);
+        // 常规大图：96 MP 3ch 384 MB → 全层落盘（行为零回退）。
+        CHECK(TileBuilder::chooseMinDiskLevel(QSize(12000, 8000), 6, 3,
+                                              qint64(384) << 20, true) == 0);
+        // 不支持按需流式（PNG/JPEG/BMP）→ 永远全层落盘。
+        CHECK(TileBuilder::chooseMinDiskLevel(QSize(40000, 30131), 8, 3, gib, false) == 0);
+        // 预算未知 / 单层 / 非正预算 → 0。
+        CHECK(TileBuilder::chooseMinDiskLevel(QSize(40000, 30131), 8, 3, 0, true) == 0);
+        CHECK(TileBuilder::chooseMinDiskLevel(QSize(40000, 30131), 1, 3, gib, true) == 0);
+        CHECK(TileBuilder::chooseMinDiskLevel(QSize(40000, 30131), 8, 3, -1, true) == 0);
+        // 小图 + 极小预算：切到最粗一层（levels - 1）。
+        CHECK(TileBuilder::chooseMinDiskLevel(QSize(1200, 900), 3, 3, 1, true) == 2);
+        // 1200×900 3ch：4,000,000 B → L1 起落盘；400,000 B → L2 起落盘。
+        CHECK(TileBuilder::chooseMinDiskLevel(QSize(1200, 900), 3, 3, 4000000, true) == 1);
+        CHECK(TileBuilder::chooseMinDiskLevel(QSize(1200, 900), 3, 3, 400000, true) == 2);
+    }
+
+    // ---------- 10. BigTIFF（magic 43）：条带建层与分块接管 ----------
+    {
+        // 10a. 条带 BigTIFF（RGB8 LZW rps=16）：probe + build + L0 逐字节等于源。
+        const QImage img = makePattern(600, 400);
+        const QString path = writeStripTiff(tmp.path(), QStringLiteral("bigtiff-strip.tif"), img,
+                                            5, 16, 3, -1, 8, QByteArray(), 1, 1, true);
+        CHECK(!path.isEmpty());
+        if (!path.isEmpty()) {
+            {
+                QFile f(path);
+                CHECK(f.open(QIODevice::ReadOnly));
+                const QByteArray head = f.read(4);
+                f.close();
+                CHECK(head.size() == 4);
+                // BigTIFF：前两字节仍是字节序，第三/四字节是 43（0x2B）。
+                CHECK(uchar(head.at(2)) == 43 || uchar(head.at(3)) == 43);
+            }
+            const TileRowPump::SourceInfo info = TileRowPump::probe(path, true);
+            CHECK(info.valid);
+            CHECK(info.format == TileRowPump::Format::Tiff);
+            CHECK(info.eligible);
+            CHECK(info.size() == QSize(600, 400));
+            QString err;
+            CHECK(TileBuilder::build(path, nullptr, &err));
+            CHECK(err.isEmpty());
+            TileStore::Manifest m;
+            CHECK(TileStore::load(keyFor(path), &m));
+            CHECK(m.complete);
+            CHECK(m.l0Complete);
+            const int diff = maxTileDiff(m, img, 0);
+            std::printf("bigtiff-strip L0 diff = %d\n", diff);
+            CHECK(diff == 0);
+        }
+
+        // 10b. 分块 BigTIFF：PyramidEngine 接管，readTile 像素正确。
+        const QString tiled = writeTiledTiff(tmp.path(), QStringLiteral("bigtiff-tiled.tif"),
+                                             8192, 8192, 256, 256, 5, true);
+        CHECK(!tiled.isEmpty());
+        if (!tiled.isEmpty()) {
+            {
+                QFile f(tiled);
+                CHECK(f.open(QIODevice::ReadOnly));
+                const QByteArray head = f.read(4);
+                f.close();
+                CHECK(head.size() == 4);
+                CHECK(uchar(head.at(2)) == 43 || uchar(head.at(3)) == 43);
+            }
+            auto engine = PyramidEngine::create(tiled);
+            CHECK(engine != nullptr);
+            if (engine) {
+                CHECK(engine->info().tiled);
+                CHECK(engine->isEligible());
+                const QImage tile = engine->readTile(0, 0, 0);
+                CHECK(!tile.isNull());
+                CHECK(tile.size() == QSize(256, 256));
+                // 分块写入的确定性图案：p(x, y) = (x*7, y*5, x*3 + y*17)（tile 0/0）。
+                CHECK(tile.pixelColor(0, 0) == QColor(0, 0, 0));
+                CHECK(tile.pixelColor(5, 7) == QColor(35, 35, 134));
+                // 公式直接算：(255*7, 255*5, 255*3+255*17) & 0xFF = (249, 251, 236)。
+                CHECK(tile.pixelColor(255, 255) == QColor(249, 251, 236));
+            }
+        }
+    }
+
+    // ---------- 11. 阈值门控多线程条带解码：与单线程建层逐字节等价 ----------
+    {
+        // 6 行提示：把 MT 阈值压到 1 px，小夹具也能走到 QtConcurrent 分支。
+        struct MtThresholdReset
+        {
+            ~MtThresholdReset() { TileRowPump::TiffStripRowPump::setTestMtMinPixels(0); }
+        } mtReset;
+
+        struct Case
+        {
+            const char *name;   // 文件名前缀
+            int comp;           // 压缩
+            int spp;            // 3 / 4
+            int predictor;      // 1 / 2
+            int rps;            // rowsPerStrip
+        } cases[] = {
+            { "mt-lzw-pred2", 5, 3, 2, 3 },
+            { "mt-deflate", 8, 3, 2, 3 },
+            { "mt-rgba", 5, 4, 1, 3 },
+        };
+        // 奇数高度 517：条带（rps=3）与 256 行带全程错位，覆盖跨带续读。
+        const int w = 600;
+        const int h = 517;
+        for (const Case &c : cases) {
+            const QImage img = (c.spp == 4) ? makeRgbaPattern(w, h) : makePattern(w, h);
+            const QString suffix = QString::fromLatin1(c.name);
+            // MT 版（阈值 1 px）与单线程版（默认 16 MP）内容完全相同、路径不同。
+            TileRowPump::TiffStripRowPump::setTestMtMinPixels(1);
+            const QString mtPath = writeStripTiff(tmp.path(), suffix + QStringLiteral("-mt.tif"),
+                                                 img, c.comp, c.rps, c.spp,
+                                                 c.spp == 4 ? EXTRASAMPLE_UNASSALPHA : -1,
+                                                 8, QByteArray(), 1, c.predictor);
+            TileRowPump::TiffStripRowPump::setTestMtMinPixels(0);
+            const QString stPath = writeStripTiff(tmp.path(), suffix + QStringLiteral("-st.tif"),
+                                                 img, c.comp, c.rps, c.spp,
+                                                 c.spp == 4 ? EXTRASAMPLE_UNASSALPHA : -1,
+                                                 8, QByteArray(), 1, c.predictor);
+            CHECK(!mtPath.isEmpty());
+            CHECK(!stPath.isEmpty());
+            if (mtPath.isEmpty() || stPath.isEmpty()) {
+                continue;
+            }
+            QString err;
+            CHECK(TileBuilder::build(mtPath, nullptr, &err));
+            CHECK(err.isEmpty());
+            CHECK(TileBuilder::build(stPath, nullptr, &err));
+            CHECK(err.isEmpty());
+            TileStore::Manifest mt;
+            TileStore::Manifest st;
+            CHECK(TileStore::load(keyFor(mtPath), &mt));
+            CHECK(TileStore::load(keyFor(stPath), &st));
+            CHECK(mt.complete);
+            CHECK(st.complete);
+            const int diff = maxTileDiff(mt, img, 0);
+            std::printf("%s L0 diff = %d\n", c.name, diff);
+            CHECK(diff == 0);
+            CHECK(tilesIdentical(mt, st, 0));   // 与单线程逐字节一致
+            CHECK(tilesIdentical(mt, st, 1));   // 降采样层也一致（来自同一 L0）
+        }
+
+        // 11d. readRowRange 任意行起点、跨多条带：与源图对应行逐字节一致。
+        const QImage img = makePattern(w, h);
+        const QString path = writeStripTiff(tmp.path(), QStringLiteral("readrange-lzw.tif"), img,
+                                            5, 3, 3, -1, 8, QByteArray(), 1, 2);
+        CHECK(!path.isEmpty());
+        if (!path.isEmpty()) {
+            TileRowPump::TiffStripRowPump pump(path);
+            QString err;
+            CHECK(pump.open(&err));
+            CHECK(err.isEmpty());
+            CHECK(pump.size() == QSize(w, h));
+            std::vector<uchar> buf(size_t(300) * size_t(w) * 3);
+            CHECK(pump.readRowRange(13, 300, buf.data(), &err));
+            CHECK(err.isEmpty());
+            bool same = true;
+            for (int r = 0; r < 300 && same; ++r) {
+                const uchar *src = img.constScanLine(13 + r);
+                if (std::memcmp(buf.data() + size_t(r) * size_t(w) * 3, src,
+                                size_t(w) * 3) != 0) {
+                    same = false;
+                }
+            }
+            CHECK(same);
+            // 同一把句柄连续跳读（模拟按需层先后解不同瓦片行带）：随机访问必须稳定。
+            {
+                std::vector<uchar> b1(size_t(256) * size_t(w) * 3);
+                std::vector<uchar> b2(size_t(256) * size_t(w) * 3);
+                QString e1;
+                QString e2;
+                CHECK(pump.readRowRange(0, 256, b1.data(), &e1));
+                CHECK(pump.readRowRange(h - 256, 256, b2.data(), &e2));
+                bool same1 = true;
+                bool same2 = true;
+                for (int r = 0; r < 256 && (same1 || same2); ++r) {
+                    if (std::memcmp(b1.data() + size_t(r) * size_t(w) * 3,
+                                    img.constScanLine(r), size_t(w) * 3) != 0) {
+                        same1 = false;
+                    }
+                    if (std::memcmp(b2.data() + size_t(r) * size_t(w) * 3,
+                                    img.constScanLine(h - 256 + r), size_t(w) * 3) != 0) {
+                        same2 = false;
+                    }
+                }
+                CHECK(same1);
+                CHECK(same2);
+            }
+            // 越界必须拒绝（不是静默截断）。
+            QString oor;
+            CHECK(!pump.readRowRange(h - 10, 20, buf.data(), &oor));
+            CHECK(!oor.isEmpty());
+            CHECK(!pump.readRowRange(-1, 20, buf.data(), &oor));
+            CHECK(!pump.readRowRange(0, 0, buf.data(), &oor));
+        }
+    }
+
+    // ---------- 12. 按需层（minDiskLevel > 0）端到端 ----------
+    {
+        const QImage img = makeGradient(1200, 900);
+
+        // 12a. cap = 4 MB → minDiskLevel = 1：L0 不落盘，L1/L2 全量落盘。
+        const QString path1 = writeStripTiff(tmp.path(), QStringLiteral("ondemand-l1.tif"), img,
+                                             5, 4, 3, -1);
+        CHECK(!path1.isEmpty());
+        if (!path1.isEmpty()) {
+            TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/ondemand1"));
+            TileBuilder::setTestPerImageCapBytes(4000000);
+            QString err;
+            CHECK(TileBuilder::build(path1, nullptr, &err));
+            TileBuilder::setTestPerImageCapBytes(0);
+            CHECK(err.isEmpty());
+            TileStore::Manifest m;
+            CHECK(TileStore::load(keyFor(path1), &m));
+            CHECK(m.complete);
+            CHECK(!m.l0Complete);
+            CHECK(m.minDiskLevel >= 1);
+            CHECK(m.channels == 3);
+            const QString store = TileStore::storeDir(keyFor(path1));
+            std::printf("ondemand-l1 minDiskLevel=%d store=%s\n", m.minDiskLevel,
+                        store.toUtf8().constData());
+            CHECK(!QDir(store + QStringLiteral("/L0")).exists());
+            CHECK(QDir(store + QStringLiteral("/L%1").arg(m.minDiskLevel)).exists());
+            // 落盘层（L1）的瓦片可正常读。
+            QString terr;
+            CHECK(!TileStore::readTile(m, m.minDiskLevel, 0, 0, &terr).isNull());
+
+            QImageReader ovReader(store + QStringLiteral("/overview.png"));
+            CHECK(ovReader.canRead());
+            const QImage overview = ovReader.read();
+            CHECK(!overview.isNull());
+
+            auto src = std::make_shared<TileStoreSource>(keyFor(path1), m, overview, 0);
+            src->setUseIcc(true);
+            int readyCalls = 0;
+            QObject::connect(src.get(), &ITileSource::tileReady, &app,
+                             [&readyCalls](int, int, int) { ++readyCalls; });
+
+            // 首帧：L0 不在磁盘上 → 返回空图并排队，绝不记坏块。
+            CHECK(src->cachedTile(0, 0, 0).isNull());
+            QElapsedTimer clock;
+            clock.start();
+            while (readyCalls == 0 && clock.elapsed() < 5000) {
+                app.processEvents();
+                QThread::msleep(10);
+            }
+            std::printf("ondemand-l1 tileReady calls=%d after %lld ms\n", readyCalls,
+                        static_cast<long long>(clock.elapsed()));
+            CHECK(readyCalls > 0);
+            const QImage tile = src->cachedTile(0, 0, 0);
+            CHECK(!tile.isNull());
+            CHECK(tile.size() == QSize(256, 256));
+            CHECK(!tile.hasAlphaChannel());
+
+            // 单块 vs 源图同区域逐像素一致（L0 必须零误差）。
+            const auto regionDiff = [](const QImage &t, const QImage &ref, int x0, int y0) {
+                if (t.isNull() || ref.isNull()) {
+                    return 9999;
+                }
+                int d = 0;
+                for (int y = 0; y < t.height(); ++y) {
+                    for (int x = 0; x < t.width(); ++x) {
+                        const QColor a = t.pixelColor(x, y);
+                        const QColor b = ref.pixelColor(x0 + x, y0 + y);
+                        d = qMax(d, qMax(qMax(qAbs(a.red() - b.red()),
+                                            qAbs(a.green() - b.green())),
+                                         qAbs(a.blue() - b.blue())));
+                        if (t.hasAlphaChannel()) {
+                            d = qMax(d, qAbs(a.alpha() - b.alpha()));
+                        }
+                    }
+                }
+                return d;
+            };
+            const int d00 = regionDiff(tile, img, 0, 0);
+            std::printf("ondemand-l1 L0(0,0) diff = %d\n", d00);
+            CHECK(d00 == 0);
+
+            // 另一条带（错开 256 行/768 列）：确认队列/分块流式在多带上都一致。
+            readyCalls = 0;
+            CHECK(src->cachedTile(0, 3, 2).isNull());
+            clock.restart();
+            while (readyCalls == 0 && clock.elapsed() < 5000) {
+                app.processEvents();
+                QThread::msleep(10);
+            }
+            CHECK(readyCalls > 0);
+            const QImage tile32 = src->cachedTile(0, 3, 2);
+            CHECK(!tile32.isNull());
+            const int d32 = regionDiff(tile32, img, 768, 512);
+            std::printf("ondemand-l1 L0(3,2) diff = %d\n", d32);
+            CHECK(d32 == 0);
+            // 按需层绝不能把「本来就没写盘」误记成坏块。
+            CHECK(src->consecutiveBadBlocks() == 0);
+            CHECK(!src->invalidationRequested());
+
+            // 12b. warmViewport 走函数局部泵：返回即关句柄，块已进内存缓存。
+            {
+                PyramidMath::TileSpan span;
+                span.tx0 = 2;
+                span.tx1 = 3;
+                span.ty0 = 0;
+                span.ty1 = 0;
+                src->warmViewport(0, span, src);
+                QElapsedTimer wclock;
+                wclock.start();
+                // warm 回投与按需队列共享同一事件循环：等 cachedTile 命中即可。
+                QImage hit;
+                while (wclock.elapsed() < 5000) {
+                    app.processEvents();
+                    hit = src->cachedTile(0, 3, 0);
+                    if (!hit.isNull()) {
+                        break;
+                    }
+                    QThread::msleep(10);
+                }
+                CHECK(!hit.isNull());
+                if (!hit.isNull()) {
+                    CHECK(regionDiff(hit, img, 768, 0) == 0);
+                }
+                CHECK(src->consecutiveBadBlocks() == 0);
+            }
+
+            // 12c. 无残留句柄：队列/warm 都结束后，Windows 上必须能重命名源文件。
+            src.reset();   // 源析构（含泵析构）后再试，验证句柄确实已关
+            app.processEvents();
+            const QString renamed = path1 + QStringLiteral(".renamed");
+            CHECK(QFile::rename(path1, renamed));
+            CHECK(QFile::rename(renamed, path1));
+        }
+
+        // 12d. cap = 400 kB → minDiskLevel = 2：只有 L2 落盘，L1 也要按需降采样；
+        //      与「全层落盘」对照版本的预建 L1 逐字节一致。
+        const QString fullPath = writeStripTiff(tmp.path(), QStringLiteral("ondemand-full.tif"),
+                                                img, 5, 4, 3, -1);
+        const QString od2Path = writeStripTiff(tmp.path(), QStringLiteral("ondemand-l2.tif"),
+                                               img, 5, 4, 3, -1);
+        CHECK(!fullPath.isEmpty());
+        CHECK(!od2Path.isEmpty());
+        if (!fullPath.isEmpty() && !od2Path.isEmpty()) {
+            // 对照：默认预算 → 全层落盘（普通图行为零回退）。
+            TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/full"));
+            TileBuilder::setTestPerImageCapBytes(0);
+            QString err;
+            CHECK(TileBuilder::build(fullPath, nullptr, &err));
+            CHECK(err.isEmpty());
+            TileStore::Manifest mFull;
+            CHECK(TileStore::load(keyFor(fullPath), &mFull));
+            CHECK(mFull.complete);
+            CHECK(mFull.minDiskLevel == 0);
+            CHECK(mFull.l0Complete);
+            QImage expL1a;
+            QImage expL1b;
+            {
+                QString terr;
+                expL1a = TileStore::readTile(mFull, 1, 0, 0, &terr);
+                expL1b = TileStore::readTile(mFull, 1, 1, 0, &terr);
+            }
+            CHECK(!expL1a.isNull());
+            CHECK(!expL1b.isNull());
+
+            TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/ondemand2"));
+            TileBuilder::setTestPerImageCapBytes(400000);
+            CHECK(TileBuilder::build(od2Path, nullptr, &err));
+            TileBuilder::setTestPerImageCapBytes(0);
+            CHECK(err.isEmpty());
+            TileStore::Manifest m2;
+            CHECK(TileStore::load(keyFor(od2Path), &m2));
+            CHECK(m2.complete);
+            CHECK(!m2.l0Complete);
+            CHECK(m2.minDiskLevel == 2);
+            const QString store2 = TileStore::storeDir(keyFor(od2Path));
+            CHECK(!QDir(store2 + QStringLiteral("/L0")).exists());
+            CHECK(!QDir(store2 + QStringLiteral("/L1")).exists());
+            CHECK(QDir(store2 + QStringLiteral("/L2")).exists());
+
+            QImageReader ovReader2(store2 + QStringLiteral("/overview.png"));
+            CHECK(ovReader2.canRead());
+            const QImage overview2 = ovReader2.read();
+            CHECK(!overview2.isNull());
+            auto src2 = std::make_shared<TileStoreSource>(keyFor(od2Path), m2, overview2, 0);
+            int ready2 = 0;
+            QObject::connect(src2.get(), &ITileSource::tileReady, &app,
+                             [&ready2](int, int, int) { ++ready2; });
+            CHECK(src2->cachedTile(1, 0, 0).isNull());
+            QElapsedTimer clock2;
+            clock2.start();
+            while (ready2 == 0 && clock2.elapsed() < 5000) {
+                app.processEvents();
+                QThread::msleep(10);
+            }
+            CHECK(ready2 > 0);
+            const QImage l1a = src2->cachedTile(1, 0, 0);
+            CHECK(!l1a.isNull());
+            CHECK(l1a.size() == QSize(256, 256));
+            // 与全层落盘的预建 L1(0,0) 逐字节一致（同口径 2×2 盒式降采样）。
+            bool bytesEqual = l1a.format() == expL1a.format();
+            for (int y = 0; y < l1a.height() && bytesEqual; ++y) {
+                const int rowBytes = l1a.width() * 3;
+                if (std::memcmp(l1a.constScanLine(y), expL1a.constScanLine(y),
+                                size_t(rowBytes)) != 0) {
+                    bytesEqual = false;
+                }
+            }
+            CHECK(bytesEqual);
+            CHECK(src2->consecutiveBadBlocks() == 0);
+            CHECK(!src2->invalidationRequested());
         }
     }
 
