@@ -210,17 +210,23 @@ void RhiTileRenderer::clearGpuTiles()
     m_gpuTileBytes = 0;
 }
 
-void RhiTileRenderer::evictGpuTile()
+bool RhiTileRenderer::evictGpuTile()
 {
-    auto it = std::min_element(m_gpuTiles.begin(), m_gpuTiles.end(),
-                               [](const auto &a, const auto &b) {
-        return a.second.lastUsedFrame < b.second.lastUsedFrame;
-    });
-    if (it == m_gpuTiles.end()) {
-        return;
+    auto best = m_gpuTiles.end();
+    for (auto it = m_gpuTiles.begin(); it != m_gpuTiles.end(); ++it) {
+        if (it->second.lastUsedFrame == m_frameCounter) {
+            continue;
+        }
+        if (best == m_gpuTiles.end() || it->second.lastUsedFrame < best->second.lastUsedFrame) {
+            best = it;
+        }
     }
-    m_gpuTileBytes -= it->second.bytes;
-    m_gpuTiles.erase(it);
+    if (best == m_gpuTiles.end()) {
+        return false;
+    }
+    m_gpuTileBytes -= best->second.bytes;
+    m_gpuTiles.erase(best);
+    return true;
 }
 
 bool RhiTileRenderer::setFrame(const QPixmap &pixmap, const QRectF &destination,
@@ -405,7 +411,9 @@ bool RhiTileRenderer::render(QRhi *rhi, QRhiCommandBuffer *cb, QRhiRenderTarget 
             if (it == m_gpuTiles.end()) {
                 while (m_gpuTiles.size() >= kMaxGpuTiles
                        || (m_gpuTileBytes > kMaxGpuTileBytes && !m_gpuTiles.empty())) {
-                    evictGpuTile();
+                    if (!evictGpuTile()) {
+                        break;
+                    }
                 }
                 GpuTile tile;
                 bool tileRecreated = false;
@@ -434,7 +442,8 @@ bool RhiTileRenderer::render(QRhi *rhi, QRhiCommandBuffer *cb, QRhiRenderTarget 
     }
 
     // 动态 UBO：槽 0 = 总览/单图，槽 1..N = 瓦片；每槽 stride 对齐且布局相同。
-    QByteArray ubo(int(m_uniformSlots) * int(m_uniformStride), Qt::Uninitialized);
+    const int activeSlots = 1 + prepared.size();
+    QByteArray ubo(activeSlots * int(m_uniformStride), Qt::Uninitialized);
     const auto writeSlot = [&](int slot, const std::array<float, 24> &p) {
         std::memcpy(ubo.data() + slot * int(m_uniformStride), p.data(), sizeof(p));
     };

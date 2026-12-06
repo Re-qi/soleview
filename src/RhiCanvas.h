@@ -94,7 +94,7 @@ private:
                                              const QColor &indicatorA, const QColor &indicatorB,
                                              int checkerSize);
     void clearGpuTiles();
-    void evictGpuTile();
+    bool evictGpuTile();
 
     QRhi *m_rhi = nullptr;
     std::unique_ptr<QRhiBuffer> m_uniforms;

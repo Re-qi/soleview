@@ -1083,7 +1083,8 @@ bool ImageCanvas::syncGpuCanvas()
     const QTransform vt = viewportTransform();
     // 瓦片模式只有「纯平移 + 等比缩放」才能把场景矩形映射成轴对齐的视口矩形；
     // 旋转/剪切（例如底栏旋转）必须回落 QPainter 路径。
-    const bool axisAligned = m_tiledItem && (vt.type() <= QTransform::TxScale)
+    const bool axisAligned = m_tiledItem && !m_sourcePixmap.isNull()
+                             && (vt.type() <= QTransform::TxScale)
                              && vt.m11() > 0.0 && vt.m22() > 0.0;
     const bool hasPlane = m_tiledItem ? axisAligned : (m_item && !m_item->pixmap().isNull());
     const bool supported = hasPlane
