@@ -10,10 +10,12 @@
 
 #include <QBuffer>
 #include <QByteArray>
+#include <QColor>
 #include <QColorSpace>
 #include <QCoreApplication>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QImageReader>
 #include <QPainter>
 #include <QSet>
@@ -1171,6 +1173,394 @@ QImage decodePfm(const QByteArray &data, QString *errOut, LoadErrorCategory *cat
 }
 
 // ===========================================================================
+// 9b. Netpbm (P1–P6) / XBM / XPM —— 纯 C++ 文本与二进制位图
+// ===========================================================================
+// XBM/XPM 是纯文本格式，16 MiB 足够容纳 4096×4096 的 XPM；超限直接拒绝，不做分配。
+constexpr qint64 kMaxTextRasterBytes = 16LL * 1024 * 1024;
+
+inline bool npSpace(char c)
+{
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+
+// maxval -> 8 位 sRGB，口径与 decodePam 的 sample() 完全一致。
+inline uchar scaleSample(quint32 v, int maxval)
+{
+    if (v > quint32(maxval)) v = quint32(maxval);
+    return uchar((v * 255u + quint32(maxval / 2)) / quint32(maxval));
+}
+
+// Netpbm 头部 token 读取：跳过空白和 #... 到行尾的注释。
+struct NpHeaderReader
+{
+    const QByteArray &data;
+    const int n;
+    int pos;
+
+    NpHeaderReader(const QByteArray &d, int start) : data(d), n(d.size()), pos(start) {}
+
+    void skipSpaceAndComments()
+    {
+        for (;;) {
+            while (pos < n && npSpace(data.at(pos))) ++pos;
+            if (pos < n && data.at(pos) == '#') {
+                while (pos < n && data.at(pos) != '\n' && data.at(pos) != '\r') ++pos;
+                continue;
+            }
+            break;
+        }
+    }
+
+    QByteArray token()
+    {
+        skipSpaceAndComments();
+        const int s = pos;
+        while (pos < n && !npSpace(data.at(pos))) ++pos;
+        return data.mid(s, pos - s);
+    }
+
+    bool intToken(int *out)
+    {
+        const QByteArray t = token();
+        if (t.isEmpty()) return false;
+        bool ok = false;
+        const int v = t.toInt(&ok, 10);
+        if (!ok || v < 0) return false;
+        *out = v;
+        return true;
+    }
+};
+
+QImage decodeNetpbm(const QByteArray &data, QString *errOut, LoadErrorCategory *catOut)
+{
+    if (data.size() < 2 || data.at(0) != 'P'
+        || data.at(1) < '1' || data.at(1) > '6') {
+        setFail(QStringLiteral("netpbm invalid magic"), LoadErrorCategory::Unsupported, errOut, catOut);
+        return QImage();
+    }
+    // 文件体积上限与 ExtraImageLoader 其它解码器同源，先于任何分配。
+    if (data.size() > kMaxFileBytes) {
+        setFail(QStringLiteral("netpbm file too large"), LoadErrorCategory::TooLarge, errOut, catOut);
+        return QImage();
+    }
+    const int kind = data.at(1) - '0';
+    const bool ascii = (kind <= 3);
+    const int channels = (kind == 3 || kind == 6) ? 3 : 1;
+    NpHeaderReader r(data, 2);
+    int w = 0, h = 0, maxval = 1;
+    if (!r.intToken(&w) || !r.intToken(&h)) {
+        setFail(QStringLiteral("netpbm invalid header"), LoadErrorCategory::Corrupt, errOut, catOut);
+        return QImage();
+    }
+    if (kind == 1 || kind == 4) {
+        maxval = 1;   // bitmap  implicitly 1 bit
+    } else if (!r.intToken(&maxval) || maxval < 1 || maxval > 65535) {
+        setFail(QStringLiteral("netpbm invalid maxval"), LoadErrorCategory::Corrupt, errOut, catOut);
+        return QImage();
+    }
+    // 统一门限：单边 65536 / 总像素 4.5 亿；越界时不申请 QImage。
+    if (!validRasterSize(w, h)) {
+        setFail(QStringLiteral("netpbm image too large"), LoadErrorCategory::TooLarge, errOut, catOut);
+        return QImage();
+    }
+
+    const int n = data.size();
+    const uchar *src = reinterpret_cast<const uchar *>(data.constData());
+    const QImage::Format fmt = (channels == 3) ? QImage::Format_RGB888
+                                               : QImage::Format_Grayscale8;
+    QImage img(w, h, fmt);
+    if (img.isNull()) return QImage();
+
+    if (ascii) {
+        // P1/P2/P3：逐 token 解析，数量与取值都严格校验。
+        for (int y = 0; y < h; ++y) {
+            uchar *dst = img.scanLine(y);
+            for (int x = 0; x < w; ++x) {
+                for (int c = 0; c < channels; ++c) {
+                    const QByteArray t = r.token();
+                    bool ok = false;
+                    const int v = t.toInt(&ok, 10);
+                    if (t.isEmpty() || !ok || v < 0 || v > maxval) {
+                        setFail(QStringLiteral("netpbm truncated or invalid pixels"),
+                                LoadErrorCategory::Corrupt, errOut, catOut);
+                        return QImage();
+                    }
+                    // P1 是 bitmap：1=黑、0=白，不走 maxval 缩放。
+                    dst[x * channels + c] = (kind == 1) ? (v ? 0x00 : 0xff)
+                                                        : scaleSample(quint32(v), maxval);
+                }
+            }
+        }
+        return img;
+    }
+
+    // P4/P5/P6：头部读完只消耗**一个**空白字节，后面的 0x20/0x0A 都是像素，
+    // 不能再当空白跳过（否则带前导空白的扫描行会被整体错位）。
+    if (r.pos >= n || !npSpace(data.at(r.pos))) {
+        setFail(QStringLiteral("netpbm invalid raster boundary"), LoadErrorCategory::Corrupt, errOut, catOut);
+        return QImage();
+    }
+    ++r.pos;
+
+    const size_t srcBytes = size_t(n - r.pos);
+    if (kind == 4) {
+        const size_t rowBytes = (size_t(w) + 7) / 8;   // 每行补齐到整字节
+        if (srcBytes < rowBytes * size_t(h)) {
+            setFail(QStringLiteral("netpbm truncated bitmap"), LoadErrorCategory::Corrupt, errOut, catOut);
+            return QImage();
+        }
+        for (int y = 0; y < h; ++y) {
+            const uchar *row = src + r.pos + size_t(y) * rowBytes;
+            uchar *dst = img.scanLine(y);
+            for (int x = 0; x < w; ++x) {
+                const uchar bit = (row[x >> 3] >> (7 - (x & 7))) & 1u;   // MSB-first
+                dst[x] = bit ? 0x00 : 0xff;   // PBM: 1 = 黑，0 = 白
+            }
+        }
+        return img;
+    }
+
+    const int bpc = (maxval > 255) ? 2 : 1;
+    const size_t need = size_t(w) * size_t(h) * size_t(channels) * size_t(bpc);
+    if (srcBytes < need) {
+        setFail(QStringLiteral("netpbm truncated pixels"), LoadErrorCategory::Corrupt, errOut, catOut);
+        return QImage();
+    }
+    for (int y = 0; y < h; ++y) {
+        uchar *dst = img.scanLine(y);
+        for (int x = 0; x < w; ++x) {
+            for (int c = 0; c < channels; ++c) {
+                const size_t idx = (size_t(y) * size_t(w) + size_t(x)) * size_t(channels) + size_t(c);
+                const quint32 v = (bpc == 1) ? src[r.pos + idx]
+                                             : rd16be(src + r.pos + idx * 2);
+                dst[x * channels + c] = scaleSample(v, maxval);
+            }
+        }
+    }
+    return img;
+}
+
+// XBM: #define <name>_width W / _height H，随后是 { 0x.., ... } 字节数组。
+// 位序按 XBM 规范为 LSB-first，每行补齐到整字节；bit 1 = 黑（前景），bit 0 = 白。
+QImage decodeXbm(const QByteArray &data, QString *errOut, LoadErrorCategory *catOut)
+{
+    if (data.size() > kMaxTextRasterBytes) {
+        setFail(QStringLiteral("xbm file too large"), LoadErrorCategory::TooLarge, errOut, catOut);
+        return QImage();
+    }
+    const int n = data.size();
+    auto defineValue = [&data, n](const QByteArray &key, int *out) -> bool {
+        int p = 0;
+        while (p < n) {
+            int eol = data.indexOf('\n', p);
+            if (eol < 0) eol = n;
+            const QByteArray line = data.mid(p, eol - p).trimmed();
+            p = eol + 1;
+            if (!line.startsWith("#define")) continue;
+            const int k = line.indexOf(key);
+            if (k < 0) continue;
+            int q = k + key.size();
+            while (q < line.size() && (line.at(q) == ' ' || line.at(q) == '\t')) ++q;
+            const int ds = q;
+            while (q < line.size() && line.at(q) >= '0' && line.at(q) <= '9') ++q;
+            if (q == ds) continue;
+            bool ok = false;
+            const int v = line.mid(ds, q - ds).toInt(&ok, 10);
+            if (ok) { *out = v; return true; }
+        }
+        return false;
+    };
+    int w = 0, h = 0;
+    if (!defineValue("_width ", &w) || !defineValue("_height ", &h)) {
+        setFail(QStringLiteral("xbm invalid define"), LoadErrorCategory::Corrupt, errOut, catOut);
+        return QImage();
+    }
+    if (!validRasterSize(w, h)) {
+        setFail(QStringLiteral("xbm image too large"), LoadErrorCategory::TooLarge, errOut, catOut);
+        return QImage();
+    }
+
+    const int open = data.indexOf('{');
+    const int close = data.lastIndexOf('}');
+    if (open < 0 || close <= open) {
+        setFail(QStringLiteral("xbm missing bits array"), LoadErrorCategory::Corrupt, errOut, catOut);
+        return QImage();
+    }
+    QByteArray body = data.mid(open + 1, close - open - 1);
+    // 数组里偶尔夹着 C 注释，先剥掉再按逗号切分。
+    int cp = 0;
+    while ((cp = body.indexOf("/*", cp)) >= 0) {
+        const int ce = body.indexOf("*/", cp + 2);
+        if (ce < 0) { body.truncate(cp); break; }
+        body.remove(cp, ce + 2 - cp);
+    }
+    const size_t rowBytes = (size_t(w) + 7) / 8;
+    const size_t need = rowBytes * size_t(h);
+    std::vector<uchar> raw;
+    raw.reserve(qMin<size_t>(need, size_t(1) << 20));
+    int p = 0;
+    const int m = body.size();
+    while (p < m && raw.size() < need) {
+        while (p < m && (npSpace(body.at(p)) || body.at(p) == ',')) ++p;
+        if (p >= m) break;
+        const int s = p;
+        while (p < m && !npSpace(body.at(p)) && body.at(p) != ',') ++p;
+        const QByteArray tok = body.mid(s, p - s).trimmed();
+        bool ok = false;
+        const int v = tok.toInt(&ok, 0);   // 同时接受 0x.. 十六进制与十进制
+        if (!ok || v < 0 || v > 255) {
+            setFail(QStringLiteral("xbm invalid byte"), LoadErrorCategory::Corrupt, errOut, catOut);
+            return QImage();
+        }
+        raw.push_back(uchar(v));
+    }
+    if (raw.size() < need) {
+        setFail(QStringLiteral("xbm truncated bits"), LoadErrorCategory::Corrupt, errOut, catOut);
+        return QImage();
+    }
+    QImage img(w, h, QImage::Format_Grayscale8);
+    if (img.isNull()) return QImage();
+    for (int y = 0; y < h; ++y) {
+        const uchar *row = raw.data() + size_t(y) * rowBytes;
+        uchar *dst = img.scanLine(y);
+        for (int x = 0; x < w; ++x) {
+            const uchar bit = (row[x >> 3] >> (x & 7)) & 1u;   // LSB-first
+            dst[x] = bit ? 0x00 : 0xff;
+        }
+    }
+    return img;
+}
+
+// XPM3 颜色值：#RGB / #RRGGBB / #RRRRGGGGBBBB 与 X11 命名色；"none" 透明。
+static QColor xpmColor(const QByteArray &v)
+{
+    const QString s = QString::fromLatin1(v).trimmed();
+    if (s.compare(QLatin1String("none"), Qt::CaseInsensitive) == 0) {
+        return QColor(Qt::transparent);
+    }
+    if (s.startsWith(QLatin1Char('#'))) {
+        const QString h = s.mid(1);
+        // #RGB / #RRGGBB / #RRRRGGGGBBBB 自己展开，避免依赖 Qt 对长十六进制的口径差异。
+        const int per = (h.size() == 3) ? 1 : (h.size() == 6 ? 2 : (h.size() == 12 ? 4 : 0));
+        if (per) {
+            auto nibble = [](QChar ch) -> int {
+                if (ch >= QLatin1Char('0') && ch <= QLatin1Char('9')) return ch.unicode() - QLatin1Char('0').unicode();
+                if (ch >= QLatin1Char('a') && ch <= QLatin1Char('f')) return ch.unicode() - QLatin1Char('a').unicode() + 10;
+                if (ch >= QLatin1Char('A') && ch <= QLatin1Char('F')) return ch.unicode() - QLatin1Char('A').unicode() + 10;
+                return -1;
+            };
+            int rgb[3] = { 0, 0, 0 };
+            for (int i = 0; i < 3; ++i) {
+                for (int k = 0; k < per; ++k) {
+                    const int d = nibble(h.at(i * per + k));
+                    if (d < 0) return QColor();
+                    rgb[i] = rgb[i] * 16 + d;
+                }
+                if (per == 1) rgb[i] *= 17;
+                else if (per == 4) rgb[i] /= 257;
+            }
+            return QColor(rgb[0], rgb[1], rgb[2]);
+        }
+    }
+    // X11 命名色与其它 Qt 可识别写法（#AARRGGBB 等）。
+    return QColor::fromString(s);
+}
+
+QImage decodeXpm(const QByteArray &data, QString *errOut, LoadErrorCategory *catOut)
+{
+    if (data.size() > kMaxTextRasterBytes) {
+        setFail(QStringLiteral("xpm file too large"), LoadErrorCategory::TooLarge, errOut, catOut);
+        return QImage();
+    }
+    // 依次取出所有双引号字符串字面量：头行、颜色表、像素行。
+    QVector<QByteArray> lits;
+    int p = 0;
+    const int n = data.size();
+    while (p < n) {
+        const int qs = data.indexOf('"', p);
+        if (qs < 0) break;
+        int qe = qs + 1;
+        while (qe < n && data.at(qe) != '"') ++qe;
+        if (qe >= n) break;
+        lits.append(data.mid(qs + 1, qe - qs - 1));
+        p = qe + 1;
+    }
+    const QList<QByteArray> head = lits.isEmpty() ? QList<QByteArray>()
+                                                  : lits.first().simplified().split(' ');
+    if (head.size() < 4) {
+        setFail(QStringLiteral("xpm invalid header"), LoadErrorCategory::Corrupt, errOut, catOut);
+        return QImage();
+    }
+    bool ok = false;
+    const int w = head[0].toInt(&ok, 10);
+    if (!ok) { setFail(QStringLiteral("xpm invalid header"), LoadErrorCategory::Corrupt, errOut, catOut); return QImage(); }
+    const int h = head[1].toInt(&ok, 10);
+    if (!ok) { setFail(QStringLiteral("xpm invalid header"), LoadErrorCategory::Corrupt, errOut, catOut); return QImage(); }
+    const int ncolors = head[2].toInt(&ok, 10);
+    if (!ok) { setFail(QStringLiteral("xpm invalid header"), LoadErrorCategory::Corrupt, errOut, catOut); return QImage(); }
+    const int cpp = head[3].toInt(&ok, 10);
+    if (!ok) { setFail(QStringLiteral("xpm invalid header"), LoadErrorCategory::Corrupt, errOut, catOut); return QImage(); }
+    if (!validRasterSize(w, h) || ncolors < 1 || ncolors > 65536 || cpp < 1 || cpp > 4) {
+        setFail(QStringLiteral("xpm invalid header"), LoadErrorCategory::Corrupt, errOut, catOut);
+        return QImage();
+    }
+    if (lits.size() < 1 + ncolors + h) {
+        setFail(QStringLiteral("xpm truncated data"), LoadErrorCategory::Corrupt, errOut, catOut);
+        return QImage();
+    }
+
+    QHash<QByteArray, QRgb> palette;
+    palette.reserve(ncolors);
+    for (int i = 0; i < ncolors; ++i) {
+        const QByteArray &entry = lits[1 + i];
+        if (entry.size() < cpp) {
+            setFail(QStringLiteral("xpm invalid color"), LoadErrorCategory::Corrupt, errOut, catOut);
+            return QImage();
+        }
+        const QByteArray code = entry.left(cpp);
+        const QList<QByteArray> parts = entry.mid(cpp).simplified().split(' ');
+        if (parts.isEmpty()) {
+            setFail(QStringLiteral("xpm invalid color"), LoadErrorCategory::Corrupt, errOut, catOut);
+            return QImage();
+        }
+        const QByteArray key = parts[0].toLower();
+        QByteArray value;
+        if (key == "c" || key == "g" || key == "g4" || key == "m") {
+            value = parts.value(1);
+        } else if (key.startsWith('#') || key.compare("none", Qt::CaseInsensitive) == 0) {
+            value = key;   // 少数文件省略 key，宽容处理
+        }
+        const QColor color = xpmColor(value);
+        if (value.isEmpty() || !color.isValid()) {
+            setFail(QStringLiteral("xpm invalid color"), LoadErrorCategory::Corrupt, errOut, catOut);
+            return QImage();
+        }
+        palette.insert(code, color.rgba());
+    }
+
+    QImage img(w, h, QImage::Format_ARGB32);
+    if (img.isNull()) return QImage();
+    img.fill(qRgba(0, 0, 0, 0));
+    for (int y = 0; y < h; ++y) {
+        const QByteArray &row = lits[1 + ncolors + y];
+        if (row.size() < w * cpp) {
+            setFail(QStringLiteral("xpm truncated pixels"), LoadErrorCategory::Corrupt, errOut, catOut);
+            return QImage();
+        }
+        QRgb *dst = reinterpret_cast<QRgb *>(img.scanLine(y));
+        for (int x = 0; x < w; ++x) {
+            const auto it = palette.constFind(row.mid(x * cpp, cpp));
+            if (it == palette.constEnd()) {
+                setFail(QStringLiteral("xpm unknown color code"), LoadErrorCategory::Corrupt, errOut, catOut);
+                return QImage();
+            }
+            dst[x] = it.value();
+        }
+    }
+    return img;
+}
+
+// ===========================================================================
 // 10. Sun Raster (.ras, .sun)
 // ===========================================================================
 QImage decodeSunRaster(const QByteArray &data, QString *errOut, LoadErrorCategory *catOut)
@@ -2287,7 +2677,11 @@ bool isExtraPath(const QString &path)
         QStringLiteral("sgi"), QStringLiteral("rgb"), QStringLiteral("rgba"),
         QStringLiteral("bw"),  QStringLiteral("int"), QStringLiteral("inta"),
         QStringLiteral("pam"), QStringLiteral("pfm"),
+        QStringLiteral("pbm"), QStringLiteral("pgm"), QStringLiteral("ppm"),
+        QStringLiteral("pnm"), QStringLiteral("xbm"), QStringLiteral("xpm"),
         QStringLiteral("ras"), QStringLiteral("sun"),
+        // jpm 不注册：SAMPLE.jpm（jpm brand 的 JP2）被 libopenjp2 拒绝
+        // （opj read header failed），Qt 插件亦报 missing IHDR box。
         QStringLiteral("ff"),  QStringLiteral("xwd"), QStringLiteral("dpx"),
         QStringLiteral("apng"),
         QStringLiteral("jp2"), QStringLiteral("j2k"), QStringLiteral("j2c"),
@@ -2396,6 +2790,12 @@ QImage load(const QString &path, const QSize &viewportHint, QString *errorOut,
     }
     if (s == QLatin1String("pam")) return decodePam(data, errorOut, categoryOut);
     if (s == QLatin1String("pfm")) return decodePfm(data, errorOut, categoryOut);
+    if (s == QLatin1String("pbm") || s == QLatin1String("pgm")
+        || s == QLatin1String("ppm") || s == QLatin1String("pnm")) {
+        return decodeNetpbm(data, errorOut, categoryOut);
+    }
+    if (s == QLatin1String("xbm")) return decodeXbm(data, errorOut, categoryOut);
+    if (s == QLatin1String("xpm")) return decodeXpm(data, errorOut, categoryOut);
     if (s == QLatin1String("ras") || s == QLatin1String("sun")) return decodeSunRaster(data, errorOut, categoryOut);
     if (s == QLatin1String("ff")) return decodeFarbfeld(data, errorOut, categoryOut);
     if (s == QLatin1String("xwd")) return decodeXwd(data, errorOut, categoryOut);
