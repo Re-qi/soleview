@@ -264,11 +264,12 @@ bool isTiffContainerRawPreview(const QString &path, const QSize &decodedSize)
         return false;
     }
     // Stage 1：只对 .tif/.tiff 生效，绝不把 tif/tiff 加进 rawFileExtensions()。
-    const QString suffix = QFileInfo(path).suffix().toLower();
+    const QFileInfo fi(path);
+    const QString suffix = fi.suffix().toLower();
     if (suffix != QLatin1String("tif") && suffix != QLatin1String("tiff")) {
         return false;
     }
-    if (QFileInfo(path).size() <= 1024 * 1024) {
+    if (fi.size() <= 1024 * 1024) {
         return false;
     }
     // 实测 5 个 TIFF 容器样本：Kodak 内嵌预览短边 128/104，Nikon D800 全幅
@@ -304,8 +305,12 @@ bool isTiffContainerRawPreview(const QString &path, const QSize &decodedSize)
         || fullW <= 0 || fullH <= 0) {
         return false;
     }
-    const double scale = qMin(double(fullW) / double(decodedSize.width()),
-                              double(fullH) / double(decodedSize.height()));
+    const int fullLong = qMax(fullW, fullH);
+    const int fullShort = qMin(fullW, fullH);
+    const int decLong = qMax(decodedSize.width(), decodedSize.height());
+    const int decShort = qMin(decodedSize.width(), decodedSize.height());
+    const double scale = qMin(double(fullLong) / double(decLong),
+                              double(fullShort) / double(decShort));
     return scale > 1.5;
 #endif
 }
