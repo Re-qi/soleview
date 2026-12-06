@@ -353,6 +353,9 @@ private:
 
     QGraphicsPixmapItem *m_item = nullptr;
     TiledImageItem *m_tiledItem = nullptr;   // 非空 = 当前处于 S3a 瓦片模式
+    // 每次 installTiled 递增：作为 GPU 瓦片显存缓存的换源 token，
+    // 保证新源绝不复用旧源的瓦片纹理，也是 rhi-tiled-frame 的一次性打点键。
+    quint64 m_tiledSourceSeq = 0;
     std::shared_ptr<ITileSource> m_pendingTiled;
     QSize m_pendingTiledSize;
     QMetaObject::Connection m_tileConn;

@@ -61,52 +61,37 @@ int TiledImageItem::chooseLevel(qreal viewScale) const
     return PyramidMath::chooseLevel(m_engine->info().levels, m_sourceSize.width(), viewScale);
 }
 
-void TiledImageItem::paint(QPainter *painter, const QStyleOptionGraphicsItem *option, QWidget *)
+int TiledImageItem::collectVisibleTiles(const QRectF &exposedScene, qreal viewScale,
+                                        QVector<TileDraw> *out)
 {
-    const QRectF exposed = option->exposedRect;
-    if (exposed.isEmpty() || m_sourceSize.isEmpty()) {
-        return;
+    if (out) {
+        out->clear();
     }
-    painter->setRenderHint(QPainter::SmoothPixmapTransform, true);
-
-    // 1) 低清总览垫底：按暴露区域取总览子矩形，避免每帧整张缩放。
-    if (!m_overview.isNull()) {
-        const qreal ox = qreal(m_overview.width()) / qreal(m_sourceSize.width());
-        const qreal oy = qreal(m_overview.height()) / qreal(m_sourceSize.height());
-        const QRectF src(exposed.left() * ox, exposed.top() * oy,
-                         exposed.width() * ox, exposed.height() * oy);
-        painter->drawImage(exposed, m_overview, src);
-    }
-
-    if (!m_engine) {
-        return;
+    if (exposedScene.isEmpty() || m_sourceSize.isEmpty() || viewScale <= 0.0 || !m_engine) {
+        return -1;
     }
     const PyramidInfo &info = m_engine->info();
     if (info.levels.isEmpty()) {
-        return;
+        return -1;
     }
 
-    // 2) 当前视图缩放：QGraphicsView 的 painter 世界变换 m11 即场景→视口倍率。
-    const qreal viewScale = painter->worldTransform().m11();
-    if (viewScale <= 0.0) {
-        return;
-    }
+    // 1) 当前视图缩放选层：每个层像素最接近 1 个屏幕像素的那层。
     const int levelIndex = chooseLevel(viewScale);
     const PyramidLevel &level = info.levels.at(levelIndex);
     if (level.width <= 0 || level.height <= 0 || level.tileW <= 0 || level.tileH <= 0) {
-        return;
+        return -1;
     }
 
     // 每层像素在屏幕上的大小；缩得太狠时只画总览（否则会请求上万个 L0 块）。
     const qreal tileScreenPx = viewScale * qreal(m_sourceSize.width()) / qreal(level.width);
     if (tileScreenPx < 0.33) {
-        return;
+        return -1;
     }
+
+    // 2) LOD 切换：换层即丢弃未开始的旧层请求，并重置本次流程的打点状态。
     if (levelIndex != m_markedLevel) {
         m_markedLevel = levelIndex;
-        if (m_engine) {
-            m_engine->setActiveLevel(levelIndex);   // 换层即丢弃未开始的旧层请求
-        }
+        m_engine->setActiveLevel(levelIndex);
         m_markedFirstTile = false;
         m_markedComplete = false;
         if (m_perfSeq != 0) {
@@ -119,7 +104,7 @@ void TiledImageItem::paint(QPainter *painter, const QStyleOptionGraphicsItem *op
 
     const qreal sx = qreal(m_sourceSize.width()) / qreal(level.width);
     const qreal sy = qreal(m_sourceSize.height()) / qreal(level.height);
-    const PyramidMath::TileSpan span = PyramidMath::visibleTileSpan(level, exposed, m_sourceSize);
+    const PyramidMath::TileSpan span = PyramidMath::visibleTileSpan(level, exposedScene, m_sourceSize);
     const int tx0 = span.tx0;
     const int ty0 = span.ty0;
     const int tx1 = span.tx1;
@@ -141,10 +126,12 @@ void TiledImageItem::paint(QPainter *painter, const QStyleOptionGraphicsItem *op
             }
             const QRectF dst(tx * level.tileW * sx, ty * level.tileH * sy,
                              tile.width() * sx, tile.height() * sy);
-            if (!dst.intersects(exposed)) {
+            if (!dst.intersects(exposedScene)) {
                 continue;
             }
-            painter->drawImage(dst, tile, tile.rect());
+            if (out) {
+                out->append(TileDraw{levelIndex, tx, ty, dst, tile});
+            }
             if (!m_markedFirstTile) {
                 m_markedFirstTile = true;
                 if (m_perfSeq != 0) {
@@ -165,10 +152,39 @@ void TiledImageItem::paint(QPainter *painter, const QStyleOptionGraphicsItem *op
     if (missing == 0 && !m_markedComplete) {
         m_markedComplete = true;
         if (m_perfSeq != 0) {
+            const QSizeF exposedPx(exposedScene.width() * viewScale,
+                                   exposedScene.height() * viewScale);
             PerfProbe::mark(m_perfSeq, "pyramid-tiles-complete",
                             QStringLiteral("L%1 viewport=%2x%3").arg(levelIndex)
-                                .arg(option->rect.width()).arg(option->rect.height())
+                                .arg(qRound(exposedPx.width())).arg(qRound(exposedPx.height()))
                                 .toUtf8().constData());
         }
+    }
+    return levelIndex;
+}
+
+void TiledImageItem::paint(QPainter *painter, const QStyleOptionGraphicsItem *option, QWidget *)
+{
+    const QRectF exposed = option->exposedRect;
+    if (exposed.isEmpty() || m_sourceSize.isEmpty()) {
+        return;
+    }
+    painter->setRenderHint(QPainter::SmoothPixmapTransform, true);
+
+    // 1) 低清总览垫底：按暴露区域取总览子矩形，避免每帧整张缩放。
+    if (!m_overview.isNull()) {
+        const qreal ox = qreal(m_overview.width()) / qreal(m_sourceSize.width());
+        const qreal oy = qreal(m_overview.height()) / qreal(m_sourceSize.height());
+        const QRectF src(exposed.left() * ox, exposed.top() * oy,
+                         exposed.width() * ox, exposed.height() * oy);
+        painter->drawImage(exposed, m_overview, src);
+    }
+
+    // 2) 复用共享的可见瓦片收集（与 D3D11 画布同一份真源）。
+    // QGraphicsView 的 painter 世界变换 m11 即场景→视口倍率。
+    QVector<TileDraw> draws;
+    collectVisibleTiles(exposed, painter->worldTransform().m11(), &draws);
+    for (const TileDraw &d : draws) {
+        painter->drawImage(d.sceneRect, d.tile, d.tile.rect());
     }
 }
