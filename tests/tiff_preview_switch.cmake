@@ -168,3 +168,8 @@ pv_check_line("${_fail_line}"
     "fail-state")
 
 message(STATUS "tiff-preview-switch PASS\n  switch: ${_switch_after}\n  late: ${_switch_late}\n  fail: ${_fail_line}")
+
+# 全部断言 PASS 之后清本用例自己的临时目录（夹具 / 切图样本 / 两个子工作区
+# / perf 全在里面）。任何 FAIL 都在上面 FATAL_ERROR 提前退出，不会走到这里，
+# 失败现场保留。只删本用例的 _case_dir，不删公共工作根与兄弟用例目录。
+file(REMOVE_RECURSE "${_case_dir}")

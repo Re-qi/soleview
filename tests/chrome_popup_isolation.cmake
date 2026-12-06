@@ -255,3 +255,8 @@ file(WRITE "${_case_dir}/result.txt"
      "--- state report ---\n${_pass_report}")
 message(STATUS "[chrome-popup] ${SOLEVIEW_CASE} PASS (attempt ${_attempts})")
 message(STATUS "[chrome-popup]   ${_pass_report}")
+
+# 用例 PASS 后清掉本用例独占工作目录（状态报告已随上面两行打进 CTest 日志）。
+# FAIL 分支在上面统一 FATAL_ERROR 并留下 result.txt / attempt 现场，不会走到这里。
+# 只删 ${_case_dir}（本用例自己的目录），不碰公共工作根与并行兄弟用例。
+file(REMOVE_RECURSE "${_case_dir}")

@@ -41,7 +41,8 @@ public:
     // 顶层最小宽 256 / 子菜单最小宽 238（规格）；更宽按最长标签+快捷键列扩。
     void setMinWidth(int w);
 
-    // —— 顶部快捷区（解冻增量 2026-11-14；#70 2026-12-04 放大到 6 格）——
+    // —— 顶部快捷区（解冻增量 2026-11-14；#70 2026-12-04 放大格；
+    //    2026-12-06 收成 5 格：打开/复制/重命名/删除/置顶）——
     // 快捷区使用独立 QAction（不与正文共用实例），按钮带 20px 线性图标 + 12px
     // 短标签（长语种自动降到 9px），横向等分铺满菜单宽度；同时给顶层 item
     // 设 min-width，让正文行宽与快捷区一致，消除右侧箭头列留下的死边。非空时在本菜单顶部保留 64px
@@ -86,7 +87,7 @@ private:
     QString actionToolTip(const QAction *action, const QRect &row,
                           bool shortcutCol, bool arrowCol,
                           const QFontMetrics &fmL, const QFontMetrics &fmS) const;
-    // 快捷区几何：按钮矩形（6 格等分铺满正文行宽）、下方分隔线 y。
+    // 快捷区几何：按钮矩形（格数取自 m_quick，等分铺满正文行宽）、下方分隔线 y。
     // 锚点取首条正文行的 actionGeometry（QSS padding 不进 contentsMargins，
     // 以正文行布局为唯一真源，保证绘制/命中/正文三者严格一致）。
     void quickGeometry(QVector<QRect> *buttons, int *sepBelowY) const;

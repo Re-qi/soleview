@@ -2716,9 +2716,11 @@ void ControlBar::mousePressEvent(QMouseEvent *e)
     const Action action = (idx >= 0 && idx < list.size()) ? list[idx].action : Action::None;
 
     if (e->button() == Qt::RightButton) {
-        if (action == Action::Prev) { emit prev10Clicked(); return; }
-        if (action == Action::Next) { emit next10Clicked(); return; }
-        if (action == Action::Rotate) { emit rotateRightClicked(); return; }
+        // 右键语义全部在本栏消费掉：不 accept 的话松开右键会继续向上冒泡，
+        // 主窗口 contextMenuEvent 会在旋转/翻页按钮上弹出画布右键菜单。
+        if (action == Action::Prev) { e->accept(); emit prev10Clicked(); return; }
+        if (action == Action::Next) { e->accept(); emit next10Clicked(); return; }
+        if (action == Action::Rotate) { e->accept(); emit rotateRightClicked(); return; }
     }
     if (e->button() == Qt::MiddleButton) {
         if (action == Action::Prev) { emit prevFolderClicked(); return; }
@@ -2742,6 +2744,14 @@ void ControlBar::mousePressEvent(QMouseEvent *e)
         update();
     }
     QWidget::mousePressEvent(e);
+}
+
+void ControlBar::contextMenuEvent(QContextMenuEvent *event)
+{
+    // 底栏任何一处右击都不该把画布右键菜单弹出来：右键在这里只表达按钮语义
+    // （旋转 / 跨 10 张翻页），空白区域的右键同样静默消费。显式 accept 后
+    // QWidget 不再向上转发，主窗口收不到这次 QContextMenuEvent。
+    event->accept();
 }
 
 void ControlBar::mouseReleaseEvent(QMouseEvent *e)
