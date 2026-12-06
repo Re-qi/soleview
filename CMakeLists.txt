@@ -849,6 +849,18 @@ if(BUILD_TESTING)
     add_test(NAME docklayout.pure COMMAND soleview-dock-layout-test)
     soleview_reset_integrity_label(soleview-dock-layout-test)
 
+    # 更新提示条几何：顶栏避让（0..38 之下）/ 水平居中 / 超长与极小锚点不出界。
+    # 只编译 UpdateChecker 的几何真源，不联网、不弹窗口、不构造真实 Toast。
+    add_executable(soleview-update-toast-test
+        tests/unit/update_toast_test.cpp
+        src/UpdateChecker.cpp
+        src/Config.cpp
+        src/DockLayout.cpp)
+    target_include_directories(soleview-update-toast-test PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR}/shared)
+    target_link_libraries(soleview-update-toast-test PRIVATE Qt6::Widgets Qt6::Network)
+    add_test(NAME update-toast.pure COMMAND soleview-update-toast-test)
+    soleview_reset_integrity_label(soleview-update-toast-test)
+
     # #6 无损保存独立按钮：pending 态三样式 × 三档可见性 / 落位 / 命中区回归（离屏控件实测）。
     add_executable(soleview-dock-savepending-test
         tests/unit/dock_savepending_test.cpp

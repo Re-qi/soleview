@@ -20,6 +20,7 @@ class QVariantAnimation;
 class QFocusEvent;
 class QKeyEvent;
 class QWheelEvent;
+class QContextMenuEvent;
 
 // ---------------------------------------------------------------------------
 // SoleView Windows 11 铬件。
@@ -360,6 +361,10 @@ protected:
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
+    // 底栏内的右键由本栏自己消化：右键语义在 mousePressEvent 里按动作分发
+    // （旋转顺时针 / 上一张·下一张跨 10 张），松开右键产生的 QContextMenuEvent
+    // 不得冒泡到主窗口弹出画布右键菜单。
+    void contextMenuEvent(QContextMenuEvent *event) override;
     void leaveEvent(QEvent *event) override;
     void wheelEvent(QWheelEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;

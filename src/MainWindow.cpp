@@ -1092,6 +1092,13 @@ void MainWindow::applyChromeLayout()
     if (m_browser && m_browser->isVisible())
         m_browser->raise();
     m_topBar->raise();
+    // 更新提示条固定落在顶栏下沿之下，但本函数末尾的 raise 顺序会把它压到顶栏下面；
+    // 这里按对象名把仍然可见的提示条抬回来，保证 Z-order 永远高于顶栏与其它浮层。
+    for (QWidget *toast : findChildren<QWidget *>(QStringLiteral("updateToast"))) {
+        if (toast->isVisible()) {
+            toast->raise();
+        }
+    }
     if (m_loadStatus && m_loadStatus->isVisible())
         positionLoadStatus();   // 页码旁状态标签跟胶囊/窗口几何走
     updateStatusBottomInset();
@@ -3748,12 +3755,13 @@ QMenu *MainWindow::buildContextMenu()
 
     auto vis = [&cfg](const char *id) { return cfg.appMenuVisible(QLatin1String(id)); };
 
-    // —— 顶部快捷区（#70 2026-12-04：固定 6 格，独立 QAction）——
-    // 顺序固定：打开 → 复制到剪贴板 → 图片信息 → 删除 → 旋转 → 设置。
+    // —— 顶部快捷区（#70 2026-12-04；2026-12-06 改五项）——
+    // 顺序固定：打开 → 复制到剪贴板 → 重命名 → 删除 → 置顶。
+    // 换下来的三项（图片信息 / 旋转 / 设置）不再占快捷格，靠 quickIds 过滤后
+    // 自动回退到正文原位（信息在「常用动作」、旋转在「图像旋转」子菜单、
+    // 设置在「应用」段带锁图标）；置顶已上岛，正文用 bodyAlwaysOnTop 去重。
     // 不再与正文共用实例：快捷区按本次实际渲染的 id 集合过滤正文（quickIds），
     // 这样「正文默认关掉重复项」不会连带隐藏汉堡菜单，也不需要改 MenuCatalog::defOn。
-    // 旋转/设置是核心固定入口：旋转走 actRotateRight 同一槽位，设置是 critical
-    // 入口，二者恒在快捷区；打开/复制/信息/删除仍受各自可见性开关控制。
     QSet<QString> quickIds;
     QList<QAction *> quick;
     auto addQuick = [&](const char *id, const char *iconId, const QString &label,
@@ -3781,13 +3789,12 @@ QMenu *MainWindow::buildContextMenu()
                               [this]() { onCopyToClipboard(); });
         a->setEnabled(hasImage);
     }
-    if (vis("image_info")) {
-        QAction *a = addQuick("image_info", "info",
-                              AppMenu::label(QLatin1String("image_info")),
-                              tr("信息"), QStringLiteral("Tab"), false,
-                              [this]() { actToggleMeta->setChecked(!m_metadata->isVisible()); });
-        a->setCheckable(true);
-        a->setChecked(m_metadata->isVisible());
+    // 重命名没有 appmenu 节点（不在可见性大纲里），快捷区是它的固定入口；
+    // 无图时禁用，真实行为仍走 onRename 的既有规则（含扩展名/只改名）。
+    {
+        QAction *a = addQuick("rename_file", "pencil", tr("重命名…"),
+                              tr("重命名"), QStringLiteral("F6"), false,
+                              [this]() { onRename(); });
         a->setEnabled(hasImage);
     }
     if (vis("delete_file")) {
@@ -3797,14 +3804,16 @@ QMenu *MainWindow::buildContextMenu()
                               [this]() { onDeleteFile(); });
         a->setEnabled(hasImage);
     }
-    {
-        QAction *a = addQuick("rot_right", "rotate-cw", tr("顺时针旋转 90°"),
-                              tr("旋转"), QStringLiteral("Alt+Right"), false,
-                              [this]() { onRotateRight(); });
-        a->setEnabled(hasImage);
+    if (vis("always_on_top")) {
+        // 复用 actAlwaysOnTop 的真实槽（toggleAlwaysOnTop）与禁区语义：仅把显示属性
+        // 与勾选态挂到快捷格上，勾选每次弹菜单都从原生置顶带重取。
+        QAction *a = addQuick("always_on_top", "pin",
+                              AppMenu::label(QLatin1String("always_on_top")),
+                              tr("置顶"), QStringLiteral("Ctrl+A"), false,
+                              [this]() { toggleAlwaysOnTop(); });
+        a->setCheckable(true);
+        a->setChecked(actualTopmost());
     }
-    addQuick("settings", "sliders", AppMenu::label(QLatin1String("settings")),
-             tr("设置"), QStringLiteral("F5"), false, [this]() { onSettings(); });
 
     // —— 打开与定位 ——
     // 根组 group_open 关掉时整段不出现；只有确实要加行时才落分隔线，
@@ -3830,7 +3839,11 @@ QMenu *MainWindow::buildContextMenu()
     const bool bodyInfo = vis("image_info") && !quickIds.contains(QLatin1String("image_info"));
     const bool bodyCopy = vis("copy_clipboard") && cfg.contextCopy()
                           && !quickIds.contains(QLatin1String("copy_clipboard"));
-    if (bodyInfo || bodyCopy || vis("always_on_top")
+    // 「置顶」已进快捷区时正文不再重复；用户在大纲里关掉它时，快捷区与正文
+    // 也都不出现（bodyAlwaysOnTop 同时吸掉它所在的分隔线）。
+    const bool bodyAlwaysOnTop = vis("always_on_top")
+                                 && !quickIds.contains(QLatin1String("always_on_top"));
+    if (bodyInfo || bodyCopy || bodyAlwaysOnTop
         || vis("copy_exif") || vis("copy_path") || vis("copy_visible") || vis("copy_file")) {
         beforeItem();
     }
@@ -3880,7 +3893,7 @@ QMenu *MainWindow::buildContextMenu()
         cmd(menu, "square", m_pictureBorderless ? tr("退出无边框") : tr("无边框模式"),
             QString(), [this]() { togglePictureBorderless(); }, false);
     }
-    if (vis("always_on_top")) {
+    if (bodyAlwaysOnTop) {
         beforeItem();
         // 勾选态每次弹菜单都从原生置顶带重取，不在别处缓存
         actAlwaysOnTop->setChecked(actualTopmost());
@@ -4153,7 +4166,7 @@ QMenu *MainWindow::buildContextMenu()
         }
     }
 
-    // 快捷区在函数前段按固定顺序组装完毕（独立 QAction）；六项全不可用时
+    // 快捷区在函数前段按固定顺序组装完毕（独立 QAction，最多五项）；全不可用时
     // setQuickActions 收到空列表，整行与下方分隔一并省略。
     menu->setQuickActions(quick);
 

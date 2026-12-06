@@ -29,7 +29,8 @@ constexpr int kMenuRadius  = 10;
 constexpr int kRowRadius   = 6;
 constexpr int kFocusRing   = 2;    // 键盘焦点内框
 
-// —— 顶部快捷区（#70 2026-12-04：4 图标格 → 6 个「图标 + 短标签」大格）——
+// —— 顶部快捷区（#70 2026-12-04：4 图标格 → 6 个「图标 + 短标签」大格；
+//    2026-12-06 收成 5 大格：打开 / 复制 / 重命名 / 删除 / 置顶）——
 // 横向按正文行宽等分铺满，格内 20px 线性图标 + 12px 短标签；点击区 = 整格。
 // 圆角仍用项目已有档位 6px（规范禁 >10px），颜色全部走 UiStyle 令牌。
 constexpr int kQuickBtnH      = 50;  // 单格高：图标 20 + 间距 4 + 标签 15 + 上下留白
@@ -37,7 +38,7 @@ constexpr int kQuickGap       = 2;   // 格间隔
 constexpr int kQuickTopPad    = 4;   // 区域顶部余量
 constexpr int kQuickBottomPad = 5;   // 区域底部余量
 constexpr int kQuickInsetX    = 6;   // 区域左右内收
-constexpr int kQuickMinBtnW   = 48;  // 窄菜单下每格最小宽（容纳 en Settings 等短词）
+constexpr int kQuickMinBtnW   = 58;  // 每格最小宽（5 格仍把正文行宽撑到 312）
 constexpr int kQuickIcon      = 20;  // 图标边长
 constexpr int kQuickLabelH    = 15;  // 短标签行高
 constexpr int kQuickAreaH     = kQuickTopPad + kQuickBtnH + kQuickBottomPad;  // 59
@@ -50,8 +51,8 @@ constexpr int kQuickBtnRadius = 6;   // 反馈底圆角
 // 给顶层快捷菜单的 item 加 min-width，让正文行与快捷区同宽；87 是按当前
 // UiStyle QSS（菜单 padding 8 + item 左右 padding 44 + 右侧箭头列等）标定的
 // 装饰宽度，QSS 改动后需重跑 ctxmenu-report 复测。
-constexpr int kQuickRowMinW   = 2 * kQuickInsetX + 6 * kQuickMinBtnW
-                                + 5 * kQuickGap + 2;  // 目标正文行宽 310（实测 312，菜单 320）
+constexpr int kQuickRowMinW   = 2 * kQuickInsetX + 5 * kQuickMinBtnW
+                                + 4 * kQuickGap + 2;  // 目标正文行宽 310（实测 312，菜单 320）
 constexpr int kQuickItemChromeW = 87;
 constexpr int kQuickItemMinW  = kQuickRowMinW - kQuickItemChromeW;  // 223
 // 按下底：转发全局反馈套系 feedback::press()，不再本地维护色对。
@@ -219,7 +220,7 @@ void CtxMenu::quickGeometry(QVector<QRect> *buttons, int *sepBelowY) const
         }
     }
     // 快捷区在首条正文行上方：59px 区域 + 1px 分隔 + 4px 间距 = 64px 预留
-    // （由 QSS padding-top 提供）。6 格按正文行宽等分，余数补给前几格，
+    // （由 QSS padding-top 提供）。5 格按正文行宽等分，余数补给前几格，
     // 从而横向铺满、不再留右侧空白；窄菜单由 sizeHint 的最小宽兜底。
     const int areaTop = bodyTop - kQuickReserve;
     const int y = areaTop + kQuickTopPad;
@@ -536,7 +537,7 @@ QSize CtxMenu::sizeHint() const
     }
     // 外框内边距（全局 QSS QMenu padding 4px）+ 1px 描边。
     content += 8 + 2;
-    // 快捷区是 6 个等分格，菜单宽必须容纳最小格宽，窄窗下不被正文行宽挤压。
+    // 快捷区是 5 个等分格，菜单宽必须容纳最小格宽，窄窗下不被正文行宽挤压。
     if (!m_quick.isEmpty()) {
         const int quickContent = 2 * kQuickInsetX + m_quick.size() * kQuickMinBtnW
                                  + (m_quick.size() - 1) * kQuickGap;
@@ -583,7 +584,7 @@ void CtxMenu::paintEvent(QPaintEvent *event)
     const QColor colHover = UiStyle::feedback::hover();
     const QPoint cursor = mapFromGlobal(QCursor::pos());
 
-    // —— 顶部快捷区（#70）：6 格「20px 图标 + 12px 短标签」等分铺满，悬停/
+    // —— 顶部快捷区（#70）：5 格「20px 图标 + 12px 短标签」等分铺满，悬停/
     //    按下/焦点/危险四态；格内不再塞短分隔，分隔线只在快捷区下方与正文原位。
     if (!m_quick.isEmpty()) {
         QVector<QRect> btns;
@@ -634,8 +635,8 @@ void CtxMenu::paintEvent(QPaintEvent *event)
                                            : colText;
                 MenuIcons::paint(p, iconId, iconRect, ic);
             }
-            // 短标签字号自适应：12px 起，遇到 en Settings / de Optionen /
-            // fr Réglages 等长词时逐级降到 9px，再超宽才省略，避免严重截断。
+            // 短标签字号自适应：12px 起，遇到 en Rename / de Umbenennen /
+            // fr Renommer 等长词时逐级降到 9px，再超宽才省略，避免严重截断。
             const QString labelText = displayQuickLabel(qa);
             const QRect labelRect(r.left() + 1, r.bottom() - kQuickLabelH - 3,
                                   r.width() - 2, kQuickLabelH);

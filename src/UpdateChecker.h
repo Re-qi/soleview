@@ -1,6 +1,8 @@
 #pragma once
 
 #include <QObject>
+#include <QRect>
+#include <QSize>
 #include <QString>
 
 class QNetworkAccessManager;
@@ -67,3 +69,20 @@ private:
 
     QWidget *m_fallback = nullptr;
 };
+
+// 顶部更新提示条的几何唯一真源（2026-12-06：不再铺满顶部热区、固定避让顶栏）。
+// 提示条只是锚点窗口里的一个子控件，所以窗口尺寸变化时必须按这里重排；
+// 单独拆出来也方便离屏单测核对「不与顶栏 0..38 重叠」。
+namespace UpdateToastGeometry {
+// 胶囊高（px）。比桌面 Toast 的 30px 略矮 2px，让主窗口提示条落在 48..75，
+// 正好停在顶部居中 Toast 槽（y=76 起）之上，两个浮层同时出现也不叠字。
+constexpr int kPlateHeight = 28;
+
+// 锚点窗口是否带顶栏时胶囊的上沿（锚点客户区坐标）：
+// 主窗口 48（38px 顶栏 + 10px 间距之下，顶栏展开/滑入/收起都不会压到它）；
+// 设置对话框等无顶栏弹窗 12。
+int topFor(bool anchorHasTopBar);
+
+// 胶囊自身矩形：宽度按内容算（不超过锚点宽 - 24），水平居中，竖向按 topFor。
+QRect rectFor(const QSize &anchorSize, int plateWidth, bool anchorHasTopBar);
+} // namespace UpdateToastGeometry

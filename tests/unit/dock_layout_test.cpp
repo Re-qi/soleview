@@ -8,6 +8,8 @@
 #include "DockLayout.h"
 
 #include <QApplication>
+#include <QContextMenuEvent>
+#include <QMouseEvent>
 #include <QRect>
 #include <QRegularExpression>
 #include <QString>
@@ -565,6 +567,44 @@ int main(int argc, char **argv)
         CHECK(DockLayout::iconId(k(Key::Lock)) == QLatin1String("lock"));
         // 「适合／100%」与「无边框查看」不再共用 frame。
         CHECK(DockLayout::iconId(k(Key::Borderless)) != QLatin1String("frame"));
+    }
+
+    // —— 16. 底栏右键语义：旋转右键只发 rotateRightClicked，右键菜单不冒泡 ——
+    {
+        Chrome::ControlBar bar;
+        bar.setPage(3, 10);
+        // 自定义布局让「旋转」拿到真实命中矩形（默认布局的取证接口按 key 取）。
+        bar.setButtonLayout({ k(DockLayout::Key::Rotate), k(DockLayout::Key::Open),
+                              k(DockLayout::Key::Pager), k(DockLayout::Key::Lock) });
+        bar.setAvailableWidth(1600);
+        const QRect rotate = bar.itemRectFor(k(DockLayout::Key::Rotate));
+        CHECK(!rotate.isNull());
+
+        int rightClicks = 0;
+        QObject::connect(&bar, &Chrome::ControlBar::rotateRightClicked, &bar,
+                         [&rightClicks]() { ++rightClicks; });
+
+        const QPoint local = rotate.center();
+        const QPoint global = bar.mapToGlobal(local);
+        QMouseEvent press(QEvent::MouseButtonPress, local, global,
+                          Qt::RightButton, Qt::RightButton, Qt::NoModifier);
+        QApplication::sendEvent(&bar, &press);
+        // 右键落在旋转格 = 顺时针 90°；事件在底栏内被消费，不继续向上冒泡。
+        CHECK(rightClicks == 1);
+        CHECK(press.isAccepted());
+
+        // 松开右键后 Qt 会合成 QContextMenuEvent；底栏必须自己 accept，
+        // 否则会一路冒泡到 MainWindow::contextMenuEvent 弹出画布右键菜单。
+        // QWidget 默认实现是 ignore（isAccepted() 变 false），所以这条断言能区分修复前后。
+        QContextMenuEvent ctx(QContextMenuEvent::Mouse, local, global);
+        QApplication::sendEvent(&bar, &ctx);
+        CHECK(ctx.isAccepted());
+
+        // 空白区域右击同样不出画布菜单。
+        QContextMenuEvent blank(QContextMenuEvent::Mouse, QPoint(bar.width() - 2, 2),
+                                bar.mapToGlobal(QPoint(bar.width() - 2, 2)));
+        QApplication::sendEvent(&bar, &blank);
+        CHECK(blank.isAccepted());
     }
 
     if (g_failures != 0) {

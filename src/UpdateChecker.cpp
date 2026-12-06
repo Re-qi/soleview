@@ -7,7 +7,9 @@
 #include <QDateTime>
 #include <QDebug>
 #include <QDesktopServices>
+#include <QEvent>
 #include <QFontMetrics>
+#include <QHash>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonParseError>
@@ -18,9 +20,33 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QPainter>
+#include <QPointer>
 #include <QTimer>
 #include <QUrl>
 #include <QWidget>
+
+// ===========================================================================
+// 顶部更新提示条几何（唯一真源，头文件里给单测/探针共用）
+// ===========================================================================
+namespace UpdateToastGeometry {
+
+int topFor(bool anchorHasTopBar)
+{
+    // 主窗口顶栏占 0..38（applyChromeLayout 里 y=1、高 38）；提示条落在 48，
+    // 顶栏展开、滑入滑出、自动收起都不会压到它，也不会挡住顶栏按钮。
+    // 无顶栏的弹窗（设置对话框等）回到 12 的常规顶部内边距。
+    return anchorHasTopBar ? 48 : 12;
+}
+
+QRect rectFor(const QSize &anchorSize, int plateWidth, bool anchorHasTopBar)
+{
+    const int maxW = qMax(1, anchorSize.width() - 24);
+    const int w = qBound(1, plateWidth, maxW);
+    const int x = qMax(0, (anchorSize.width() - w) / 2);
+    return QRect(x, topFor(anchorHasTopBar), w, kPlateHeight);
+}
+
+} // namespace UpdateToastGeometry
 
 namespace {
 
@@ -108,6 +134,8 @@ ParsedVersion parseVersion(QString v)
 }
 
 // 顶部提示条：深色圆角，和主窗口 Toast 同一套观感；有下载地址时多一个「前往下载」链接。
+// 2026-12-06 修正：只占胶囊自身矩形（不再铺满顶部热区），竖向固定落在顶栏下沿之下，
+// Z-order 永远压在顶栏之上；锚点尺寸变化时重新居中。
 class UpdateToast : public QWidget
 {
 public:
@@ -115,18 +143,45 @@ public:
         : QWidget(anchor)
         , m_text(text)
         , m_url(url)
+        , m_hasTopBar(anchorHasTopBar(anchor))
     {
+        setObjectName(QStringLiteral("updateToast"));
         setAttribute(Qt::WA_DeleteOnClose);
         setAttribute(Qt::WA_NoSystemBackground);
         setFocusPolicy(Qt::NoFocus);
-        if (anchor)
-            setGeometry(0, 8, anchor->width(), 44);
+        setMouseTracking(true);   // 悬停「前往下载」要换成手型光标
+
+        // 同一窗口只留最新一条：连续点「检查更新」不叠出多条。
+        auto &live = liveToasts();
+        if (QPointer<UpdateToast> old = live.value(anchor)) {
+            if (old) {
+                old->close();
+            }
+        }
+        live.insert(anchor, this);
+
+        if (anchor) {
+            anchor->installEventFilter(this);
+        }
+        reposition();
         show();
         raise();
-        QTimer::singleShot(5000, this, &QWidget::close);
+        // 有可点的下载链接时多留 3s，避免用户还没点到就消失；
+        // 「已是最新 / 检查失败」仍用 5s。
+        QTimer::singleShot(m_url.isEmpty() ? 5000 : 8000, this, &QWidget::close);
     }
 
 protected:
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        if (watched == parentWidget() && event->type() == QEvent::Resize) {
+            // 锚点窗口尺寸变了（最大化 / 拖宽 / 顶栏状态变化）→ 重新居中并抬到最上层。
+            reposition();
+            raise();
+        }
+        return QWidget::eventFilter(watched, event);
+    }
+
     void paintEvent(QPaintEvent *) override
     {
         QPainter p(this);
@@ -136,34 +191,53 @@ protected:
         p.setFont(f);
         const QFontMetrics fm = p.fontMetrics();
 
-        const QString linkText = m_url.isEmpty() ? QString() : QObject::tr("前往下载");
-        const int gap = linkText.isEmpty() ? 0 : 18;
-        const int linkW = linkText.isEmpty() ? 0 : fm.horizontalAdvance(linkText);
-        int w = fm.horizontalAdvance(m_text) + gap + linkW + 34;
-        if (parentWidget())
-            w = qMin(w, parentWidget()->width() - 24);
-        const QRectF r((width() - w) / 2.0, 2, w, 30);
+        // 控件比胶囊大 1px 一圈边框余量（reposition 里已按 contents 拍好）。
+        const QRectF r(1, 1, width() - 2, UpdateToastGeometry::kPlateHeight);
         p.setPen(QPen(QColor(QStringLiteral("#555555")), 1));
         p.setBrush(QColor(QStringLiteral("#383838")));
         p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 7, 7);
 
         const qreal baseline = r.center().y() + (fm.ascent() - fm.descent()) / 2.0;
         const qreal textX = r.left() + 17;
+        const QString linkText = linkTextFor();
+        const int gap = linkText.isEmpty() ? 0 : kLinkGap;
+        const int linkW = linkText.isEmpty() ? 0 : fm.horizontalAdvance(linkText);
+        // 窄锚点（窗口极窄）时胶囊会被 rectFor 钳窄：正文按余量省略，右侧链接不被挤掉。
+        QString shown = m_text;
+        const int textAvail = int(r.width()) - 34 - gap - linkW;
+        if (textAvail > 0 && fm.horizontalAdvance(shown) > textAvail) {
+            shown = fm.elidedText(shown, Qt::ElideRight, textAvail);
+        }
         p.setPen(QColor(QStringLiteral("#eeeeee")));
-        p.drawText(QPointF(textX, baseline), m_text);
+        p.drawText(QPointF(textX, baseline), shown);
 
         m_linkRect = QRect();
         if (!linkText.isEmpty()) {
-            const qreal linkX = textX + fm.horizontalAdvance(m_text) + gap;
-            m_linkRect = QRect(int(linkX), int(r.top()), linkW + 2, int(r.height()));
+            const qreal linkX = textX + fm.horizontalAdvance(shown) + gap;
+            m_linkRect = QRect(int(linkX), int(r.top()), fm.horizontalAdvance(linkText) + 2,
+                               int(r.height()));
             p.setPen(QColor(QStringLiteral("#6cb6ff")));
             p.drawText(QPointF(linkX, baseline), linkText);
         }
     }
 
+    void mouseMoveEvent(QMouseEvent *e) override
+    {
+        const bool overLink = !m_url.isEmpty() && m_linkRect.contains(e->pos());
+        setCursor(overLink ? Qt::PointingHandCursor : Qt::ArrowCursor);
+        QWidget::mouseMoveEvent(e);
+    }
+
+    void leaveEvent(QEvent *e) override
+    {
+        unsetCursor();
+        QWidget::leaveEvent(e);
+    }
+
     void mousePressEvent(QMouseEvent *e) override
     {
-        if (!m_url.isEmpty() && m_linkRect.contains(e->pos())) {
+        if (e->button() == Qt::LeftButton && !m_url.isEmpty()
+            && m_linkRect.contains(e->pos())) {
             const QUrl u(m_url);
             if (u.isValid() && u.scheme().compare(QLatin1String("https"), Qt::CaseInsensitive) == 0) {
                 QDesktopServices::openUrl(u);
@@ -171,14 +245,71 @@ protected:
             close();
             return;
         }
-        QWidget::mousePressEvent(e);
+        // 点到非链接空白：提示条本身就是浮层，直接收起，不挡顶栏下面的内容。
+        close();
     }
 
 private:
+    static constexpr int kLinkGap = 18;
+
+    // 锚点窗口是否带顶栏（Chrome::TopBar）：主窗口有，设置对话框等没有。
+    // 这里不实例化 Chrome::TopBar 类型（qobject_cast 会拉进 Chrome.cpp 的链接依赖），
+    // 按元对象类名判断即可——也不影响离屏单测链接面。
+    static bool anchorHasTopBar(QWidget *anchor)
+    {
+        if (!anchor) {
+            return false;
+        }
+        for (QWidget *w : anchor->findChildren<QWidget *>()) {
+            if (w->inherits("Chrome::TopBar")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static QHash<QWidget *, QPointer<UpdateToast>> &liveToasts();
+
+    QString linkTextFor() const
+    {
+        return m_url.isEmpty() ? QString() : tr("前往下载");
+    }
+
+    // 胶囊宽度按内容算（与 paintEvent 同一套字体度量）。
+    int plateWidth() const
+    {
+        QFont f = font();
+        f.setPointSizeF(9.5);
+        const QFontMetrics fm(f);
+        const QString linkText = linkTextFor();
+        const int gap = linkText.isEmpty() ? 0 : kLinkGap;
+        const int linkW = linkText.isEmpty() ? 0 : fm.horizontalAdvance(linkText);
+        return fm.horizontalAdvance(m_text) + gap + linkW + 2 * 17;
+    }
+
+    void reposition()
+    {
+        QWidget *anchor = parentWidget();
+        if (!anchor) {
+            return;
+        }
+        const QRect plate = UpdateToastGeometry::rectFor(anchor->size(), plateWidth(),
+                                                         m_hasTopBar);
+        // 外框 + 1px 边框余量：控件只包住胶囊，不再吞掉整条顶部热区。
+        setGeometry(plate.adjusted(-1, -1, 1, 1));
+    }
+
     QString m_text;
     QString m_url;
     QRect m_linkRect;
+    bool m_hasTopBar = false;
 };
+
+QHash<QWidget *, QPointer<UpdateToast>> &UpdateToast::liveToasts()
+{
+    static QHash<QWidget *, QPointer<UpdateToast>> s;
+    return s;
+}
 
 } // namespace
 

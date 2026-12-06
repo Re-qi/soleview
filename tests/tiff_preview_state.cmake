@@ -152,3 +152,9 @@ foreach(_pl IN LISTS _perf_lines)
 endforeach()
 
 message(STATUS "tiff-preview-state PASS\n  early: ${_line1}\n  actual-hold: ${_line2}\n  hd: ${_line3}")
+
+# 全部断言 PASS 之后才清本用例自己的临时目录（夹具 TIFF / 瓦片 / perf 全在里面，
+# 留着会把 build/ctest-tiff-preview 越攒越大）。FAIL 分支在上面直接
+# message(FATAL_ERROR)，不会执行到这里，现场完整保留。只删自己的子目录，
+# 不碰同工作根下的兄弟用例（tiff-preview-switch）。
+file(REMOVE_RECURSE "${_case_dir}")
