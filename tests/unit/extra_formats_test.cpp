@@ -419,6 +419,18 @@ int main(int argc, char **argv)
                 CHECK(sameColor(img, 1, 0, 255, 255, 255));
             }
         }
+        // P1 连续位（无空格 "101"）与 # 注释贴数字
+        {
+            const QImage img = decodeFormat(tmp, QStringLiteral("t1p.pbm"),
+                                            QByteArray("P1\n3#c\n1\n101\n"));
+            CHECK(!img.isNull());
+            if (!img.isNull()) {
+                CHECK(img.width() == 3 && img.height() == 1);
+                CHECK(sameColor(img, 0, 0, 0, 0, 0));
+                CHECK(sameColor(img, 1, 0, 255, 255, 255));
+                CHECK(sameColor(img, 2, 0, 0, 0, 0));
+            }
+        }
         // P6 8bit
         {
             QByteArray data("P6\n2 1\n255\n");
@@ -501,6 +513,19 @@ int main(int argc, char **argv)
                 CHECK(sameColor(img, 7, 0, 0, 0, 0));
             }
         }
+        // XBM #define 后接制表符
+        {
+            const QByteArray data("#define t_width\t3\n#define t_height\t1\n"
+                                  "static char t_bits[] = { 0x05 };\n");
+            const QImage img = decodeFormat(tmp, QStringLiteral("t3.xbm"), data);
+            CHECK(!img.isNull());
+            if (!img.isNull()) {
+                CHECK(img.width() == 3 && img.height() == 1);
+                CHECK(sameColor(img, 0, 0, 0, 0, 0));
+                CHECK(sameColor(img, 1, 0, 255, 255, 255));
+                CHECK(sameColor(img, 2, 0, 0, 0, 0));
+            }
+        }
         {
             LoadErrorCategory cat = LoadErrorCategory::None;
             QImage img = decodeFormat(tmp, QStringLiteral("bad.xbm"),
@@ -554,6 +579,23 @@ int main(int argc, char **argv)
                 CHECK(sameColor(img, 1, 0, 0, 255, 0, 255));
                 CHECK(sameColor(img, 2, 0, 255, 0, 0, 255));
                 CHECK(sameColor(img, 3, 0, 128, 128, 128, 255));
+            }
+        }
+        // XPM 注释含引号、多键混写（s/m/c，优先 c）与带空格色名 "light gray"
+        {
+            const QByteArray data("/* \"fake header comment\" */\n"
+                                  "// \"line comment\"\n"
+                                  "static char *x[] = {\n"
+                                  "\"2 1 2 1\",\n"
+                                  "\"a s bg m black c light gray\",\n"
+                                  "\"b m white c #112233\",\n"
+                                  "\"ab\"\n};\n");
+            const QImage img = decodeFormat(tmp, QStringLiteral("t3.xpm"), data);
+            CHECK(!img.isNull());
+            if (!img.isNull()) {
+                CHECK(img.width() == 2 && img.height() == 1);
+                CHECK(sameColor(img, 0, 0, 211, 211, 211, 255));
+                CHECK(sameColor(img, 1, 0, 0x11, 0x22, 0x33, 255));
             }
         }
         {
