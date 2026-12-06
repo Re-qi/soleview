@@ -717,6 +717,34 @@ if(BUILD_TESTING)
     add_test(NAME tiffstriptile.pure COMMAND soleview-tiffstriptile-test)
     soleview_reset_integrity_label(soleview-tiffstriptile-test)
 
+    # Batch 3：瓦片模式 ↔ D3D11 画布。纯几何 + collectVisibleTiles + 真实离屏
+    # QRhi::D3D11 像素回读（无 skip）。复用主程序的 qsb，禁止新造着色器。
+    if(WIN32)
+        find_package(Qt6 REQUIRED COMPONENTS GuiPrivate Widgets)
+        add_executable(soleview-rhitile-test
+            tests/unit/rhi_tile_test.cpp
+            src/RhiCanvas.cpp
+            src/RhiCanvas.h
+            src/RhiTileMath.h
+            src/TiledImageItem.cpp
+            src/TiledImageItem.h
+            src/ITileSource.h
+        )
+        target_include_directories(soleview-rhitile-test PRIVATE src)
+        target_link_libraries(soleview-rhitile-test PRIVATE Qt6::Gui Qt6::Widgets Qt6::GuiPrivate)
+        qt_add_resources(soleview-rhitile-test soleview_rhitile_rhi
+            PREFIX "/rhi"
+            BASE resources/rhi
+            FILES resources/rhi/canvas.vert.qsb resources/rhi/canvas.frag.qsb
+        )
+        add_test(NAME rhitile.pure COMMAND soleview-rhitile-test)
+        set_tests_properties(rhitile.pure PROPERTIES
+            ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+            TIMEOUT 120
+        )
+        soleview_reset_integrity_label(soleview-rhitile-test)
+    endif()
+
     # 条带 TIFF 冷开早帧状态回归：离屏、不注入鼠标、只写测试工作目录。
     # 用同仓 tiffstriptile 测试工具生成 9000×8000 LZW 夹具，按住全量遍 8s，
     # 分别断言「早帧已显示、瓦片未装源」和「瓦片源已装」两个窗口。

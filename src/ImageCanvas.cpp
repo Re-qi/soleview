@@ -32,6 +32,7 @@
 #include <QScrollBar>
 #include <QTextStream>
 #include <QTimer>
+#include <QTransform>
 #include <QVariantAnimation>
 #include <QWheelEvent>
 #include <QtConcurrent/QtConcurrentRun>
@@ -1079,28 +1080,63 @@ void ImageCanvas::enableGpuCanvas()
 
 bool ImageCanvas::syncGpuCanvas()
 {
-    const bool supported = m_item && !m_item->pixmap().isNull() && !m_tiledItem
+    const QTransform vt = viewportTransform();
+    // 瓦片模式只有「纯平移 + 等比缩放」才能把场景矩形映射成轴对齐的视口矩形；
+    // 旋转/剪切（例如底栏旋转）必须回落 QPainter 路径。
+    const bool axisAligned = m_tiledItem && (vt.type() <= QTransform::TxScale)
+                             && vt.m11() > 0.0 && vt.m22() > 0.0;
+    const bool hasPlane = m_tiledItem ? axisAligned : (m_item && !m_item->pixmap().isNull());
+    const bool supported = hasPlane
                            && !m_cropMode && !m_gpuAnimationFrame
                            && m_transProgress >= 1.0 && m_backgroundImage.isNull()
                            && m_interp != InterpLanczos
                            && (!m_borderColor.isValid() || m_borderColor.alpha() == 0);
     if (!supported) {
+        m_rhiCanvas->clearTiledState();
         m_rhiCanvas->hide();
         return false;
     }
-    const QPixmap pixmap = m_item->pixmap();
-    const QRectF destination = viewportTransform().mapRect(m_item->sceneBoundingRect());
     const bool light = UiStyle::isLight();
     const bool checker = m_backdrop != int(UiStyle::canvas::Backdrop::Solid);
     const QColor backgroundA = checker ? UiStyle::canvas::checkerA(light)
                                       : UiStyle::canvas::solid(light);
     const QColor backgroundB = checker ? UiStyle::canvas::checkerB(light) : backgroundA;
-    const bool indicator = !checker && m_showTransparency && pixmap.hasAlphaChannel();
     m_rhiCanvas->setGeometry(viewport()->rect());
-    m_rhiCanvas->setFrame(pixmap, destination, backgroundA, backgroundB,
-                          indicator ? UiStyle::canvas::indicatorA(light) : backgroundA,
-                          indicator ? UiStyle::canvas::indicatorB(light) : backgroundB,
-                          UiStyle::canvas::GridCell, m_interp == InterpBilinear);
+    if (m_tiledItem) {
+        // 暴露区域（场景=原图像素）由视口矩形反变换得到；与 QPainter 路径共用
+        // TiledImageItem::collectVisibleTiles 这一个真源（选层/请求上限/命中顺序）。
+        const QRectF exposedScene = vt.inverted().mapRect(QRectF(viewport()->rect()));
+        QVector<TiledImageItem::TileDraw> draws;
+        m_tiledItem->collectVisibleTiles(exposedScene, vt.m11(), &draws);
+        QVector<RhiCanvas::TileQuad> quads;
+        quads.reserve(draws.size());
+        for (const TiledImageItem::TileDraw &d : draws) {
+            RhiCanvas::TileQuad quad;
+            // (level<<40)|(tx<<20)|ty：跨帧稳定的显存 LRU 键。
+            quad.id = (quint64(quint32(d.level)) << 40)
+                      | (quint64(quint32(d.tx)) << 20) | quint64(quint32(d.ty));
+            quad.cacheKey = d.tile.cacheKey();
+            quad.destination = vt.mapRect(d.sceneRect);
+            quad.image = d.tile;
+            quads.append(quad);
+        }
+        const QPixmap overview = m_sourcePixmap;   // installTiled 里保存的总览，cacheKey 稳定
+        const QRectF destination = vt.mapRect(m_tiledItem->sceneBoundingRect());
+        const bool indicator = !checker && m_showTransparency && overview.hasAlphaChannel();
+        m_rhiCanvas->setTiledFrame(m_tiledSourceSeq, overview, destination, quads,
+                                   backgroundA, backgroundB,
+                                   indicator ? UiStyle::canvas::indicatorA(light) : backgroundA,
+                                   indicator ? UiStyle::canvas::indicatorB(light) : backgroundB,
+                                   UiStyle::canvas::GridCell, m_interp == InterpBilinear);
+    } else {
+        const QPixmap pixmap = m_item->pixmap();
+        const QRectF destination = vt.mapRect(m_item->sceneBoundingRect());
+        const bool indicator = !checker && m_showTransparency && pixmap.hasAlphaChannel();
+        m_rhiCanvas->setFrame(pixmap, destination, backgroundA, backgroundB,
+                              indicator ? UiStyle::canvas::indicatorA(light) : backgroundA,
+                              indicator ? UiStyle::canvas::indicatorB(light) : backgroundB,
+                              UiStyle::canvas::GridCell, m_interp == InterpBilinear);
+    }
     if (m_rhiCanvas->isHidden()) {
         m_rhiCanvas->lower();
         m_rhiCanvas->show();
@@ -1543,6 +1579,7 @@ void ImageCanvas::installTiled(const QPixmap &overview,
                                const std::shared_ptr<ITileSource> &engine,
                                const QSize &sourceSize, bool fitAfter)
 {
+    ++m_tiledSourceSeq;   // 换源即换 GPU 瓦片缓存 token（跨 0 正常回绕）
     stopZoomAnimation();
     m_fitAllowUpscale = false;   // 瓦片装的是真图，按「拉伸小图像」规则走
     if (m_tileConn) {
@@ -1575,6 +1612,12 @@ void ImageCanvas::installTiled(const QPixmap &overview,
         if (m_tiledItem) {
             m_tiledItem->onTileReady(level);
         }
+#ifdef Q_OS_WIN
+        // D3D11 画布不在 QGraphicsScene 的 paint 链上：瓦片到货必须显式请求重绘。
+        if (m_rhiCanvas && !m_rhiCanvas->isHidden()) {
+            viewport()->update();
+        }
+#endif
     });
     // §12.2：用户已在首建窗口内手动缩放/平移 → 恢复其比例与视口中心，
     // 绝不先 fit 再跳回（避免两次位移）。无手动调整时保持原 fitAfter 行为。
