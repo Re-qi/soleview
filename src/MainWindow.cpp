@@ -5389,22 +5389,33 @@ void MainWindow::openTiledStore(const QString &path, const QSize &previewSize,
         installPngTile(path, key, built, seq, /*warm=*/true);
     });
     watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::Heavy,
-        [bridge, path, token, cancel, errPtr, useIcc, guard = QPointer<MainWindow>(this)]() -> bool {
+        [bridge, path, token, cancel, errPtr, useIcc, previewSize, seq,
+         guard = QPointer<MainWindow>(this)]() -> bool {
             // onOverview 运行在 Heavy 车道：只做 queued 回投，禁止触碰 QWidget。
             return TileBuilder::build(path, cancel.get(), errPtr.get(),
-                [bridge, guard, path, token](const QImage &overview) {
-            QMetaObject::invokeMethod(bridge, [guard, path, token, overview]() {
+                [bridge, guard, path, token, seq](const QImage &overview) {
+            QMetaObject::invokeMethod(bridge, [guard, path, token, seq, overview]() {
                 if (guard.isNull() || guard->m_closing) {
                     return;   // 窗口已关闭/析构：晚到首屏直接丢弃
                 }
                 if (token != guard->m_pyramidProbeToken || path != guard->m_currentPath) {
                     return;   // 首屏在飞期间已切图
                 }
+                // 条带 TIFF 的冷 miss 早帧：单独记一条，和最终全量 show-full 分开看。
+                if (overview.text(QStringLiteral("soleview/previewKind"))
+                    == QLatin1String("tiff-sparse")) {
+                    PerfProbe::mark(seq, "tile-preview",
+                                    QStringLiteral("%1x%2 strips=%3 cache_mib=%4")
+                                        .arg(overview.width()).arg(overview.height())
+                                        .arg(overview.text(QStringLiteral("soleview/previewStrips")))
+                                        .arg(overview.text(QStringLiteral("soleview/previewCacheMiB")))
+                                        .toUtf8().constData());
+                }
                 guard->m_canvas->setTileRequestsEnabled(false);
                 guard->m_cache->setTileManaged(path, false);   // overview 帧不是瓦片源
                 guard->showImage(overview, path, /*preview=*/false);
             }, Qt::QueuedConnection);
-        }, useIcc);
+        }, useIcc, previewSize);
     }));
 }
 

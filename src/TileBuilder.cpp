@@ -590,7 +590,7 @@ bool enforceImageCap(const TileStore::Key &key, qint64 capBytes,
 }
 
 bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
-           OverviewHandler onOverview, bool useIcc)
+           OverviewHandler onOverview, bool useIcc, const QSize &previewSize)
 {
     if (err) {
         err->clear();
@@ -799,6 +799,46 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
     const int height = src.height();
     const QColorSpace cs = pump->colorSpace();
     const bool convertBands = useIcc && cs.isValid() && cs != QColorSpace::SRgb;
+
+    // 条带 TIFF 冷 miss 首帧：在正式全量遍之前只解有限条带，先回投一张全图预览。
+    // 失败/取消/非 TIFF 一律跳过，继续原路径；ICC 由预览自身用同一 profile 转 sRGB，
+    // 最终全量遍仍按每带转换。预览不落盘、不标 complete，也不改随后的全量遍。
+    // 解出的条带由 pump 缓存给全量遍复用。
+    if (info.format == TileRowPump::Format::Tiff && onOverview) {
+        const int viewLong = (previewSize.isValid() && previewSize.width() > 0
+                              && previewSize.height() > 0)
+                                 ? qMax(previewSize.width(), previewSize.height())
+                                 : 1024;
+        const int maxDim = qBound(512, viewLong, 1280);
+        constexpr int kPreviewMaxStrips = 320;
+        // 缓存 52 MiB + 单条带解码 8 MiB + 预览图（<1 MiB）：预览阶段总增量压在
+        // 64 MiB 以内；超限就少采样/不采样，绝不提前申请整条带或整图。
+        constexpr qint64 kPreviewCacheCap = qint64(52) << 20;
+        constexpr qint64 kPreviewStripCap = qint64(8) << 20;
+        // 缓存 + 单条带解码缓冲都记账；预留失败就放弃预览，绝不把原本能开的图变成
+        // budget 失败。
+        const qint64 previewReserve = kPreviewCacheCap + kPreviewStripCap;
+        if (DecodeService::instance().ledger().reserveInFlight(previewReserve)) {
+            budgetGuard.bytes += previewReserve;
+            QImage preview;
+            int previewStrips = 0;
+            qint64 previewCache = 0;
+            QString previewErr;
+            auto *tiffPump = static_cast<TileRowPump::TiffStripRowPump *>(pump);
+            if (tiffPump->buildSparsePreview(maxDim, kPreviewMaxStrips, kPreviewCacheCap,
+                                             cancel, &preview, &previewStrips,
+                                             &previewCache, &previewErr)
+                && !preview.isNull() && !(cancel && cancel->load())) {
+                preview.setText(QStringLiteral("soleview/previewStrips"),
+                                QString::number(previewStrips));
+                preview.setText(QStringLiteral("soleview/previewCacheMiB"),
+                                QString::number(double(previewCache) / (1024.0 * 1024.0),
+                                                'f', 1));
+                onOverview(preview);
+            }
+        }
+    }
+
     const QSize target = overviewTarget(src, QSize(2048, 2048));
     QImage overview(target, channels == 4 ? QImage::Format_ARGB32 : QImage::Format_RGB32);
     const int outW = target.width();
