@@ -29,9 +29,12 @@ constexpr int kMaxLevels = 6;
 // 默认空 std::function，零开销；setTestHook 仅供 QA 确定性测试，不进生产路径。
 using OverviewHandler = std::function<void(const QImage &)>;
 
+// previewSize：调用时视口尺寸（可选）。条带 TIFF 冷 miss 的首帧预览按它限制长边，
+// 空则按默认 1024；只影响早帧预览，不影响随后同一遍全量建层与缓存格式。
+
 bool build(const QString &path, const std::atomic<bool> *cancel = nullptr,
            QString *err = nullptr, OverviewHandler onOverview = {},
-           bool useIcc = true);
+           bool useIcc = true, const QSize &previewSize = QSize());
 
 // 纯函数：按源尺寸算层数（最小边缩到 ~350px 即停，至少 1 层）。
 int levelCountFor(const QSize &source);

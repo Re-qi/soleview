@@ -4,6 +4,7 @@
 
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QVector>
 
 #include <algorithm>
@@ -922,11 +923,27 @@ struct TiffStripRowPump::Impl
     int channels = 3;
     quint64 rowBytes = 0;
     int rowsRead = 0;
+    int rowsPerStrip = 0;
     bool failed = false;
     bool alphaSeen = false;
     // 单条带未压缩整图：直接 QFile::seek+read，绕开 libtiff 整条带缓冲。
     bool bypass = false;
     qint64 stripOffset = 0;
+
+    // 冷 miss 首帧解出的条带：仅存活到全量遍消费完，键是条带号。
+    struct CachedStrip
+    {
+        QByteArray bytes;
+        int rows = 0;
+    };
+    QHash<int, CachedStrip> previewCache;
+    qint64 previewCacheBytes = 0;
+
+    void clearPreviewCache()
+    {
+        previewCache.clear();
+        previewCacheBytes = 0;
+    }
 #ifdef HAS_LIBTIFF
     TIFF *tif = nullptr;
 #endif
@@ -1037,6 +1054,7 @@ bool TiffStripRowPump::open(QString *err)
     }
     d->rowBytes = quint64(scan);
     d->size = QSize(int(w), int(h));
+    d->rowsPerStrip = int(rowsPerStrip > 0 ? rowsPerStrip : h);
 
     // ICC：只有可解析且非 sRGB 才设 colorSpace（与 DisplayFrame 同口径直通）。
     uint32_t iccCount = 0;
@@ -1139,8 +1157,32 @@ int TiffStripRowPump::readRows(int want, uchar *dst, QString *err)
         return -1;
     }
     for (int i = 0; i < n; ++i) {
+        const int rowIndex = d->rowsRead;
         uchar *row = dst + size_t(i) * size_t(step);
-        if (TIFFReadScanline(d->tif, row, uint32_t(d->rowsRead)) < 0) {
+        const int strip = d->rowsPerStrip > 0 ? rowIndex / d->rowsPerStrip : 0;
+        auto it = d->previewCache.find(strip);
+        if (it != d->previewCache.end()) {
+            Impl::CachedStrip &cs = it.value();
+            const int inStrip = rowIndex - strip * d->rowsPerStrip;
+            const qint64 need = qint64(inStrip + 1) * qint64(step);
+            if (inStrip >= 0 && inStrip < cs.rows && need <= qint64(cs.bytes.size())) {
+                std::memcpy(row,
+                            cs.bytes.constData() + size_t(inStrip) * size_t(step),
+                            size_t(step));
+                scanAlpha(row);
+                ++d->rowsRead;
+                // 整条带消费完即释放，峰值只保留尚未读到的采样条带。
+                if (inStrip + 1 >= cs.rows) {
+                    d->previewCacheBytes -= qint64(cs.bytes.size());
+                    d->previewCache.erase(it);
+                }
+                continue;
+            }
+            // 缓存项不完整：丢弃这一项，退回 libtiff 正常读，绝不拿坏行拼图。
+            d->previewCacheBytes -= qint64(cs.bytes.size());
+            d->previewCache.erase(it);
+        }
+        if (TIFFReadScanline(d->tif, row, uint32_t(rowIndex)) < 0) {
             d->failed = true;
             if (err) *err = QStringLiteral("tiff-scanline-read-failed");
             return -1;
@@ -1159,6 +1201,325 @@ int TiffStripRowPump::readRows(int want, uchar *dst, QString *err)
 bool TiffStripRowPump::alphaSeen() const
 {
     return m_impl->alphaSeen;
+}
+
+#ifdef HAS_LIBTIFF
+namespace {
+
+// 预览目标：长边受限，高度再受采样条带数/缓存预算限制；宽高比始终按源图。
+QSize sparsePreviewSize(const QSize &src, int maxDim, int maxOutRows)
+{
+    if (!src.isValid() || src.width() <= 0 || src.height() <= 0 || maxDim <= 0
+        || maxOutRows <= 0) {
+        return QSize();
+    }
+    const QSize target = PyramidMath::overviewTargetSize(src, maxDim);
+    int outH = qMin(target.height(), maxOutRows);
+    int outW = qMax(1, int(qint64(outH) * src.width() / qMax(1, src.height())));
+    if (outW > maxDim) {
+        outW = maxDim;
+        outH = qMax(1, int(qint64(outW) * src.height() / qMax(1, src.width())));
+    }
+    outH = qBound(1, outH, maxOutRows);
+    outW = qBound(1, outW, maxDim);
+    return QSize(outW, outH);
+}
+
+// 把一个条带窗口（rowsCount 行，紧密 rowStride 字节）按列块盒式平均到预览第 outY 行。
+// 4ch 用预乘平均后反预乘，与 Sink::reduceFrom 同口径；3ch 直接均值。
+void fillSparsePreviewRow(QImage &out, int outY, const uchar *rows, int rowsCount,
+                          int rowStride, int srcW, int channels)
+{
+    if (outY < 0 || outY >= out.height() || !rows || rowsCount <= 0
+        || rowStride <= 0 || srcW <= 0 || (channels != 3 && channels != 4)) {
+        return;
+    }
+    const int outW = out.width();
+    QRgb *line = reinterpret_cast<QRgb *>(out.scanLine(outY));
+    for (int x = 0; x < outW; ++x) {
+        const int sx0 = int(qint64(x) * srcW / outW);
+        int sx1 = int(qint64(x + 1) * srcW / outW);
+        if (sx1 <= sx0) {
+            sx1 = sx0 + 1;
+        }
+        sx1 = qMin(sx1, srcW);
+        if (sx0 < 0 || sx0 >= srcW || sx1 <= sx0) {
+            line[x] = qRgba(0, 0, 0, 0);
+            continue;
+        }
+        if (channels == 4) {
+            quint64 asum = 0, rsum = 0, gsum = 0, bsum = 0, n = 0;
+            for (int yy = 0; yy < rowsCount; ++yy) {
+                const uchar *p = rows + size_t(yy) * size_t(rowStride)
+                                 + size_t(sx0) * 4;
+                for (int sx = sx0; sx < sx1; ++sx, p += 4) {
+                    const quint32 a = p[3];
+                    asum += a;
+                    rsum += quint32(p[0]) * a;
+                    gsum += quint32(p[1]) * a;
+                    bsum += quint32(p[2]) * a;
+                    ++n;
+                }
+            }
+            if (asum == 0 || n == 0) {
+                line[x] = qRgba(0, 0, 0, 0);
+            } else {
+                const quint64 outA = (asum + n / 2) / n;
+                line[x] = qRgba(uchar((rsum + asum / 2) / asum),
+                                uchar((gsum + asum / 2) / asum),
+                                uchar((bsum + asum / 2) / asum),
+                                uchar(qBound<quint64>(0, outA, 255)));
+            }
+        } else {
+            quint64 r = 0, g = 0, b = 0, n = 0;
+            for (int yy = 0; yy < rowsCount; ++yy) {
+                const uchar *p = rows + size_t(yy) * size_t(rowStride)
+                                 + size_t(sx0) * 3;
+                for (int sx = sx0; sx < sx1; ++sx, p += 3) {
+                    r += p[0];
+                    g += p[1];
+                    b += p[2];
+                    ++n;
+                }
+            }
+            line[x] = n == 0 ? qRgb(0, 0, 0)
+                             : qRgb(uchar((r + n / 2) / n),
+                                    uchar((g + n / 2) / n),
+                                    uchar((b + n / 2) / n));
+        }
+    }
+}
+
+} // namespace
+#endif
+
+bool TiffStripRowPump::buildSparsePreview(int maxDim, int maxStrips, qint64 maxCacheBytes,
+                                          const std::atomic<bool> *cancel, QImage *image,
+                                          int *stripsDecoded, qint64 *cacheBytes,
+                                          QString *err)
+{
+    if (image) {
+        *image = QImage();
+    }
+    if (stripsDecoded) {
+        *stripsDecoded = 0;
+    }
+    if (cacheBytes) {
+        *cacheBytes = 0;
+    }
+    if (err) {
+        err->clear();
+    }
+    Impl *d = m_impl.get();
+    if (!d) {
+        return false;
+    }
+    d->clearPreviewCache();
+    if (d->failed || d->size.isEmpty() || maxDim <= 0 || maxStrips <= 0) {
+        return false;
+    }
+
+#ifdef HAS_LIBTIFF
+    const int W = d->size.width();
+    const int H = d->size.height();
+    const int channels = d->channels;
+    const quint64 rowBytes = d->rowBytes;
+    if (W <= 0 || H <= 0 || (channels != 3 && channels != 4)
+        || rowBytes < quint64(W) * quint64(channels)) {
+        return false;
+    }
+
+    const int rps = qMax(1, d->rowsPerStrip);
+    const int stripCount = qMax(1, (H + rps - 1) / rps);
+    const qint64 stripBytes = qint64(rps) * qint64(rowBytes);
+
+    int maxOutRows = maxStrips;
+    if (!d->bypass) {
+        // 压缩条带：缓存上限决定最多缓存多少条；单条带本身就超限额时直接不做预览，
+        // 绝不为了 preview 预申请整条带/整图。
+        constexpr qint64 kMaxSingleStripDecode = qint64(8) << 20;
+        if (stripBytes <= 0 || stripBytes > kMaxSingleStripDecode
+            || maxCacheBytes <= 0) {
+            return false;
+        }
+        maxOutRows = int(qMin<qint64>(maxOutRows,
+                                      qMin<qint64>(stripCount, maxCacheBytes / stripBytes)));
+        maxOutRows = qMax(1, maxOutRows);
+    }
+
+    const QSize outSize = sparsePreviewSize(d->size, maxDim, maxOutRows);
+    if (!outSize.isValid() || outSize.isEmpty()) {
+        return false;
+    }
+    QImage preview(outSize, channels == 4 ? QImage::Format_ARGB32
+                                         : QImage::Format_RGB32);
+    if (preview.isNull()) {
+        return false;
+    }
+    // 预览先在源色彩空间采样，收尾时再用同一个 ICC 转 sRGB；最终全量遍仍按
+    // 每带转换，像素口径不变。文本元数据放在色彩转换之后设置，避免转换过程
+    // 丢失或改动。
+    auto finalizePreview = [&]() -> bool {
+        if (d->colorSpace.isValid() && d->colorSpace != QColorSpace::SRgb) {
+            preview.setColorSpace(d->colorSpace);
+            preview.convertToColorSpace(QColorSpace::SRgb);
+            if (preview.isNull()) {
+                return false;
+            }
+        }
+        preview.setText(QStringLiteral("soleview/sourceWidth"), QString::number(W));
+        preview.setText(QStringLiteral("soleview/sourceHeight"), QString::number(H));
+        preview.setText(QStringLiteral("soleview/previewKind"),
+                        QStringLiteral("tiff-sparse"));
+        preview.setText(QStringLiteral("soleview/previewRows"),
+                        QString::number(outSize.height()));
+        if (image) {
+            *image = preview;
+        }
+        return true;
+    };
+
+    // 单条带未压缩：按有界行直读，不缓存；全量遍仍走原 bypass 顺序读。
+    if (d->bypass) {
+        QFile f(d->path);
+        if (!f.open(QIODevice::ReadOnly)) {
+            return false;
+        }
+        const qint64 fileSize = f.size();
+        QByteArray row;
+        row.resize(int(rowBytes));
+        for (int j = 0; j < outSize.height(); ++j) {
+            if (cancel && cancel->load()) {
+                return false;
+            }
+            const int srcY = outSize.height() > 1
+                                 ? int(qint64(j) * (H - 1) / (outSize.height() - 1))
+                                 : 0;
+            const qint64 off = d->stripOffset + qint64(srcY) * qint64(rowBytes);
+            if (off < 0 || qint64(rowBytes) > fileSize
+                || off > fileSize - qint64(rowBytes)) {
+                return false;
+            }
+            if (!f.seek(off)
+                || f.read(row.data(), qint64(rowBytes)) != qint64(rowBytes)) {
+                return false;
+            }
+            fillSparsePreviewRow(preview, j,
+                                 reinterpret_cast<const uchar *>(row.constData()),
+                                 1, int(rowBytes), W, channels);
+        }
+        if (stripsDecoded) {
+            *stripsDecoded = 1;
+        }
+        if (cacheBytes) {
+            *cacheBytes = 0;
+        }
+        return finalizePreview();
+    }
+
+    // 压缩条带：第二把 TIFF 句柄只读独立条带；绝不动主句柄的扫描线状态。
+    QFile *previewFile = nullptr;
+    QByteArray previewName;
+    QString openErr;
+    TIFF *ptif = TiffIo::open(d->path, &previewFile, &previewName, &openErr);
+    if (!ptif) {
+        return false;
+    }
+    struct TiffCloser
+    {
+        TIFF *tif = nullptr;
+        QFile *file = nullptr;
+        ~TiffCloser()
+        {
+            if (tif) {
+                TIFFClose(tif);
+            }
+            delete file;
+        }
+    } closer{ptif, previewFile};
+
+    uint32_t fileRps = 0;
+    TIFFGetFieldDefaulted(ptif, TIFFTAG_ROWSPERSTRIP, &fileRps);
+    if (fileRps == 0) {
+        fileRps = uint32_t(H);
+    }
+    const int fileStrips = int(TIFFNumberOfStrips(ptif));
+    if (fileStrips <= 0) {
+        return false;
+    }
+
+    int decodedStrips = 0;
+    qint64 cachedBytes = 0;
+    for (int j = 0; j < outSize.height(); ++j) {
+        if (cancel && cancel->load()) {
+            d->clearPreviewCache();
+            return false;
+        }
+        const int srcY = outSize.height() > 1
+                             ? int(qint64(j) * (H - 1) / (outSize.height() - 1))
+                             : 0;
+        const int strip = qBound(0, srcY / int(fileRps), fileStrips - 1);
+        auto it = d->previewCache.constFind(strip);
+        if (it == d->previewCache.constEnd()) {
+            const int rowsInStrip = qMin(int(fileRps), H - strip * int(fileRps));
+            const qint64 need = qint64(rowsInStrip) * qint64(rowBytes);
+            if (rowsInStrip <= 0 || need <= 0 || cachedBytes > maxCacheBytes - need) {
+                d->clearPreviewCache();
+                return false;
+            }
+            // 与主 RowPump 同一条 libtiff 扫描线 API：Predictor/LZW/Deflate 的
+            // 解码口径完全一致，缓存行可以直接给全量遍复用。
+            Impl::CachedStrip cs;
+            cs.bytes.resize(int(need));
+            cs.rows = rowsInStrip;
+            for (int i = 0; i < rowsInStrip; ++i) {
+                uchar *row = reinterpret_cast<uchar *>(cs.bytes.data())
+                             + size_t(i) * size_t(rowBytes);
+                if (TIFFReadScanline(ptif, row,
+                                     uint32_t(strip * int(fileRps) + i)) < 0) {
+                    d->clearPreviewCache();
+                    return false;
+                }
+            }
+            d->previewCache.insert(strip, cs);
+            d->previewCacheBytes += need;
+            cachedBytes += need;
+            ++decodedStrips;
+            it = d->previewCache.constFind(strip);
+        }
+        const Impl::CachedStrip &cs = it.value();
+        const int inStrip = srcY - strip * int(fileRps);
+        if (inStrip < 0 || inStrip >= cs.rows) {
+            d->clearPreviewCache();
+            return false;
+        }
+        // 垂直取样本点附近最多 5 行，避免一条 16 行条带被整条平均成糊块。
+        int y0 = qMax(0, inStrip - 2);
+        int y1 = qMin(cs.rows, inStrip + 3);
+        if (y1 <= y0) {
+            y0 = qBound(0, inStrip, cs.rows - 1);
+            y1 = y0 + 1;
+        }
+        const uchar *rows = reinterpret_cast<const uchar *>(cs.bytes.constData())
+                            + size_t(y0) * size_t(rowBytes);
+        fillSparsePreviewRow(preview, j, rows, y1 - y0, int(rowBytes), W, channels);
+    }
+
+    if (stripsDecoded) {
+        *stripsDecoded = decodedStrips;
+    }
+    if (cacheBytes) {
+        *cacheBytes = cachedBytes;
+    }
+    return finalizePreview();
+#else
+    Q_UNUSED(maxCacheBytes);
+    Q_UNUSED(cancel);
+    Q_UNUSED(stripsDecoded);
+    Q_UNUSED(cacheBytes);
+    Q_UNUSED(err);
+    return false;
+#endif
 }
 
 // —— 资格纯函数 ——

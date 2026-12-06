@@ -21,12 +21,14 @@
 #include "TileStore.h"
 
 #include <QColorSpace>
+#include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QImage>
 #include <QTemporaryDir>
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -121,7 +123,7 @@ TIFF *openWriter(QFile *file, const QString &path, QByteArray *name)
 QString writeStripTiff(const QString &dir, const QString &name, const QImage &img,
                        int compression, int rowsPerStrip, int spp, int extraSamples,
                        int bitsPerSample = 8, const QByteArray &icc = QByteArray(),
-                       int orientation = 1)
+                       int orientation = 1, int predictor = 1)
 {
     const int w = img.width();
     const int h = img.height();
@@ -141,6 +143,9 @@ QString writeStripTiff(const QString &dir, const QString &name, const QImage &im
     TIFFSetField(tif, TIFFTAG_COMPRESSION, uint16_t(compression));
     TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, uint32_t(rowsPerStrip));
     TIFFSetField(tif, TIFFTAG_SAMPLEFORMAT, uint16_t(SAMPLEFORMAT_UINT));
+    if (predictor > 1) {
+        TIFFSetField(tif, TIFFTAG_PREDICTOR, uint16_t(predictor));
+    }
     if (orientation != 1) {
         TIFFSetField(tif, TIFFTAG_ORIENTATION, uint16_t(orientation));
     }
@@ -257,6 +262,57 @@ QImage makeRgbaPattern(int w, int h)
     return img;
 }
 
+// 平滑渐变：预览的盒式降采样应与源坐标颜色基本一致，适合做「不是黑图/不是错位」校验。
+QImage makeGradient(int w, int h)
+{
+    QImage img(w, h, QImage::Format_RGB888);
+    const int xDen = qMax(1, w - 1);
+    const int yDen = qMax(1, h - 1);
+    for (int y = 0; y < h; ++y) {
+        uchar *line = img.scanLine(y);
+        for (int x = 0; x < w; ++x) {
+            line[x * 3 + 0] = uchar(x * 255 / xDen);
+            line[x * 3 + 1] = uchar(y * 255 / yDen);
+            line[x * 3 + 2] = 96;
+        }
+    }
+    return img;
+}
+
+QColorSpace loadAdobeRgb()
+{
+    QFile f(QStringLiteral(R"(C:\Windows\System32\spool\drivers\color\AdobeRGB1998.icc)"));
+    if (f.open(QIODevice::ReadOnly)) {
+        return QColorSpace::fromIccProfile(f.readAll());
+    }
+    return QColorSpace();
+}
+
+// 稀疏预览在若干网格点与源图对应坐标的最大通道差；渐变图应很小。
+int maxPreviewDiff(const QImage &preview, const QImage &src)
+{
+    if (preview.isNull() || src.isNull() || preview.width() <= 0 || preview.height() <= 0
+        || src.width() <= 0 || src.height() <= 0) {
+        return 9999;
+    }
+    int maxDiff = 0;
+    for (int yi = 0; yi < 4; ++yi) {
+        const int y = qBound(0, (preview.height() - 1) * yi / 3, preview.height() - 1);
+        for (int xi = 0; xi < 4; ++xi) {
+            const int x = qBound(0, (preview.width() - 1) * xi / 3, preview.width() - 1);
+            const int sx = int(qint64(x) * src.width() / preview.width());
+            const int sy = int(qint64(y) * src.height() / preview.height());
+            const QColor a = preview.pixelColor(x, y);
+            const QColor b = src.pixelColor(qBound(0, sx, src.width() - 1),
+                                            qBound(0, sy, src.height() - 1));
+            maxDiff = qMax(maxDiff, qAbs(a.red() - b.red()));
+            maxDiff = qMax(maxDiff, qAbs(a.green() - b.green()));
+            maxDiff = qMax(maxDiff, qAbs(a.blue() - b.blue()));
+        }
+    }
+    return maxDiff;
+}
+
 TileStore::Key keyFor(const QString &path)
 {
     const QFileInfo fi(path);
@@ -360,6 +416,17 @@ int main(int argc, char **argv)
 {
     qputenv("QT_QPA_PLATFORM", "offscreen");
     QGuiApplication app(argc, argv);
+
+    // GUI 预览状态回归的隔离夹具：9000×8000 LZW 条带 TIFF（wantsOverview 为真，
+    // 走 openTiledStore 冷 miss 路径）。只写测试工作目录，不碰真实素材。
+    if (argc >= 3 && QString::fromLocal8Bit(argv[1]) == QLatin1String("--make-preview-fixture")) {
+        const QString out = QString::fromLocal8Bit(argv[2]);
+        QDir().mkpath(QFileInfo(out).absolutePath());
+        const QImage img = makeGradient(9000, 8000);
+        const QString path = writeStripTiff(QFileInfo(out).absolutePath(),
+                                            QFileInfo(out).fileName(), img, 5, 16, 3, -1);
+        return path.isEmpty() ? 1 : 0;
+    }
 
     QTemporaryDir tmp;
     CHECK(tmp.isValid());
@@ -580,6 +647,216 @@ int main(int argc, char **argv)
         }
     }
 
+    // ---------- 4b. 冷 miss 早帧：稀疏预览先回投，随后全量遍像素不变 ----------
+    struct PreviewCapture
+    {
+        int calls = 0;
+        bool buildReturned = false;
+        bool sawEarly = false;
+        QImage first;
+        QImage last;
+        void add(const QImage &img)
+        {
+            if (calls == 0) {
+                first = img;
+            }
+            last = img;
+            if (!buildReturned) {
+                sawEarly = true;
+            }
+            ++calls;
+        }
+    };
+
+    {
+        // 奇数高度 + 多行条带：最后一条带不足 16 行，预览/全量都要覆盖到。
+        const QImage img = makeGradient(4000, 6007);
+        const QString path = writeStripTiff(tmp.path(), QStringLiteral("preview-lzw-odd.tif"),
+                                            img, 5, 16, 3, -1);
+        CHECK(!path.isEmpty());
+        if (!path.isEmpty()) {
+            PreviewCapture cap;
+            QString err;
+            const bool ok = TileBuilder::build(
+                path, nullptr, &err,
+                [&cap](const QImage &preview) { cap.add(preview); },
+                true, QSize(1024, 768));
+            cap.buildReturned = true;
+            CHECK(ok);
+            CHECK(err.isEmpty());
+            CHECK(cap.sawEarly);
+            CHECK(cap.calls >= 1);
+            CHECK(!cap.first.isNull());
+            CHECK(cap.first.text(QStringLiteral("soleview/previewKind"))
+                  == QLatin1String("tiff-sparse"));
+            CHECK(cap.first.text(QStringLiteral("soleview/sourceWidth")) == QLatin1String("4000"));
+            CHECK(cap.first.text(QStringLiteral("soleview/sourceHeight")) == QLatin1String("6007"));
+            CHECK(cap.first.width() > 0 && cap.first.width() <= 1024);
+            CHECK(cap.first.height() > 0 && cap.first.height() <= 320);
+            const int pDiff = maxPreviewDiff(cap.first, img);
+            std::printf("sparse preview size=%dx%d diff=%d calls=%d\n",
+                        cap.first.width(), cap.first.height(), pDiff, cap.calls);
+            CHECK(pDiff <= 10);   // 渐变图上盒式采样与源坐标颜色应基本一致
+
+            TileStore::Manifest m;
+            CHECK(TileStore::load(keyFor(path), &m));
+            CHECK(m.complete);
+            const int diff = maxTileDiff(m, img, 0);
+            std::printf("preview-lzw-odd L0 diff = %d\n", diff);
+            CHECK(diff == 0);
+
+            // 同一路径去掉预览缓存后再建一次：L0 仍逐字节等于源，证明缓存复用
+            // 没有偷换行/错位。
+            CHECK(TileStore::remove(keyFor(path)));
+            PreviewCapture none;
+            QString err2;
+            CHECK(TileBuilder::build(path, nullptr, &err2,
+                                     [&none](const QImage &preview) { none.add(preview); },
+                                     true, QSize(1024, 768)));
+            CHECK(none.sawEarly);
+            TileStore::Manifest m2;
+            CHECK(TileStore::load(keyFor(path), &m2));
+            CHECK(m2.complete);
+            const int diff2 = maxTileDiff(m2, img, 0);
+            std::printf("preview-lzw-odd rebuild L0 diff = %d\n", diff2);
+            CHECK(diff2 == 0);
+        }
+    }
+
+    {
+        // 真实大图是 LZW + Predictor=2：预览缓存的行必须与全量遍同口径，
+        // 否则缓存复用会把水平差分留在 L0 里。
+        const QImage img = makeGradient(3000, 4003);
+        const QString path = writeStripTiff(tmp.path(), QStringLiteral("preview-lzw-pred2.tif"),
+                                            img, 5, 16, 3, -1, 8, QByteArray(), 1, 2);
+        CHECK(!path.isEmpty());
+        if (!path.isEmpty()) {
+            PreviewCapture cap;
+            QString err;
+            const bool ok = TileBuilder::build(
+                path, nullptr, &err,
+                [&cap](const QImage &preview) { cap.add(preview); },
+                true, QSize(1024, 768));
+            cap.buildReturned = true;
+            CHECK(ok);
+            CHECK(err.isEmpty());
+            CHECK(cap.sawEarly);
+            CHECK(!cap.first.isNull());
+            CHECK(cap.first.text(QStringLiteral("soleview/previewKind"))
+                  == QLatin1String("tiff-sparse"));
+            const int pDiff = maxPreviewDiff(cap.first, img);
+            std::printf("predictor2 preview diff = %d\n", pDiff);
+            CHECK(pDiff <= 10);
+
+            TileStore::Manifest m;
+            CHECK(TileStore::load(keyFor(path), &m));
+            CHECK(m.complete);
+            const int diff = maxTileDiff(m, img, 0);
+            std::printf("predictor2 L0 diff = %d\n", diff);
+            CHECK(diff == 0);
+        }
+    }
+
+    {
+        // 单条带未压缩（potw1849a 同型）：libtiff 可能把单条带 chop 成 1 行条带；
+        // 预览只按有界行读取/缓存（最多 320 行、几十 MiB），绝不申请整条带/整图。
+        const QImage img = makeGradient(4000, 3007);
+        const QString path = writeStripTiff(tmp.path(), QStringLiteral("preview-bypass.tif"),
+                                            img, 1, 3007, 3, -1);
+        CHECK(!path.isEmpty());
+        if (!path.isEmpty()) {
+            PreviewCapture cap;
+            QString err;
+            const bool ok = TileBuilder::build(
+                path, nullptr, &err,
+                [&cap](const QImage &preview) { cap.add(preview); },
+                true, QSize(1024, 768));
+            cap.buildReturned = true;
+            CHECK(ok);
+            CHECK(err.isEmpty());
+            CHECK(cap.sawEarly);
+            CHECK(!cap.first.isNull());
+            CHECK(cap.first.text(QStringLiteral("soleview/previewKind"))
+                  == QLatin1String("tiff-sparse"));
+            const double cacheMiB =
+                cap.first.text(QStringLiteral("soleview/previewCacheMiB")).toDouble();
+            std::printf("preview-bypass cache_mib=%.1f calls=%d\n", cacheMiB, cap.calls);
+            CHECK(cacheMiB >= 0.0 && cacheMiB <= 20.0);
+            CHECK(maxPreviewDiff(cap.first, img) <= 10);
+
+            TileStore::Manifest m;
+            CHECK(TileStore::load(keyFor(path), &m));
+            CHECK(m.complete);
+            const int diff = maxTileDiff(m, img, 0);
+            std::printf("preview-bypass L0 diff = %d\n", diff);
+            CHECK(diff == 0);
+        }
+    }
+
+    {
+        // 取消：预览循环入口即退出，不得回投早帧；全量遍仍按既有取消收口。
+        const QImage img = makeGradient(4000, 3007);
+        const QString path = writeStripTiff(tmp.path(), QStringLiteral("preview-cancel.tif"),
+                                            img, 5, 16, 3, -1);
+        CHECK(!path.isEmpty());
+        if (!path.isEmpty()) {
+            PreviewCapture cap;
+            std::atomic<bool> cancel{true};
+            QString err;
+            const bool ok = TileBuilder::build(
+                path, &cancel, &err,
+                [&cap](const QImage &preview) { cap.add(preview); },
+                true, QSize(1024, 768));
+            CHECK(!ok);
+            CHECK(err == QLatin1String("cancelled"));
+            CHECK(cap.calls == 0);
+        }
+    }
+
+    {
+        // ICC 图也要早帧：预览先按源 profile 采样，再用同一 ICC 转 sRGB；最终
+        // 全量遍仍按每带转换，色彩语义一致。
+        const QColorSpace adobe = loadAdobeRgb();
+        if (!adobe.isValid()) {
+            std::fprintf(stderr, "NOTE: AdobeRGB profile 不可用，跳过 ICC 预览用例\n");
+        } else {
+            const QImage img = makeGradient(1000, 800);
+            const QString path = writeStripTiff(tmp.path(), QStringLiteral("preview-icc.tif"),
+                                                img, 5, 16, 3, -1, 8, adobe.iccProfile());
+            CHECK(!path.isEmpty());
+            if (!path.isEmpty()) {
+                PreviewCapture cap;
+                QString err;
+                const bool ok = TileBuilder::build(
+                    path, nullptr, &err,
+                    [&cap](const QImage &preview) { cap.add(preview); },
+                    true, QSize(1024, 768));
+                CHECK(ok);
+                CHECK(err.isEmpty());
+                CHECK(cap.sawEarly);
+                CHECK(!cap.first.isNull());
+                CHECK(cap.first.text(QStringLiteral("soleview/previewKind"))
+                      == QLatin1String("tiff-sparse"));
+                // 预览中心色应接近「源中心色经同一 AdobeRGB→sRGB」的结果。
+                QImage ref = img;
+                ref.setColorSpace(adobe);
+                ref.convertToColorSpace(QColorSpace::SRgb);
+                const int px = cap.first.width() / 2;
+                const int py = cap.first.height() / 2;
+                const int sx = int(qint64(px) * img.width() / cap.first.width());
+                const int sy = int(qint64(py) * img.height() / cap.first.height());
+                const QColor a = cap.first.pixelColor(px, py);
+                const QColor b = ref.pixelColor(qBound(0, sx, ref.width() - 1),
+                                                qBound(0, sy, ref.height() - 1));
+                const int cdiff = qMax(qMax(qAbs(a.red() - b.red()),
+                                            qAbs(a.green() - b.green())),
+                                       qAbs(a.blue() - b.blue()));
+                std::printf("preview-icc color diff = %d calls=%d\n", cdiff, cap.calls);
+                CHECK(cdiff <= 8);
+            }
+        }
+    }
+
     // ---------- 5. 分块 TIFF：PyramidEngine 接管、stripTileEligible 拒绝 ----------
     {
         const QString path = writeTiledTiff(tmp.path(), QStringLiteral("tiled8192.tif"),
@@ -624,9 +901,14 @@ int main(int argc, char **argv)
             out.close();
 
             QString err;
-            const bool ok = TileBuilder::build(path, nullptr, &err);
+            PreviewCapture cap;
+            const bool ok = TileBuilder::build(
+                path, nullptr, &err,
+                [&cap](const QImage &preview) { cap.add(preview); },
+                true, QSize(1024, 768));
             CHECK(!ok);
             CHECK(!err.isEmpty());
+            CHECK(cap.calls == 0);   // 坏图不得回投早帧
             TileStore::Manifest m;
             CHECK(!TileStore::load(keyFor(path), &m) || !m.complete);
             std::printf("truncated build err = %s\n", err.toUtf8().constData());

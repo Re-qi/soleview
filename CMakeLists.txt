@@ -715,6 +715,28 @@ if(BUILD_TESTING)
     add_test(NAME tiffstriptile.pure COMMAND soleview-tiffstriptile-test)
     soleview_reset_integrity_label(soleview-tiffstriptile-test)
 
+    # 条带 TIFF 冷开早帧状态回归：离屏、不注入鼠标、只写测试工作目录。
+    # 用同仓 tiffstriptile 测试工具生成 9000×8000 LZW 夹具，按住全量遍 8s，
+    # 分别断言「早帧已显示、瓦片未装源」和「瓦片源已装」两个窗口。
+    add_test(NAME tiff-preview-state
+        COMMAND ${CMAKE_COMMAND}
+            -DSOLEVIEW_EXE=$<TARGET_FILE:soleview>
+            -DSOLEVIEW_SOURCE_DIR=${CMAKE_SOURCE_DIR}
+            -DSOLEVIEW_WORK_ROOT=${CMAKE_BINARY_DIR}/ctest-tiff-preview
+            -DSOLEVIEW_FIXTURE_TOOL=$<TARGET_FILE:soleview-tiffstriptile-test>
+            -P ${CMAKE_SOURCE_DIR}/tests/tiff_preview_state.cmake)
+    set_tests_properties(tiff-preview-state PROPERTIES TIMEOUT 120)
+
+    # 复审 HOLD 补充：100% actual 后的切图/失败状态，不得留下上一张的预览/缩放待完成态。
+    add_test(NAME tiff-preview-switch
+        COMMAND ${CMAKE_COMMAND}
+            -DSOLEVIEW_EXE=$<TARGET_FILE:soleview>
+            -DSOLEVIEW_SOURCE_DIR=${CMAKE_SOURCE_DIR}
+            -DSOLEVIEW_WORK_ROOT=${CMAKE_BINARY_DIR}/ctest-tiff-preview
+            -DSOLEVIEW_FIXTURE_TOOL=$<TARGET_FILE:soleview-tiffstriptile-test>
+            -P ${CMAKE_SOURCE_DIR}/tests/tiff_preview_switch.cmake)
+    set_tests_properties(tiff-preview-switch PROPERTIES TIMEOUT 180)
+
     # #50：异步删除纯逻辑（提示文案映射 / 防重复状态机 / 延迟 env），不依赖 COM。
     add_executable(soleview-async-trash-test
         tests/unit/async_trash_test.cpp

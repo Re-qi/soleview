@@ -9,9 +9,11 @@
 // 线程契约：在后台车道创建与读取；open() 只读文件头，readRows() 逐行解码。
 
 #include <QColorSpace>
+#include <QImage>
 #include <QSize>
 #include <QString>
 
+#include <atomic>
 #include <memory>
 
 namespace TileRowPump {
@@ -209,6 +211,16 @@ public:
     int channels() const override;
     int readRows(int want, uchar *dst, QString *err) override;
     bool alphaSeen() const override;
+
+    // 冷 miss 首帧：只解最多 maxStrips 个均匀分布、可独立解码的条带，盒式降采样成
+    // 一张长边 ≤ maxDim 的预览，并把解出的条带缓存给随后 readRows() 的顺序全量遍复用。
+    // 硬限额：maxCacheBytes 限制缓存，单条带解码缓冲另有内部上限；绝不为一条巨大条带
+    // 预申请整条带/整图。失败、取消、布局不安全时返回 false 且清空缓存，调用方继续
+    // 原全量遍；成功也不写盘、不标 complete。bypass（单条带未压缩）只按有界行直读，
+    // 不缓存。
+    bool buildSparsePreview(int maxDim, int maxStrips, qint64 maxCacheBytes,
+                            const std::atomic<bool> *cancel, QImage *image,
+                            int *stripsDecoded, qint64 *cacheBytes, QString *err);
 
 private:
     struct Impl;

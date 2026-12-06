@@ -416,6 +416,13 @@ private:
     // installTiled 已恢复用户视图，再 fit 会覆盖）。默认 true 保持所有旧调用点。
     void showImage(const QImage &image, const QString &path, bool preview = false,
                    bool fitAfter = true);
+    // 瓦片冷开早帧：只把稀疏全览放上画布，不写 m_sourceImage/m_currentImage；
+    // 用 m_tilePreviewPath 标明「瓦片源尚未装好」，保存/复制/旋转/打印等像素动作
+    // 在 installPngTile 完成前一律拦住。高清装源后自动清状态、恢复动作。
+    void showTilePreview(const QImage &image, const QString &path);
+    bool previewPixelsPending() const;
+    bool guardPreviewPixels(const QString &action);
+    void clearTilePreviewState();
     // 「顶端菜单隐藏时显示文件名 (Shift+TAB)」：画布顶部居中浮层，3s 后淡出。
     void showNameOverlay();
     // 批次03 #10：设置页把开关刚打开时运行态要先于写盘生效（此路径不再回读
@@ -849,6 +856,11 @@ private:
     bool m_startupFastPreview = false;   // 当前目标支持 ScaledSize 快预览（冷开暂停重绘用）
     // S1.5 视口档：当前画布上是「预览档」而非全量的路径；空 = 已是全量。
     QString m_previewOnlyPath;
+    // 瓦片冷开：从开始建层到 installPngTile 装源之间，画布上的早帧/2048 总览
+    // 都不是全分辨率；此路径非空时像素动作必须走 guardPreviewPixels()。
+    QString m_tilePreviewPath;
+    QSize m_previewSourceSize;   // 早帧显示态的真实源尺寸（状态栏/缩放标尺用）
+    bool m_zoomActualPending = false;   // 瓦片预览期间点了100%，装源后兑现一次
     QSize m_lastPreviewSize;   // 最近一次 loadAsync 的视口目标尺寸（升清时复用）
     QElapsedTimer m_seqNavClock;   // 关闭 S1.5 时的连续翻页节奏统计（高频连按转抢占）
     QTimer *m_loadWaitTimer = nullptr;   // 200ms 未出画面 → 页码旁等待提示
