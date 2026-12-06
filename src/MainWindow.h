@@ -860,6 +860,7 @@ private:
     // 都不是全分辨率；此路径非空时像素动作必须走 guardPreviewPixels()。
     QString m_tilePreviewPath;
     QSize m_previewSourceSize;   // 早帧显示态的真实源尺寸（状态栏/缩放标尺用）
+    bool m_zoomActualPending = false;   // 瓦片预览期间点了100%，装源后兑现一次
     QSize m_lastPreviewSize;   // 最近一次 loadAsync 的视口目标尺寸（升清时复用）
     QElapsedTimer m_seqNavClock;   // 关闭 S1.5 时的连续翻页节奏统计（高频连按转抢占）
     QTimer *m_loadWaitTimer = nullptr;   // 200ms 未出画面 → 页码旁等待提示

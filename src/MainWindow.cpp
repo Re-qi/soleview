@@ -785,8 +785,10 @@ MainWindow::MainWindow(QWidget *parent, bool gpuCanvas)
         const bool overviewOnScreen = overviewSrcW > 0 && m_currentImage.width() < overviewSrcW;
         if (z >= 0.95 && !m_zoomSaveGuard && m_cache
             && (previewOnScreen || overviewOnScreen)
-            && !(m_pngCancel || m_pngBuilding)) {
-            // K3 §12/§6.3：首建在飞时整条 zoom 整图解门抑制；建完后由下面两层决定。
+            && !(m_pngCancel || m_pngBuilding)
+            && m_tilePreviewPath != m_currentPath) {
+            // K3 §12/§6.3：首建在飞时整条 zoom 整图解门抑制；瓦片冷开期间同样
+            // 不得抢跑整图，100% 由装源后的 L0 瓦片兑现。
             bool legacyZoomGate = true;
             if (Config::instance().tileRetireLegacy()
                 && m_cache->isTileManaged(m_currentPath)) {
@@ -4938,6 +4940,7 @@ void MainWindow::loadAsync(const QString &path, bool preempt)
     // 新加载开始：旧的瓦片早帧/快速预览状态一律作废，防止迟到遮挡或动作卡死。
     clearTilePreviewState();
     m_previewOnlyPath.clear();
+    m_zoomActualPending = false;
     // #67：每次显式跳转/翻页开一条新的性能时间线（open 时刻 = 请求时刻）。
     perfBeginLoad(path);
     m_frames->clear();
@@ -5614,6 +5617,12 @@ void MainWindow::installPngTile(const QString &path, const TileStore::Key &key,
         }
         m_canvas->setPendingTiled(src, sourceSize);
         showImage(overview, path, /*preview=*/false, /*fitAfter=*/!adjusted);
+        // 早帧期间用户按过 100%：瓦片源已装好，现在把 100% 意图兑现到源图，
+        // 而不是让 installTiled 的 fit/restore 把意图吃掉。
+        if (m_zoomActualPending && path == m_currentPath && m_displayedPyramid) {
+            m_zoomActualPending = false;
+            setZoomMode(0);
+        }
         updateInfoOverlay();
     };
     // 命中分支传 load/ov；detail 固定五字段，warm_ms 由回投时的实测值补齐。
@@ -6354,6 +6363,7 @@ void MainWindow::onLoadFailed(const QString &path, const QString &error,
         // 失败一律解除瓦片早帧/快速预览待完成态，防止按钮或迟到帧被卡在预览语义。
         clearTilePreviewState();
         m_previewOnlyPath.clear();
+        m_zoomActualPending = false;
         // 与 showImage 对称：同步失败同样会早于 main.cpp 的 deferPaint 判定，
         // 不清标志会白锁窗口 500 ms。
         m_startupFastPreview = false;
@@ -6763,6 +6773,7 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
             const int sw = display.text(QStringLiteral("soleview/sourceWidth")).toInt();
             if (sw <= 0 || display.width() >= sw) {
                 clearTilePreviewState();
+                m_zoomActualPending = false;   // 全量回退帧已到，100% 由普通装图兑现
             }
         }
     }
@@ -7403,8 +7414,16 @@ void MainWindow::syncOverviewZoomCapsule()
 // 缩放维度统一入口：0=原始 1=适合窗口 2=适合宽度。只改缩放，不动双页。
 void MainWindow::setZoomMode(int mode)
 {
-    // S1.5：切 100%（mode=0）时，若屏上还是视口档，立刻补全分辨率。
-    if (mode == 0 && m_cache && !m_previewOnlyPath.isEmpty()
+    const bool tilePreviewing = !m_tilePreviewPath.isEmpty()
+                                && m_tilePreviewPath == m_currentPath;
+    // 瓦片预览期间只记 100% 意图，装源后由 installPngTile 兑现；切到其它模式、
+    // 换图或失败都要让旧意图失效。
+    m_zoomActualPending = tilePreviewing && mode == 0;
+    // S1.5：切 100%（mode=0）时，若屏上还是普通快帧，立刻补全分辨率。
+    // 瓦片冷开期间必须只更新缩放意图，由既有 TileBuilder/installPngTile 兑现；
+    // 否则会在首建进行中再发起一遍 ImageCache 整图解码（复审 HOLD）。
+    if (mode == 0 && m_cache && m_tilePreviewPath != m_currentPath
+        && !m_previewOnlyPath.isEmpty()
         && m_previewOnlyPath == m_currentPath) {
         m_cache->requestFull(m_previewOnlyPath, m_lastPreviewSize, false, false);
     }
@@ -10107,6 +10126,9 @@ void MainWindow::runSmokeCommand(const QString &cmd)
                << " previewOnly=" << (previewOnly ? 1 : 0)
                << " tile=" << (m_displayedPyramid ? 1 : 0)
                << " guarded=" << (previewPixelsPending() ? 1 : 0)
+               << " zoommode=" << m_zoomMode
+               << " zoom=" << QString::number(m_canvas ? m_canvas->effectiveZoom() : -1.0,
+                                              'f', 3)
                << " srcw=" << m_sourceImage.width()
                << " srch=" << m_sourceImage.height()
                << " curw=" << m_currentImage.width()
@@ -10115,7 +10137,17 @@ void MainWindow::runSmokeCommand(const QString &cmd)
                << " lasth=" << m_lastShownPixelSize.height()
                << " srcsize=" << m_previewSourceSize.width()
                << "x" << m_previewSourceSize.height()
-               << " netrot=" << m_netRotation << "\n";
+               << " netrot=" << m_netRotation
+               << " file=" << QFileInfo(m_currentPath).fileName()
+               << " l0tile=";
+            if (m_pyramid && m_displayedPyramid) {
+                const QImage l0 = m_pyramid->cachedTile(0, 0, 0);
+                ts << (l0.isNull() ? QStringLiteral("0")
+                                   : QStringLiteral("%1x%2").arg(l0.width()).arg(l0.height()));
+            } else {
+                ts << QStringLiteral("0");
+            }
+            ts << "\n";
             f.close();
         }
     }

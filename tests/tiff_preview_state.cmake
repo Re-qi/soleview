@@ -46,15 +46,17 @@ else()
     set(_path_sep ":")
 endif()
 
-# 第一条在 2.8s（早帧后、hold 内），第二条在 17.1s（hold + 全量建层之后）。
-set(_smoke "noop,previewstate")
-foreach(_i RANGE 1 10)
+# 第一条在 2.8s（早帧后、hold 内），第二条在 5.4s（actual=100% 后、仍 hold 内），
+# 第三条在 18.4s（hold + 全量建层/装源之后）。
+set(_smoke "noop,previewstate,actual,previewstate")
+foreach(_i RANGE 1 9)
     string(APPEND _smoke ",noop")
 endforeach()
 string(APPEND _smoke ",previewstate")
 
 set(_state "${_case_dir}/Temp/preview-state.txt")
-file(REMOVE "${_state}" "${_case_dir}/perf.csv" "${_case_dir}/memory.csv")
+set(_perf "${_case_dir}/perf.csv")
+file(REMOVE "${_state}" "${_perf}" "${_case_dir}/memory.csv")
 set(ENV{PATH} "${_exe_dir}${_path_sep}$ENV{PATH}")
 
 execute_process(
@@ -63,12 +65,12 @@ execute_process(
             "SOLEVIEW_CONFIG_PATH=${_case_native}/soleview-test.ini"
             "SOLEVIEW_TILE_ROOT=${_case_native}/tiles"
             "SOLEVIEW_TILE_TEST_HOLD_AFTER_PREVIEW_MS=8000"
-            "SOLEVIEW_PERF_LOG=${_case_native}/perf.csv"
+            "SOLEVIEW_PERF_LOG=${_perf}"
             "SOLEVIEW_MEMORY_PROBE=${_case_native}/memory.csv"
             "${SOLEVIEW_EXE}" "${_fixture_native}"
             --smoke "${_smoke}"
             --screenshot "${_shot_native}"
-            --shot-delay 23000
+            --shot-delay 24000
     WORKING_DIRECTORY "${_case_native}"
     RESULT_VARIABLE _app_result
     OUTPUT_VARIABLE _app_out
@@ -86,11 +88,12 @@ file(READ "${_state}" _state_text)
 string(REPLACE "\r\n" "\n" _state_text "${_state_text}")
 string(REPLACE "\n" ";" _lines "${_state_text}")
 list(LENGTH _lines _line_count)
-if(_line_count LESS 2)
+if(_line_count LESS 3)
     message(FATAL_ERROR "preview-state 行数不足（${_line_count}）：\n${_state_text}")
 endif()
 list(GET _lines 0 _line1)
 list(GET _lines 1 _line2)
+list(GET _lines 2 _line3)
 
 function(pv_check_line line pairs tag)
     foreach(_pair IN LISTS pairs)
@@ -122,14 +125,30 @@ if(_preview_w STREQUAL "" OR _preview_w STREQUAL "0")
     message(FATAL_ERROR "早帧窗口没有记录到预览像素尺寸：${_line1}")
 endif()
 
-# 高清装源后：预览态与 guard 自动解除，瓦片源已生效；源像素不再是稀疏帧。
+# actual=100% 后、仍在 hold 内：只更新缩放意图，不得触发 req-full/整图解码。
 pv_check_line("${_line2}"
-    "pending=0;previewOnly=0;tile=1;guarded=0;srcsize=0x0"
+    "pending=1;previewOnly=1;tile=0;guarded=1;zoommode=0;zoom=1.000;srcsize=9000x8000;srcw=0;curw=0;l0tile=0"
+    "actual-hold")
+
+# 高清装源后：预览态与 guard 自动解除，瓦片源已生效；100% 保持，L0 瓦片可取。
+pv_check_line("${_line3}"
+    "pending=0;previewOnly=0;tile=1;guarded=0;zoommode=0;zoom=1.000;srcsize=0x0;l0tile=256x256"
     "hd")
-string(REGEX MATCH " srcw=([^ ]+)" _m "${_line2}")
+string(REGEX MATCH " srcw=([^ ]+)" _m "${_line3}")
 set(_hd_src_w "${CMAKE_MATCH_1}")
 if(_hd_src_w STREQUAL "" OR _hd_src_w STREQUAL "0" OR _hd_src_w STREQUAL "${_preview_w}")
-    message(FATAL_ERROR "高清后源像素仍像预览：preview_w=${_preview_w}, line=${_line2}")
+    message(FATAL_ERROR "高清后源像素仍像预览：preview_w=${_preview_w}, line=${_line3}")
 endif()
 
-message(STATUS "tiff-preview-state PASS\n  early: ${_line1}\n  hd: ${_line2}")
+# 复审 HOLD 的硬证据：tile-preview 到装源期间不得出现 ImageCache 整图补全。
+if(NOT EXISTS "${_perf}")
+    message(FATAL_ERROR "perf.csv 未生成，无法证明没有 req-full/decode-start")
+endif()
+file(STRINGS "${_perf}" _perf_lines)
+foreach(_pl IN LISTS _perf_lines)
+    if("${_pl}" MATCHES "req-full|decode-start")
+        message(FATAL_ERROR "瓦片预览期间出现整图补全：${_pl}")
+    endif()
+endforeach()
+
+message(STATUS "tiff-preview-state PASS\n  early: ${_line1}\n  actual-hold: ${_line2}\n  hd: ${_line3}")
