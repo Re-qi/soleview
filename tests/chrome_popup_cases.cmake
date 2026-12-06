@@ -134,8 +134,8 @@ soleview_chrome_case(filmstrip_context_menu
     "Temp/ctxmenu-report.txt")
 
 # ===========================================================================
-# 图片信息 HUD（Tab-HUD 设计定稿 2026-11-13）：Tab 双向开关走真实路由，
-# Esc 优先、失焦隐藏、直方图折叠跨切图；HUD 显隐不得误触发上下栏与托盘。
+# 图片信息 HUD：Tab 双向开关走真实路由，
+# Esc 优先、失活保持可见、直方图折叠跨切图；HUD 显隐不得误触发上下栏与托盘。
 # ===========================================================================
 
 # Tab 双向：第一次 tab 开（hud/menuhud 同步勾选），第二次 tab 关；
@@ -153,11 +153,11 @@ soleview_chrome_case(hud_esc_priority
     "hud=1;menuhud=1;winstate=0"
     "hud=0;menuhud=0;winstate=0")
 
-# 失焦隐藏：应用失活立即收起 HUD 且菜单勾选清理；回前台不自动恢复（无再开命令）。
+# 失活保持可见：点桌面或切到别的应用时信息 HUD 与菜单勾选均保持不变，不自动收起。
 soleview_chrome_case(hud_deactivate
     "hover:540:400,tab,report,deactivate,report"
     "hud=1;menuhud=1"
-    "hud=0;menuhud=0")
+    "hud=1;menuhud=1")
 
 # 直方图折叠跨切图：折叠后翻到下一张，折叠态保持（hudfold=1→1）且 HUD 不被关掉。
 soleview_chrome_case(hud_hist_fold_persist

@@ -2203,7 +2203,7 @@ void MainWindow::changeEvent(QEvent *event)
 {
     QMainWindow::changeEvent(event);
     if (event->type() == QEvent::ActivationChange) {
-        // 失焦隐藏（Tab-HUD 设计定稿）：应用失活收起信息 HUD，回前台不自动恢复
+        // 激活状态变化转发（信息 HUD 为主窗口内子浮层，失活保持可见）
         onActivationChanged(isActiveWindow());
     }
     if (event->type() == QEvent::WindowStateChange) {
@@ -10042,7 +10042,7 @@ void MainWindow::runSmokeCommand(const QString &cmd)
         QApplication::sendEvent(this, &ev);
     }
     // 验收探针：模拟应用失活（走 onActivationChanged 真实处理函数），
-    // 验证失焦隐藏 HUD 且菜单勾选被清理
+    // 验证失活后信息 HUD 与菜单勾选保持可见
     else if (c == QLatin1String("deactivate")) {
         onActivationChanged(false);
     }
@@ -10341,7 +10341,7 @@ void MainWindow::runSmokeCommand(const QString &cmd)
         });
     }
     // 验收探针：模拟应用重新激活（走 onActivationChanged 真实处理函数），
-    // 验证失焦隐藏后不自动恢复（hud= 应保持 0）
+    // 验证重新激活后信息 HUD 仍保持可见
     else if (c == QLatin1String("activate")) {
         onActivationChanged(true);
     }
@@ -15028,20 +15028,12 @@ bool MainWindow::appInternalWindowActive() const
     return false;
 }
 
-// 应用激活状态变化：失活时立即收起信息 HUD 并清理可见状态（菜单勾选同步、
-// 无动画）；回到前台不自动恢复，必须由用户再次按 Tab 打开。
-// #68：应用内对话框（设置窗）激活时直接返回，HUD 保持可见（被设置窗遮挡正常），
-// 关闭设置后仍在原位；真正失活（切到别的程序）仍走原 hideNow 路径。
+// 应用激活状态变化：信息 HUD 是主窗口内的非模态子浮层，点桌面或切到别的应用时
+// 保持可见与菜单勾选态（方便并排对照 EXIF/性能，与 PSD 图层浮层一致），
+// 只通过 Tab / Esc / 关闭按钮 / 菜单勾选关闭。保留该入口供既有 --smoke 探针调用。
 void MainWindow::onActivationChanged(bool active)
 {
-    if (!active) {
-        if (appInternalWindowActive()) {
-            return;
-        }
-        if (m_metadata && m_metadata->isVisible() && !m_metadata->isClosing()) {
-            m_metadata->hideNow();
-        }
-    }
+    Q_UNUSED(active);
 }
 
 // ---------------------------------------------------------------------------
