@@ -5865,13 +5865,13 @@ protected:
         e->accept();
     }
 
-    void focusInEvent(QFocusEvent *e)
+    void focusInEvent(QFocusEvent *e) override
     {
         QWidget::focusInEvent(e);
         update();
     }
 
-    void focusOutEvent(QFocusEvent *e)
+    void focusOutEvent(QFocusEvent *e) override
     {
         QWidget::focusOutEvent(e);
         update();
@@ -6358,8 +6358,10 @@ void SettingsDialog::buildAppMenuSections(QWidget *page)
         addCombo->setEnabled(canAdd);
         addBtn->setEnabled(canAdd);
         fullLab->setVisible(full || addCombo->count() == 0);
-        if (addCombo->count() == 0 && !full) {
-            fullLab->setText(tr("候选已全部进入快捷区"));
+        if (full || addCombo->count() == 0) {
+            fullLab->setText(full
+                                 ? tr("已满 %1 项，需先移除一项").arg(AppMenu::kMaxQuickActions)
+                                 : tr("候选已全部进入快捷区"));
         }
         upBtn->setEnabled(selected > 0);
         downBtn->setEnabled(selected >= 0 && selected + 1 < ids.size());

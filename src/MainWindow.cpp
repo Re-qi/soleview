@@ -3827,9 +3827,15 @@ QMenu *MainWindow::buildContextMenu()
         } else if (id == QLatin1String("rot_right")) {
             QObject::connect(a, &QAction::triggered, a, [this]() { onRotateRight(); });
         } else if (id == QLatin1String("view_actual")) {
+            syncViewModeActions();
+            a->setCheckable(true);
+            a->setChecked(actActualSize->isChecked());
             QObject::connect(a, &QAction::triggered, a,
                              [this]() { actActualSize->trigger(); });
         } else if (id == QLatin1String("view_fit")) {
+            syncViewModeActions();
+            a->setCheckable(true);
+            a->setChecked(actFit->isChecked());
             QObject::connect(a, &QAction::triggered, a,
                              [this]() { actFit->trigger(); });
         } else if (id == QLatin1String("print")) {
@@ -15277,7 +15283,8 @@ void MainWindow::pushAppMenuRunState(SettingsDialog *dlg)
                             "nav_folder_prev", "zoom_in", "zoom_out", "zoom_in1", "zoom_out1",
                             "zoom_100", "image_info", "copy_clipboard", "copy_folder",
                             "copy_exif", "copy_path", "copy_visible", "copy_file",
-                            "open_editor", "delete_file", "wallpaper", "print" }) {
+                            "rename_file", "open_editor", "delete_file", "wallpaper",
+                            "print" }) {
         s.enabled.insert(QLatin1String(id), s.hasImage);
     }
     dlg->setAppMenuRunState(s);
