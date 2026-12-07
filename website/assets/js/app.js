@@ -527,6 +527,39 @@
 
   var FALLBACK_RELEASES = [
     {
+      tag: "v0.8.1",
+      version: "0.8.1",
+      title: "SoleView 0.8.1",
+      subtitle: "快捷区自定义 · 新格式扩展 · RAW 与超大图修复",
+      date: "2026-12-08",
+      url: REPO_URL + "/releases/tag/v0.8.1",
+      prerelease: false,
+      unreleased: false,
+      assets: [
+        { name: "SoleView-0.8.1-setup.exe", size: 33387762, url: REPO_URL + "/releases/download/v0.8.1/SoleView-0.8.1-setup.exe" },
+        { name: "soleview-0.8.1-win64.zip", size: 47637447, url: REPO_URL + "/releases/download/v0.8.1/soleview-0.8.1-win64.zip" },
+        { name: "soleview-pano-0.8.1.zip", size: 210291, url: REPO_URL + "/releases/download/v0.8.1/soleview-pano-0.8.1.zip" },
+        { name: "SHA256SUMS.txt", size: 272, url: REPO_URL + "/releases/download/v0.8.1/SHA256SUMS.txt" }
+      ],
+      markdown: [
+        "> 本版发布基线 `1af4abb`（`main`）。",
+        "",
+        "### 新增功能",
+        "- **右键菜单顶部快捷区支持自定义**：最多 5 项，出厂默认为打开 / 复制 / 重命名 / 删除 / 设置；已放进快捷区的命令自动从正文去重隐藏。",
+        "",
+        "### 新增格式",
+        "- **新增 Netpbm 与 XBM / XPM 图像格式**：支持 Netpbm（P1–P6，含 PBM / PGM / PPM / PNM）与 XBM / XPM。",
+        "",
+        "### 大图与性能",
+        "- **超大条带 TIFF 按需流式解码与 GPU 多瓦片渲染**：按需流式瓦片解码、冷开稀疏预览保护，并解除瓦片模式对 GPU 画布的互斥限制（D3D11 多瓦片分块渲染）。",
+        "",
+        "### 问题修复",
+        "- **RAW 曝光与白平衡还原修复**：修正 LibRaw 曝光/白平衡回退、RAW 缩略图统一 sRGB、精准收窄 TIFF 容器 RAW 判定。",
+        "- **另存为补齐元数据搬运**：同步搬运 EXIF 并回写方向与尺寸；统一 PSD / HEIF / RAW 解码内存门限。",
+        "- **启动预解码与交互修复**：归一化启动预解码路径、Tab 信息浮层失活保活、更新提示避让顶栏与底栏旋转右键修复。"
+      ].join("\n")
+    },
+    {
       tag: "v0.8.0",
       version: "0.8.0",
       title: "SoleView 0.8.0",

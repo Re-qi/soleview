@@ -10,7 +10,7 @@ SoleView 是一款开源的 Windows 看图器，支持目录翻页、双页阅�
 > **Windows x64 下载** · 到[最新发布页](https://github.com/xdsT2/soleview/releases/latest)选择安装版或便携 ZIP。便携版解压即可运行，无需另装 Qt。
 > **官方网站**：[https://xdst2.github.io/soleview/](https://xdst2.github.io/soleview/) · **QQ 交流群**：`1134122173`
 
-> **0.8.0** 已发布：PNG / JPEG / BMP 与超大无金字塔条带 TIFF 全面接入磁盘瓦片金字塔（`tiles/v2`，支持 RGBA 透明瓦片与逐带 ICC 色彩转换；32000×9038 PNG 重开首帧 `447 → 155–175 ms`，538 MiB 18K TIFF 峰值私有内存 `1291 → 263–265 MB`），设置页新增瓦片缓存占用展示与一键清除；新增统一打印预览与布局、图片信息面板「性能」页、右键菜单顶部 6 格快捷区铺满与正文去重；修复底栏自定义去重与拖入分隔线回归、Tab 信息浮层打开设置后保活、后台异步送入回收站防卡窗与防切图误删、UNC 网络路径探测与目录监视离线程防冻窗。完整清单见 [更新日志](CHANGELOG.md) 与 [v0.8.0 发布说明](https://github.com/xdsT2/soleview/releases/tag/v0.8.0)。
+> **0.8.1** 已发布：右键菜单顶部快捷区支持自定义（最多 5 项，默认打开 / 复制 / 重命名 / 删除 / 设置，正文自动去重）；新增 Netpbm（P1–P6）与 XBM / XPM 图像格式支持；超大条带 TIFF 升级按需流式瓦片解码、冷开早帧保护与 D3D11 GPU 多瓦片渲染；修复 RAW 曝光白平衡回退、RAW 缩略图统一 sRGB 及收窄 TIFF 容器 RAW 判定；另存为补齐 EXIF 搬运与方向尺寸回写、统一 PSD / HEIF / RAW 解码内存门限，并修复启动预解码与若干交互细节。完整清单见 [更新日志](CHANGELOG.md) 与 [v0.8.1 发布说明](https://github.com/xdsT2/soleview/releases/tag/v0.8.1)。
 
 ![SoleView 主窗口：顶部栏与底部控制胶囊浮在照片上](docs/screenshots/01-main.webp)
 
