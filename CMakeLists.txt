@@ -969,6 +969,21 @@ if(BUILD_TESTING)
     add_test(NAME ctxmenu-quick.pure COMMAND soleview-ctxmenu-quick-test)
     soleview_reset_integrity_label(soleview-ctxmenu-quick-test)
 
+    # #85 回归：右键菜单**真实鼠标点击**（QMouseEvent press+release 走 CtxMenu 的
+    # mousePressEvent/mouseReleaseEvent 全链路）必须能触发每一行，重点是底部
+    # 「关闭窗口」「退出」两行。键盘回车走 setActiveAction 绕过 Qt 命中测试，
+    # 因此旧用例测不出本缺陷；这里用真实鼠标事件把命中测试本身钉住。
+    add_executable(soleview-ctxmenu-mouse-click-test
+        tests/unit/ctxmenu_mouse_click_test.cpp
+        src/CtxMenu.cpp
+        src/MenuIcons.cpp
+        src/AppIcon.cpp)
+    target_include_directories(soleview-ctxmenu-mouse-click-test PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR}/shared)
+    # UiStyle::polishMenu 走 DwmSetWindowAttribute（磨砂材质），必须链 dwmapi。
+    target_link_libraries(soleview-ctxmenu-mouse-click-test PRIVATE Qt6::Widgets Qt6::Svg Qt6::Gui dwmapi)
+    add_test(NAME ctxmenu-mouse-click.pure COMMAND soleview-ctxmenu-mouse-click-test)
+    soleview_reset_integrity_label(soleview-ctxmenu-mouse-click-test)
+
     add_executable(soleview-rotate-save-migration-test tests/unit/rotate_save_migration_test.cpp src/Config.cpp src/DockLayout.cpp)
     target_include_directories(soleview-rotate-save-migration-test PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR}/shared)
     target_link_libraries(soleview-rotate-save-migration-test PRIVATE Qt6::Gui)

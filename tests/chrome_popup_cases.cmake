@@ -40,6 +40,8 @@ set(SOLEVIEW_CHROME_CASES
     ctxmenu_default_grouping
     ctxmenu_quick_custom
     ctxmenu_quick_empty
+    ctxmenu_mouse_close_window
+    ctxmenu_mouse_quit
 )
 
 # 合成光标固定在窗口中央（1080x815），既不在顶栏 76px 热区，也不在底部 124px 热区。
@@ -208,3 +210,21 @@ soleview_chrome_case(ctxmenu_quick_empty
     "popup=1;ctxquick=0;ctxquickids=-;ctxdup=0;ctxbodytop=1;ctxsettings=1"
     ""
     "Temp/ctxmenu-report.txt")
+
+# #85 端到端回归：用**真实鼠标事件**（QMouseEvent press+release）点击右键菜单底部
+# 「关闭窗口」/「退出」，断言主窗口确实关闭（closed=1）。
+# 与 ctxmenuenter 的关键区别：后者走 setActiveAction + 回车，**绕过** Qt 的鼠标命中
+# 测试，所以旧用例一直测不出本缺陷。根因是 CtxMenu::sizeHint() 把菜单高度压到
+# QMenu::sizeHint() 以下，Qt 的 actionAt 命中测试随之丢掉底部动作行。
+# 这两个用例不走 report（窗口一关进程就退），断言全部落在 Temp/ctxclick-report.txt。
+soleview_chrome_case(ctxmenu_mouse_close_window
+    "hover:540:400,ctxmenuclick:close_window"
+    ""
+    ""
+    "Temp/ctxclick-report.txt")
+
+soleview_chrome_case(ctxmenu_mouse_quit
+    "hover:540:400,ctxmenuclick:quit"
+    ""
+    ""
+    "Temp/ctxclick-report.txt")
