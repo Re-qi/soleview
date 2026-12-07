@@ -5,6 +5,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
+#include <QSet>
 #include <QThread>
 #include <QVector>
 #include <QtConcurrent>
@@ -919,10 +920,20 @@ const BmpFacts &BmpRowPump::facts() const
 namespace {
 
 // 多线程条带解码的门槛（巨图才值得并行；小图并行只会把带宽浪费在调度上）。
-constexpr quint64 kDefaultMtMinPixels = 16000000ULL;   // 16 MP
-constexpr int kMtMinStrips = 32;                       // 至少 32 条带
-constexpr qint64 kMaxMtStripBytes = 8LL << 20;         // 单条带解码缓冲 ≤ 8 MiB
-constexpr int kMtMinBandStrips = 4;                    // 本次至少 4 条待解码条带
+//
+// 阈值放宽（用户反馈「50MP–1.2GP 的大 TIFF 还在走单核」）：
+//   * kDefaultMtMinPixels 16 MP → 4 MP：4 MP 以上的条带 TIFF 已经值得并行，
+//     16 MP 门槛把绝大多数合理尺寸的大图挡在单核路径上。
+//   * kMtMinStrips 32 → 8：条带数少但每条带够大时，多 worker 仍能吃到并行收益。
+//   * kMaxMtStripBytes 8 MiB → 64 MiB：宽幅大图（如 1.2 GP）单条带很容易超过
+//     8 MiB，之前会直接退回单核；每个 worker 只解自己那几个条带，缓冲上限按
+//     「worker 数 × 单条带」仍受 MemoryBudgetLedger 约束。
+//   * kMtMinBandStrips 4 → 2：一次 band 只跨 2 条带时也允许并行，减少小 band
+//     退回单核的机会。
+constexpr quint64 kDefaultMtMinPixels = 4000000ULL;    // 4 MP
+constexpr int kMtMinStrips = 8;                         // 至少 8 条带
+constexpr qint64 kMaxMtStripBytes = 64LL << 20;        // 单条带解码缓冲 ≤ 64 MiB
+constexpr int kMtMinBandStrips = 2;                    // 本次至少 2 条待解码条带
 
 // 测试注入的像素阈值（0 = 恢复默认）。生产路径从不写它。
 std::atomic<quint64> g_mtMinPixels{kDefaultMtMinPixels};
@@ -1682,6 +1693,100 @@ bool TiffStripRowPump::buildSparsePreview(int maxDim, int maxStrips, qint64 maxC
 
     int decodedStrips = 0;
     qint64 cachedBytes = 0;
+
+    // —— 多核并行预解稀疏预览要用的条带 ——
+    // 冷开首帧只采样少量条带，但之前是一条一条串行解的；多条带时可以各 worker
+    // 独占只读句柄并行解（条带之间在文件里彼此独立，零冲突）。
+    // 先按采样行算出**确切**要用的条带集合与总字节，再一次性并行解完，
+    // 之后的采样循环只读缓存 —— 结果与串行版逐字节一致，超预算仍同样 bail。
+    {
+        QVector<int> needStrips;
+        QSet<int> seen;
+        for (int j = 0; j < outSize.height(); ++j) {
+            const int srcY = outSize.height() > 1
+                                 ? int(qint64(j) * (H - 1) / (outSize.height() - 1))
+                                 : 0;
+            const int strip = qBound(0, srcY / int(fileRps), fileStrips - 1);
+            if (!seen.contains(strip)) {
+                seen.insert(strip);
+                needStrips.append(strip);
+            }
+        }
+        // 预算守卫：与串行版同一条规则（累计超 maxCacheBytes 就放弃预览）。
+        qint64 totalNeed = 0;
+        for (int strip : needStrips) {
+            const int rowsInStrip = qMin(int(fileRps), H - strip * int(fileRps));
+            const qint64 need = qint64(rowsInStrip) * qint64(rowBytes);
+            if (rowsInStrip <= 0 || need <= 0 || totalNeed > maxCacheBytes - need) {
+                d->clearPreviewCache();
+                return false;
+            }
+            totalNeed += need;
+        }
+        // 每个 worker 一把独立只读句柄；不足 2 把就退回串行（仍然正确）。
+        const int wantWorkers = qMin(qBound(1, QThread::idealThreadCount() - 2, 6),
+                                     int(needStrips.size()));
+        const int handles = wantWorkers >= 2 ? d->ensureMtWorkers(wantWorkers) : 0;
+        if (handles >= 2) {
+            QVector<int> sliceIds(handles);
+            for (int i = 0; i < handles; ++i) {
+                sliceIds[i] = i;
+            }
+            const int total = int(needStrips.size());
+            std::atomic<bool> mtFailed{false};
+            // 各 worker 往自己的缓冲里解，最后在主线程合并进 previewCache
+            // （QHash 非线程安全，绝不让 worker 直接写）。
+            // blockingMap 会**拷贝** lambda，按 & 捕获到的仍是只读副本，
+            // 因此用 shared_ptr 共享结果缓冲（worker 写各自下标，无竞争）。
+            auto results = std::make_shared<std::vector<Impl::CachedStrip>>(size_t(total));
+            auto resultNeed = std::make_shared<std::vector<qint64>>(size_t(total), 0);
+            auto failed = std::make_shared<std::atomic<bool>>(false);
+            auto stripsRef = std::make_shared<QVector<int>>(needStrips);
+            QtConcurrent::blockingMap(sliceIds, [&, results, resultNeed, failed,
+                                                stripsRef](int &k) {
+                if (failed->load(std::memory_order_relaxed)) {
+                    return;
+                }
+                const int begin = total * k / handles;
+                const int end = total * (k + 1) / handles;
+                TIFF *wtif = d->mtWorkers[size_t(k)].tif;
+                for (int si = begin; si < end; ++si) {
+                    if (failed->load(std::memory_order_relaxed)) {
+                        return;
+                    }
+                    const int strip = stripsRef->at(si);
+                    const int rowsInStrip = qMin(int(fileRps), H - strip * int(fileRps));
+                    const qint64 need = qint64(rowsInStrip) * qint64(rowBytes);
+                    Impl::CachedStrip cs;
+                    cs.bytes.resize(int(need));
+                    cs.rows = rowsInStrip;
+                    for (int i = 0; i < rowsInStrip; ++i) {
+                        uchar *row = reinterpret_cast<uchar *>(cs.bytes.data())
+                                     + size_t(i) * size_t(rowBytes);
+                        if (TIFFReadScanline(wtif, row,
+                                             uint32_t(strip * int(fileRps) + i)) < 0) {
+                            failed->store(true, std::memory_order_relaxed);
+                            return;
+                        }
+                    }
+                    (*results)[size_t(si)] = std::move(cs);
+                    (*resultNeed)[size_t(si)] = need;
+                }
+            });
+            if (failed->load(std::memory_order_relaxed)) {
+                d->clearPreviewCache();
+                return false;
+            }
+            for (int si = 0; si < total; ++si) {
+                const int strip = needStrips.at(si);
+                d->previewCache.insert(strip, std::move((*results)[size_t(si)]));
+                d->previewCacheBytes += (*resultNeed)[size_t(si)];
+                cachedBytes += (*resultNeed)[size_t(si)];
+                ++decodedStrips;
+            }
+        }
+    }
+
     for (int j = 0; j < outSize.height(); ++j) {
         if (cancel && cancel->load()) {
             d->clearPreviewCache();
@@ -1693,6 +1798,7 @@ bool TiffStripRowPump::buildSparsePreview(int maxDim, int maxStrips, qint64 maxC
         const int strip = qBound(0, srcY / int(fileRps), fileStrips - 1);
         auto it = d->previewCache.constFind(strip);
         if (it == d->previewCache.constEnd()) {
+            // 并行预解没覆盖到的条带（理论上不会发生）：按原串行路径补解一条。
             const int rowsInStrip = qMin(int(fileRps), H - strip * int(fileRps));
             const qint64 need = qint64(rowsInStrip) * qint64(rowBytes);
             if (rowsInStrip <= 0 || need <= 0 || cachedBytes > maxCacheBytes - need) {

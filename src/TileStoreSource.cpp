@@ -33,9 +33,9 @@ TileStoreSource::TileStoreSource(const TileStore::Key &key,
     , m_overview(overview)
     , m_perfSeq(perfSeq)
 {
-    // 没有在飞作业的哨兵：txMin < 0。必须在这里显式设，否则默认构造的
+    // 没有在飞作业的哨兵：空 vector。必须在这里显式清空，否则默认构造的
     // {level 0, ty 0, tx 0..0} 会把「首帧第一块」误判成已在飞而永不排队。
-    m_onDemandInflight.txMin = -1;
+    m_onDemandInflight.clear();
     // 活跃源保护：清缓存/全局 LRU 不得删掉当前正在读的这一代（换图时短暂并存）。
     TileStore::protect(m_key);
     // 按需层每块都是现解现用，内存 LRU 要放得下一屏：96 MiB ≈ 384 块 256² RGBA。
@@ -67,7 +67,7 @@ TileStoreSource::~TileStoreSource()
     // 按需泵句柄随析构一起关（空闲时通常已关；这里只是兜底，绝不阻塞析构）。
     {
         QMutexLocker lock(&m_pumpMutex);
-        m_onDemandPump.reset();
+        m_onDemandPumps.clear();
     }
     // 源销毁：记账归零（换图/退出都不留幽灵字节）。
     if (m_accountedBytes > 0) {
@@ -128,10 +128,11 @@ QImage TileStoreSource::cachedTile(int level, int tx, int ty)
     // 绝不能走 readTile —— 那会把「本来就没写」误记成坏块并触发整代失效。
     // 这里只把该行带排进队列，结果由 Heavy 车道从源条带 TIFF 流式解码后回投。
     if (isOnDemandLevel(level)) {
-        if (m_onDemandInflight.txMin >= 0 && m_onDemandInflight.level == level
-            && m_onDemandInflight.ty == ty && tx >= m_onDemandInflight.txMin
-            && tx <= m_onDemandInflight.txMax) {
-            return QImage();   // 已在飞作业覆盖该带，不重复排队
+        // 该块是否已被某个在飞 band 覆盖？覆盖了就绝不重复排队。
+        for (const OnDemandBandReq &f : m_onDemandInflight) {
+            if (f.level == level && f.ty == ty && tx >= f.txMin && tx <= f.txMax) {
+                return QImage();
+            }
         }
         enqueueOnDemandBand(level, tx, ty);
         pumpOnDemandQueue();
@@ -177,8 +178,7 @@ void TileStoreSource::setActiveLevel(int level)
     m_lastBadTile = 0;
     // 换层作废按需队列（旧层条带已无用）与在飞回投。
     m_onDemandPending.clear();
-    m_onDemandInflight = OnDemandBandReq();
-    m_onDemandInflight.txMin = -1;
+    m_onDemandInflight.clear();
     ++m_generation;
     closeOnDemandPumpIfIdle();
 }
@@ -191,8 +191,7 @@ void TileStoreSource::setTileRequestsEnabled(bool enabled)
     m_enabled.store(enabled, std::memory_order_release);
     if (!enabled) {
         m_onDemandPending.clear();
-        m_onDemandInflight = OnDemandBandReq();
-        m_onDemandInflight.txMin = -1;
+        m_onDemandInflight.clear();
         ++m_generation;   // 作废已排队/在飞的 warm / 按需结果
         closeOnDemandPumpIfIdle();
     }
@@ -200,16 +199,22 @@ void TileStoreSource::setTileRequestsEnabled(bool enabled)
 
 void TileStoreSource::closeOnDemandPumpIfIdle()
 {
-    if (m_onDemandRunning) {
-        return;   // 在飞作业还在用这把句柄；回投时再关
+    if (!m_onDemandInflight.isEmpty()) {
+        return;   // 在飞作业还在用这些句柄；回投时再关
     }
-    std::shared_ptr<TileRowPump::TiffStripRowPump> pump;
+    QHash<quint64, std::shared_ptr<TileRowPump::TiffStripRowPump>> pumps;
     {
         QMutexLocker lock(&m_pumpMutex);
-        pump = std::move(m_onDemandPump);
-        m_onDemandPump.reset();
+        pumps = std::move(m_onDemandPumps);
+        m_onDemandPumps.clear();
     }
     // pump 在这里析构即 TIFFClose + 关 QFile：空闲时 Windows 上没有任何残留句柄。
+}
+
+int TileStoreSource::maxOnDemandInflight() const
+{
+    const int cores = qMax(1, QThread::idealThreadCount());
+    return qBound(1, cores / 2, 4);
 }
 
 void TileStoreSource::enqueueOnDemandBand(int level, int tx, int ty)
@@ -240,75 +245,106 @@ void TileStoreSource::enqueueOnDemandBand(int level, int tx, int ty)
 
 void TileStoreSource::pumpOnDemandQueue()
 {
-    if (m_onDemandRunning || !m_enabled.load(std::memory_order_acquire)
-        || m_onDemandPending.isEmpty()) {
+    if (!m_enabled.load(std::memory_order_acquire)) {
         return;
     }
     auto self = weak_from_this().lock();
     if (!self) {
         return;
     }
-    const OnDemandBandReq req = m_onDemandPending.takeFirst();
-    m_onDemandRunning = true;
-    m_onDemandInflight = req;
-    const quint64 generation = m_generation.load(std::memory_order_acquire);
-    const QString sourcePath = m_key.canonicalPath;
-    const bool useIcc = m_useIcc;
-    const int channels = (m_manifest.channels == 4) ? 4 : 3;
-    const QSize sourceSize = m_info.size();
-
-    DecodeService::instance().submit(DecodeService::Lane::Heavy,
-        [self, req, generation, sourcePath, useIcc, channels, sourceSize]() {
-        QVector<QPair<int, int>> coords;
-        QVector<QImage> tiles;
-        QString err;
-        bool ok = true;
-        std::shared_ptr<TileRowPump::TiffStripRowPump> pump;
-        {
-            // 队列严格串行，同一时刻只有一个在飞作业持有这把句柄。
-            QMutexLocker lock(&self->m_pumpMutex);
-            pump = self->m_onDemandPump;
-            if (!pump) {
-                auto fresh = std::make_shared<TileRowPump::TiffStripRowPump>(sourcePath);
-                QString openErr;
-                if (!fresh->open(&openErr)) {
-                    ok = false;
-                    err = openErr.isEmpty() ? QStringLiteral("ondemand-open-failed") : openErr;
-                } else {
-                    self->m_onDemandPump = fresh;
-                    pump = fresh;
+    const int maxInflight = qMax(1, maxOnDemandInflight());
+    // 多 band 并发：只要在飞数没到上限且还有排队，就继续派。
+    // 同一 (level, ty) 绝不并发两次（去重）；不同 band 各占一把独立只读句柄。
+    while (m_onDemandInflight.size() < maxInflight && !m_onDemandPending.isEmpty()) {
+        // 找队里第一个「与在飞 band 不重叠」的请求；重叠的留在队里等回投后再派。
+        int pick = -1;
+        for (int i = 0; i < m_onDemandPending.size(); ++i) {
+            const OnDemandBandReq &cand = m_onDemandPending.at(i);
+            bool overlaps = false;
+            for (const OnDemandBandReq &f : m_onDemandInflight) {
+                if (f.level == cand.level && f.ty == cand.ty) {
+                    overlaps = true;
+                    break;
                 }
             }
-        }
-        if (ok && pump) {
-            try {
-                ok = decodeBandTiles(pump.get(), req.level, req.ty, req.txMin, req.txMax,
-                                     channels, sourceSize, useIcc, &coords, &tiles, &err);
-            } catch (const std::bad_alloc &) {
-                ok = false;
-                err = QStringLiteral("ondemand-oom");
-                coords.clear();
-                tiles.clear();
-            } catch (...) {
-                ok = false;
-                coords.clear();
-                tiles.clear();
+            if (!overlaps) {
+                pick = i;
+                break;
             }
         }
-        QMetaObject::invokeMethod(self.get(),
-            [self, generation, req, coords, tiles, ok]() {
-            self->applyOnDemandResult(generation, req, coords, tiles, ok);
-        }, Qt::QueuedConnection);
-    });
+        if (pick < 0) {
+            break;   // 队列里剩下的都与在飞 band 重叠，等回投
+        }
+        const OnDemandBandReq req = m_onDemandPending.takeAt(pick);
+        m_onDemandInflight.append(req);
+        const quint64 generation = m_generation.load(std::memory_order_acquire);
+        const QString sourcePath = m_key.canonicalPath;
+        const bool useIcc = m_useIcc;
+        const int channels = (m_manifest.channels == 4) ? 4 : 3;
+        const QSize sourceSize = m_info.size();
+        const quint64 bandKey = onDemandBandKey(req);
+
+        DecodeService::instance().submit(DecodeService::Lane::Heavy,
+            [self, req, generation, sourcePath, useIcc, channels, sourceSize, bandKey]() {
+            QVector<QPair<int, int>> coords;
+            QVector<QImage> tiles;
+            QString err;
+            bool ok = true;
+            std::shared_ptr<TileRowPump::TiffStripRowPump> pump;
+            {
+                // 泵池按 band 键取用：每个在飞 band 一把独立只读句柄，
+                // 绝不与别的 band 共用同一把 TIFF*（条带之间彼此独立，零冲突）。
+                QMutexLocker lock(&self->m_pumpMutex);
+                pump = self->m_onDemandPumps.value(bandKey);
+                if (!pump) {
+                    auto fresh = std::make_shared<TileRowPump::TiffStripRowPump>(sourcePath);
+                    QString openErr;
+                    if (!fresh->open(&openErr)) {
+                        ok = false;
+                        err = openErr.isEmpty() ? QStringLiteral("ondemand-open-failed")
+                                                : openErr;
+                    } else {
+                        self->m_onDemandPumps.insert(bandKey, fresh);
+                        pump = fresh;
+                    }
+                }
+            }
+            if (ok && pump) {
+                try {
+                    ok = decodeBandTiles(pump.get(), req.level, req.ty, req.txMin,
+                                         req.txMax, channels, sourceSize, useIcc,
+                                         &coords, &tiles, &err);
+                } catch (const std::bad_alloc &) {
+                    ok = false;
+                    err = QStringLiteral("ondemand-oom");
+                    coords.clear();
+                    tiles.clear();
+                } catch (...) {
+                    ok = false;
+                    coords.clear();
+                    tiles.clear();
+                }
+            }
+            QMetaObject::invokeMethod(self.get(),
+                [self, generation, req, coords, tiles, ok]() {
+                self->applyOnDemandResult(generation, req, coords, tiles, ok);
+            }, Qt::QueuedConnection);
+        });
+    }
 }
 
 void TileStoreSource::applyOnDemandResult(quint64 generation, const OnDemandBandReq &req,
                                           const QVector<QPair<int, int>> &coords,
                                           const QVector<QImage> &tiles, bool ok)
 {
-    m_onDemandRunning = false;
-    m_onDemandInflight = OnDemandBandReq();
-    m_onDemandInflight.txMin = -1;
+    // 从在飞表里摘掉本 band（按 level+ty 精确匹配，不误删别的在飞作业）。
+    for (int i = 0; i < m_onDemandInflight.size(); ++i) {
+        const OnDemandBandReq &f = m_onDemandInflight.at(i);
+        if (f.level == req.level && f.ty == req.ty) {
+            m_onDemandInflight.removeAt(i);
+            break;
+        }
+    }
     if (generation == m_generation.load(std::memory_order_acquire)
         && m_enabled.load(std::memory_order_acquire)) {
         if (ok && coords.size() == tiles.size()) {
@@ -332,7 +368,8 @@ void TileStoreSource::applyOnDemandResult(quint64 generation, const OnDemandBand
     // 还有排队条带就继续复用已打开的句柄；否则立即关闭，空闲不留任何文件句柄。
     if (!m_onDemandPending.isEmpty() && m_enabled.load(std::memory_order_acquire)) {
         pumpOnDemandQueue();
-    } else {
+    }
+    if (m_onDemandInflight.isEmpty() && m_onDemandPending.isEmpty()) {
         closeOnDemandPumpIfIdle();
     }
 }

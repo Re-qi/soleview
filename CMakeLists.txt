@@ -769,6 +769,38 @@ if(BUILD_TESTING)
     add_test(NAME tiffstriptile.pure COMMAND soleview-tiffstriptile-test)
     soleview_reset_integrity_label(soleview-tiffstriptile-test)
 
+    # 多核并发读块的线程安全与像素一致性：PyramidEngine 只读句柄池并发读块
+    # 必须与单线程逐字节一致、越界块仍返回空图；TiffStripRowPump 阈值放宽后
+    # MT 与单线程解码逐字节等价。TIFF 夹具写在 QTemporaryDir，测完即删。
+    add_executable(soleview-tiled-parallel-test
+        tests/unit/tiled_parallel_test.cpp
+        src/ITileSource.h
+        src/PyramidEngine.cpp
+        src/PyramidEngine.h
+        src/TiffClientIo.cpp
+        src/TileRowPump.cpp
+        src/RegionProvider.cpp
+        src/MemoryBudgetLedger.cpp
+        src/DecodeService.cpp
+        src/ToneMap.cpp)
+    target_include_directories(soleview-tiled-parallel-test PRIVATE src)
+    target_link_libraries(soleview-tiled-parallel-test PRIVATE Qt6::Gui Qt6::Concurrent Qt6::Network)
+    if(LIBPNG_FOUND)
+        target_include_directories(soleview-tiled-parallel-test PRIVATE ${LIBPNG_INCLUDE_DIRS})
+        target_compile_definitions(soleview-tiled-parallel-test PRIVATE ${SOLEVIEW_PNG_DEFS})
+        target_link_libraries(soleview-tiled-parallel-test PRIVATE ${SOLEVIEW_PNG_LIBS})
+    endif()
+    if(LIBJPEG_FOUND)
+        target_link_libraries(soleview-tiled-parallel-test PRIVATE PkgConfig::LIBJPEG)
+        target_compile_definitions(soleview-tiled-parallel-test PRIVATE HAS_LIBJPEG=1)
+    endif()
+    if(LIBTIFF_FOUND)
+        target_link_libraries(soleview-tiled-parallel-test PRIVATE PkgConfig::LIBTIFF)
+        target_compile_definitions(soleview-tiled-parallel-test PRIVATE HAS_LIBTIFF=1)
+    endif()
+    add_test(NAME tiled-parallel.pure COMMAND soleview-tiled-parallel-test)
+    soleview_reset_integrity_label(soleview-tiled-parallel-test)
+
     # Batch 3：瓦片模式 ↔ D3D11 画布。纯几何 + collectVisibleTiles + 真实离屏
     # QRhi::D3D11 像素回读（无 skip）。复用主程序的 qsb，禁止新造着色器。
     if(WIN32)

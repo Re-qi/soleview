@@ -9,6 +9,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QPainter>
+#include <QThread>
 #include <QtGlobal>
 
 #include <algorithm>
@@ -35,6 +36,7 @@ PyramidEngine::~PyramidEngine()
         DecodeService::instance().ledger().subTileBytes(m_accountedBytes);
         m_accountedBytes = 0;
     }
+    closeReadHandles();
     if (m_tif) {
         TIFFClose(m_tif);
         m_tif = nullptr;
@@ -67,6 +69,7 @@ std::shared_ptr<PyramidEngine> PyramidEngine::create(const QString &path, QStrin
 
 bool PyramidEngine::open(const QString &path, QString *error)
 {
+    m_path = path;   // 池化句柄按需打开时用
     m_file = new QFile(path);
     if (!m_file->open(QIODevice::ReadOnly)) {
         *error = QStringLiteral("无法读取文件");
@@ -319,9 +322,10 @@ quint64 PyramidEngine::tileKey(int level, int tx, int ty)
            | quint64(quint32(tx) & 0xFFFFFFu);
 }
 
-QImage PyramidEngine::readTile(int level, int tx, int ty) const
+QImage PyramidEngine::readTileWith(TIFF *tif, quint64 *currentDir, int level, int tx,
+                                   int ty) const
 {
-    if (!m_tif || level < 0 || level >= m_info.levels.size()) {
+    if (!tif || level < 0 || level >= m_info.levels.size()) {
         return {};
     }
     const PyramidLevel &lv = m_info.levels.at(level);
@@ -329,13 +333,11 @@ QImage PyramidEngine::readTile(int level, int tx, int ty) const
         || ty >= (lv.height + lv.tileH - 1) / lv.tileH) {
         return {};
     }
-
-    QMutexLocker lock(&m_ioMutex);
-    if (m_currentDir != lv.dirOffset) {
-        if (!TIFFSetSubDirectory(m_tif, lv.dirOffset)) {
+    if (*currentDir != lv.dirOffset) {
+        if (!TIFFSetSubDirectory(tif, lv.dirOffset)) {
             return {};
         }
-        m_currentDir = lv.dirOffset;
+        *currentDir = lv.dirOffset;
     }
 
     // TIFFReadRGBATile 的 raster 固定是 TileWidth×TileLength 个 32 位像素，
@@ -348,7 +350,7 @@ QImage PyramidEngine::readTile(int level, int tx, int ty) const
     raster.resize(qsizetype(rasterBytes));
     const uint32_t x = uint32_t(tx) * uint32_t(lv.tileW);
     const uint32_t y = uint32_t(ty) * uint32_t(lv.tileH);
-    if (!TIFFReadRGBATile(m_tif, x, y, reinterpret_cast<uint32_t *>(raster.data()))) {
+    if (!TIFFReadRGBATile(tif, x, y, reinterpret_cast<uint32_t *>(raster.data()))) {
         return {};
     }
 
@@ -366,6 +368,96 @@ QImage PyramidEngine::readTile(int level, int tx, int ty) const
                     size_t(w) * 4);
     }
     return image;
+}
+
+QImage PyramidEngine::readTile(int level, int tx, int ty) const
+{
+    if (!m_tif || level < 0 || level >= m_info.levels.size()) {
+        return {};
+    }
+    // 主句柄路径：buildOverview / cachedTile 同步读 / 单测都用这一条。
+    // 多核并发读块走 readTileWith + 池化句柄，不与这里抢同一把锁。
+    QMutexLocker lock(&m_ioMutex);
+    return readTileWith(m_tif, &m_currentDir, level, tx, ty);
+}
+
+int PyramidEngine::maxReadHandles() const
+{
+    // 物理核的一半（IO+解压混合，再多只抢带宽），上限 4，下限 1。
+    const int cores = qMax(1, QThread::idealThreadCount());
+    return qBound(1, cores / 2, 4);
+}
+
+bool PyramidEngine::acquireReadHandle(ReadHandle *out)
+{
+    if (!out) {
+        return false;
+    }
+    *out = ReadHandle{};
+    if (m_path.isEmpty()) {
+        return false;
+    }
+    // 先借池里已打开且空闲的句柄；没有就在上限内新开一把。
+    for (PooledHandle &h : m_readPool) {
+        if (!h.inUse && h.tif) {
+            h.inUse = true;
+            out->tif = h.tif;
+            out->dir = h.dir;
+            out->pooled = true;
+            return true;
+        }
+    }
+    if (int(m_readPool.size()) >= maxReadHandles()) {
+        return false;   // 池已满：调用方回落主句柄（串行但正确）
+    }
+    PooledHandle h;
+    h.file = new QFile(m_path);
+    if (!h.file->open(QIODevice::ReadOnly)) {
+        delete h.file;
+        return false;
+    }
+    h.name = QFile::encodeName(m_path);
+    h.tif = TIFFClientOpen(h.name.constData(), "r", h.file, TiffIo::fileRead,
+                           TiffIo::fileWrite, TiffIo::fileSeek, TiffIo::fileClose,
+                           TiffIo::fileSize, TiffIo::fileMap, TiffIo::fileUnmap);
+    if (!h.tif) {
+        delete h.file;
+        return false;
+    }
+    h.inUse = true;
+    m_readPool.push_back(std::move(h));
+    out->tif = m_readPool.back().tif;
+    out->dir = m_readPool.back().dir;
+    out->pooled = true;
+    return true;
+}
+
+void PyramidEngine::releaseReadHandle(const ReadHandle &h)
+{
+    if (!h.pooled) {
+        return;
+    }
+    // 归还时把目录缓存写回，保留「上次读到哪一层」的状态供下次复用。
+    for (PooledHandle &p : m_readPool) {
+        if (p.tif == h.tif) {
+            p.dir = h.dir;
+            p.inUse = false;
+            return;
+        }
+    }
+}
+
+void PyramidEngine::closeReadHandles()
+{
+    for (PooledHandle &h : m_readPool) {
+        if (h.tif) {
+            TIFFClose(h.tif);
+            h.tif = nullptr;
+        }
+        delete h.file;
+        h.file = nullptr;
+    }
+    m_readPool.clear();
 }
 
 QImage PyramidEngine::buildOverview(int maxDim, int seq) const
@@ -537,40 +629,51 @@ void PyramidEngine::setTileRequestsEnabled(bool enabled)
 
 void PyramidEngine::pumpTileQueue()
 {
-    if (m_reading || m_pending.isEmpty()) {
-        return;
-    }
-    const TileRequest req = m_pending.takeFirst();
-    const quint64 key = tileKey(req.level, req.tx, req.ty);
-    m_queued.remove(key);
-    m_inflight.insert(key);
-    m_reading = true;
+    // 多核并发读块：只要在飞数没到上限且还有排队，就继续派。
+    // 之前 m_reading 是 bool（一次只飞 1 块），视口内多块瓦片被串成一条线。
+    const int maxInflight = qMax(1, maxReadHandles());
+    while (m_reading < maxInflight && !m_pending.isEmpty()) {
+        const TileRequest req = m_pending.takeFirst();
+        const quint64 key = tileKey(req.level, req.tx, req.ty);
+        m_queued.remove(key);
+        m_inflight.insert(key);
+        ++m_reading;
 
-    auto self = shared_from_this();
-    DecodeService::instance().submit(DecodeService::Lane::Heavy,
-        [self, req, key]() {
-            const QImage image = self->readTile(req.level, req.tx, req.ty);
-            QMetaObject::invokeMethod(self.get(),
-                                      [self, req, key, image]() {
-                self->m_reading = false;
-                self->m_inflight.remove(key);
-                if (self->m_tileRequestsStopped) {
-                    return;
+        auto self = shared_from_this();
+        DecodeService::instance().submit(DecodeService::Lane::Heavy,
+            [self, req, key]() {
+                // 每个 worker 独占一把只读句柄（池化）；借不到就回落主句柄路径
+                // （仍正确，只是那一块串行）。绝不跨线程共用同一把 TIFF*。
+                PyramidEngine::ReadHandle h;
+                QImage image;
+                if (self->acquireReadHandle(&h)) {
+                    image = self->readTileWith(h.tif, &h.dir, req.level, req.tx, req.ty);
+                    self->releaseReadHandle(h);
+                } else {
+                    image = self->readTile(req.level, req.tx, req.ty);
                 }
-                const bool stillActive = self->m_activeLevel < 0
-                                         || req.level == self->m_activeLevel;
-                if (image.isNull()) {
-                    if (stillActive) {
-                        emit self->tileFailed(req.level, req.tx, req.ty);
+                QMetaObject::invokeMethod(self.get(),
+                                          [self, req, key, image]() {
+                    --self->m_reading;
+                    self->m_inflight.remove(key);
+                    if (self->m_tileRequestsStopped) {
+                        return;
                     }
-                } else if (stillActive) {
-                    self->insertTile(key, image);
-                    emit self->tileReady(req.level, req.tx, req.ty);
-                }
-                self->pumpTileQueue();
-            },
-                                      Qt::QueuedConnection);
-        });
+                    const bool stillActive = self->m_activeLevel < 0
+                                             || req.level == self->m_activeLevel;
+                    if (image.isNull()) {
+                        if (stillActive) {
+                            emit self->tileFailed(req.level, req.tx, req.ty);
+                        }
+                    } else if (stillActive) {
+                        self->insertTile(key, image);
+                        emit self->tileReady(req.level, req.tx, req.ty);
+                    }
+                    self->pumpTileQueue();
+                },
+                                          Qt::QueuedConnection);
+            });
+    }
 }
 
 qint64 PyramidEngine::trimTileCache(qint64 needBytes)
