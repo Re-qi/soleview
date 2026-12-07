@@ -110,7 +110,6 @@ private:
                              const QVector<QImage> &tiles, bool ok);
     // 空闲（无在飞作业）时立即关掉源文件句柄：Windows 上删图/改名不留占用。
     void closeOnDemandPumpIfIdle();
-    // 源行段 → 该层的一段行带 → 逐块瓦片。GUI 线程不调用，只在 Heavy 线程跑。
     static bool decodeBandTiles(TileRowPump::TiffStripRowPump *pump, int level, int ty,
                                 int txMin, int txMax, int channels, const QSize &sourceSize,
                                 bool useIcc, QVector<QPair<int, int>> *coords,
@@ -134,14 +133,28 @@ private:
     qint64 m_accountedBytes = 0;    // 已记入账本的瓦片字节（delta 基准）
     qint64 m_cacheLimitBytes = 64LL << 20;   // 内存 LRU 上限 64 MiB
 
-    // —— 按需层状态（除 m_onDemandPump 由 m_pumpMutex 保护外，其余仅 GUI 线程访问）——
+    // —— 按需层状态（除 m_pumpMutex 保护的泵池外，其余仅 GUI 线程访问）——
+    // 多 band 并发（用户反馈「拖拽/缩放时按需层单飞阻塞」）：
+    // 之前 m_onDemandRunning 是 bool，一次只跑 1 个 band；现在最多
+    // kMaxOnDemandInflight 个**互不重叠**的 band 并发，各自独占一把只读源句柄
+    //（条带之间在 TIFF 文件里彼此独立，零冲突）。最新视口仍 LIFO 优先，
+    // 去重 / 取消 / MemoryBudgetLedger 记账口径不变。
     QVector<OnDemandBandReq> m_onDemandPending;   // 队头 = 最新视口（LIFO）
-    OnDemandBandReq m_onDemandInflight;           // txMin < 0 = 没有在飞作业
-    bool m_onDemandRunning = false;
+    QVector<OnDemandBandReq> m_onDemandInflight;  // 在飞作业（空 = 没有）
     QMutex m_pumpMutex;
-    std::shared_ptr<TileRowPump::TiffStripRowPump> m_onDemandPump;
+    // 泵池：每个在飞 band 一把独立只读句柄，按 band 键复用；空闲即关，
+    // Windows 上删图/改名不留占用。
+    QHash<quint64, std::shared_ptr<TileRowPump::TiffStripRowPump>> m_onDemandPumps;
     bool m_useIcc = true;
+
+    static quint64 onDemandBandKey(const OnDemandBandReq &req)
+    {
+        return (quint64(quint32(req.level)) << 32) | quint64(quint32(req.ty));
+    }
 
     static constexpr int kConsecutiveBadThreshold = 2;   // 交接单 §4 A10②
     static constexpr int kMaxOnDemandBands = 16;         // 待读条带上限（最旧即弃）
+    // 在飞 band 上限：物理核一半，最多 4，最少 1。按需解码是 IO+解压混合，
+    // 再多只抢带宽与内存预算（每 band 一把句柄 + 一段行带缓冲）。
+    int maxOnDemandInflight() const;
 };

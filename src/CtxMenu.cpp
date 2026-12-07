@@ -563,14 +563,23 @@ QSize CtxMenu::sizeHint() const
 
     // Qt 的菜单尺寸会重复计入不对称的顶部内边距。以实际行布局为准，
     // 在最后一行之后只保留底部内边距和描边。
+    //
+    // #85：高度**绝不能**压到 QMenu::sizeHint() 以下。Qt 的鼠标命中测试
+    // （QMenuPrivate::actionAt 走 d->items 的 rect）是在**自身**尺寸口径下做的：
+    // 窗口高度一旦小于 Qt 自己算出的高度，超出部分的动作行就再也命中不到。
+    // 实测：窗口 530px、quit 行 bottom=525 明明仍在窗口内，但 Qt 从 y=452 起
+    // 全部返回 NULL（close_window / quit 两行失效）；把高度换成 Qt 自己的 593px
+    // 后，同样的真实鼠标点击立刻命中。键盘回车走 setActiveAction 不经过命中
+    // 测试，所以此前只有「鼠标点最后两行」无反应——正是用户报的现象。
+    // 宽度照旧自定义（宽不影响命中），高度取两者较大值。
     int rowsBottom = 0;
     for (QAction *action : acts) {
         const QRect row = actionGeometry(action);
         if (row.isValid())
             rowsBottom = qMax(rowsBottom, row.bottom() + 1);
     }
-    if (rowsBottom > 0)
-        sh.setHeight(rowsBottom + 5);
+    const int qtHeight = QMenu::sizeHint().height();
+    sh.setHeight(rowsBottom > 0 ? qMax(rowsBottom + 5, qtHeight) : qtHeight);
     return sh;
 }
 

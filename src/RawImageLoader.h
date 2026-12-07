@@ -44,3 +44,18 @@ QImage normalizeRawThumbnailColorSpace(const QImage &img);
 //                    XTrans/Foveon/DNG 阵列）且传感器全尺寸严格大于预览 1.5×。
 // 普通 TIFF / 多页 TIFF / 平铺 TIFF / 巨幅 TIFF 一律 false，且绝不进 loadRawImage。
 bool isTiffContainerRawPreview(const QString &path, const QSize &decodedSize);
+
+// 机身有效画幅（LibRaw raw_inset_crops[0]）→ params.cropbox 的换算与守卫。
+// 纯函数（不依赖 libraw 头文件），供单元测试直接覆盖坐标换算与边界保护。
+//
+// 坐标系（60+ 个真实 RAW 样本实测）：
+//   * raw_inset_crops[0] 是**传感器原始坐标**（含 left_margin / top_margin）；
+//   * params.cropbox 是 (x, y, w, h)，x/y 为**去边距后的活动区相对坐标**
+//     （= cleft - left_margin），[2]/[3] 是宽高而非 x2/y2；
+//   * cropbox 在旋转之前生效，sizes.flip 由 libraw 处理，无需按 flip 换算。
+// 守卫：inset 合法（宽高 > 0）、完整落在传感器区与有效活动区内、且确实小于活动区
+// 才裁切；全幅 crop 与非法值一律不裁（严防误裁正常相机 RAW）。
+// 返回 true 时 cropbox[4] 可直接写入 raw.imgdata.params.cropbox。
+bool computeRawInsetCropbox(int rawWidth, int rawHeight, int leftMargin, int topMargin,
+                            int activeWidth, int activeHeight, int cleft, int ctop,
+                            int cwidth, int cheight, unsigned cropbox[4]);

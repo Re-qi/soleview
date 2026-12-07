@@ -31,6 +31,7 @@
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <vector>
 
 #include "DecodeLimits.h"
 #include "ITileSource.h"
@@ -87,6 +88,20 @@ private:
     // K5：m_cache.bytes() 是唯一权威，变更后用 delta 回填账本桶。
     void syncLedgerBytes();
 
+    // 用**指定句柄**读一块（不碰 m_ioMutex / m_currentDir）。多核并发读块共用。
+    QImage readTileWith(TIFF *tif, quint64 *currentDir, int level, int tx, int ty) const;
+    // 池化只读句柄：从池里借一把（没有就新开，池满则返回空并回落主句柄路径）。
+    // 返回的句柄归调用方独占，用完必须调 releaseReadHandle() 归还。
+    struct ReadHandle
+    {
+        TIFF *tif = nullptr;
+        quint64 dir = ~quint64(0);
+        bool pooled = false;
+    };
+    bool acquireReadHandle(ReadHandle *out);
+    void releaseReadHandle(const ReadHandle &h);
+    void closeReadHandles();
+
     static quint64 tileKey(int level, int tx, int ty);
 
     struct TileRequest {
@@ -103,13 +118,32 @@ private:
     mutable quint64 m_currentDir = 0;
     bool m_sampleOk = false;
 
+    // —— 只读句柄池（多核并发读块）——
+    // 之前只有一把 m_tif + m_ioMutex，视口内多块瓦片的异步请求被串成一条线。
+    // 现在每个并发 worker 独占一把**独立**只读 TIFF*（各自 QFile 回调 + 各自的
+    // 当前目录缓存），彼此零共享，libtiff 不跨线程共用任何状态。
+    // 池本身只在 GUI 线程借还（acquire/release），句柄只被借出的那个 worker 用。
+    struct PooledHandle
+    {
+        QFile *file = nullptr;
+        QByteArray name;
+        TIFF *tif = nullptr;
+        quint64 dir = ~quint64(0);
+        bool inUse = false;
+    };
+    std::vector<PooledHandle> m_readPool;
+    QString m_path;   // 池内句柄按需打开时用
+    // 并发上限：不超过物理核的一半，且最多 4 把——瓦片请求是 IO+解压混合，
+    // 再多只会抢带宽与内存预算（每把句柄都要独立的瓦片 raster 缓冲）。
+    int maxReadHandles() const;
+
     // 瓦片缓存只在 GUI 线程访问（cachedTile / insertTile）。
     PyramidTileCache m_cache;
     qint64 m_accountedBytes = 0;   // 已记入账本的瓦片字节
-    QSet<quint64> m_inflight;      // 实际正在读的块（每引擎最多 1 个）
+    QSet<quint64> m_inflight;      // 实际正在读的块
     QList<TileRequest> m_pending;  // 待读栈：最新视口先读，满时丢最旧
     QSet<quint64> m_queued;        // 待读去重
-    bool m_reading = false;
+    int m_reading = 0;             // 当前在飞读块数（多核并发）
     bool m_tileRequestsStopped = false;
     int m_activeLevel = -1;
 };

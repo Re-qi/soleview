@@ -769,6 +769,38 @@ if(BUILD_TESTING)
     add_test(NAME tiffstriptile.pure COMMAND soleview-tiffstriptile-test)
     soleview_reset_integrity_label(soleview-tiffstriptile-test)
 
+    # 多核并发读块的线程安全与像素一致性：PyramidEngine 只读句柄池并发读块
+    # 必须与单线程逐字节一致、越界块仍返回空图；TiffStripRowPump 阈值放宽后
+    # MT 与单线程解码逐字节等价。TIFF 夹具写在 QTemporaryDir，测完即删。
+    add_executable(soleview-tiled-parallel-test
+        tests/unit/tiled_parallel_test.cpp
+        src/ITileSource.h
+        src/PyramidEngine.cpp
+        src/PyramidEngine.h
+        src/TiffClientIo.cpp
+        src/TileRowPump.cpp
+        src/RegionProvider.cpp
+        src/MemoryBudgetLedger.cpp
+        src/DecodeService.cpp
+        src/ToneMap.cpp)
+    target_include_directories(soleview-tiled-parallel-test PRIVATE src)
+    target_link_libraries(soleview-tiled-parallel-test PRIVATE Qt6::Gui Qt6::Concurrent Qt6::Network)
+    if(LIBPNG_FOUND)
+        target_include_directories(soleview-tiled-parallel-test PRIVATE ${LIBPNG_INCLUDE_DIRS})
+        target_compile_definitions(soleview-tiled-parallel-test PRIVATE ${SOLEVIEW_PNG_DEFS})
+        target_link_libraries(soleview-tiled-parallel-test PRIVATE ${SOLEVIEW_PNG_LIBS})
+    endif()
+    if(LIBJPEG_FOUND)
+        target_link_libraries(soleview-tiled-parallel-test PRIVATE PkgConfig::LIBJPEG)
+        target_compile_definitions(soleview-tiled-parallel-test PRIVATE HAS_LIBJPEG=1)
+    endif()
+    if(LIBTIFF_FOUND)
+        target_link_libraries(soleview-tiled-parallel-test PRIVATE PkgConfig::LIBTIFF)
+        target_compile_definitions(soleview-tiled-parallel-test PRIVATE HAS_LIBTIFF=1)
+    endif()
+    add_test(NAME tiled-parallel.pure COMMAND soleview-tiled-parallel-test)
+    soleview_reset_integrity_label(soleview-tiled-parallel-test)
+
     # Batch 3：瓦片模式 ↔ D3D11 画布。纯几何 + collectVisibleTiles + 真实离屏
     # QRhi::D3D11 像素回读（无 skip）。复用主程序的 qsb，禁止新造着色器。
     if(WIN32)
@@ -968,6 +1000,32 @@ if(BUILD_TESTING)
     target_link_libraries(soleview-ctxmenu-quick-test PRIVATE Qt6::Gui)
     add_test(NAME ctxmenu-quick.pure COMMAND soleview-ctxmenu-quick-test)
     soleview_reset_integrity_label(soleview-ctxmenu-quick-test)
+
+    # #85 回归：右键菜单**真实鼠标点击**（QMouseEvent press+release 走 CtxMenu 的
+    # mousePressEvent/mouseReleaseEvent 全链路）必须能触发每一行，重点是底部
+    # 「关闭窗口」「退出」两行。键盘回车走 setActiveAction 绕过 Qt 命中测试，
+    # 因此旧用例测不出本缺陷；这里用真实鼠标事件把命中测试本身钉住。
+    add_executable(soleview-ctxmenu-mouse-click-test
+        tests/unit/ctxmenu_mouse_click_test.cpp
+        src/CtxMenu.cpp
+        src/MenuIcons.cpp
+        src/AppIcon.cpp)
+    target_include_directories(soleview-ctxmenu-mouse-click-test PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR}/shared)
+    # UiStyle::polishMenu 走 DwmSetWindowAttribute（磨砂材质），必须链 dwmapi。
+    target_link_libraries(soleview-ctxmenu-mouse-click-test PRIVATE Qt6::Widgets Qt6::Svg Qt6::Gui dwmapi)
+    add_test(NAME ctxmenu-mouse-click.pure COMMAND soleview-ctxmenu-mouse-click-test)
+    soleview_reset_integrity_label(soleview-ctxmenu-mouse-click-test)
+
+    # 机身有效画幅（LibRaw raw_inset_crops[0]）→ params.cropbox 换算与守卫。
+    # 纯函数单测，不依赖 libraw：覆盖 Sony ARW 真实样本、Canon 带 margin 样本、
+    # flip=5/6 样本、边界保护、非法 inset 与全幅 crop 不误裁。
+    add_executable(soleview-raw-inset-crop-test
+        tests/unit/raw_inset_crop_test.cpp
+        src/RawImageLoader.cpp)
+    target_include_directories(soleview-raw-inset-crop-test PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR}/shared)
+    target_link_libraries(soleview-raw-inset-crop-test PRIVATE Qt6::Gui)
+    add_test(NAME raw-inset-crop.pure COMMAND soleview-raw-inset-crop-test)
+    soleview_reset_integrity_label(soleview-raw-inset-crop-test)
 
     add_executable(soleview-rotate-save-migration-test tests/unit/rotate_save_migration_test.cpp src/Config.cpp src/DockLayout.cpp)
     target_include_directories(soleview-rotate-save-migration-test PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR}/shared)

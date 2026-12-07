@@ -4294,10 +4294,18 @@ QMenu *MainWindow::buildContextMenu()
             actAbout->setProperty(CtxMenu::kIdProp, QLatin1String("about"));
         }
         if (vis("close_window")) {
-            cmdId(menu, "close_window", QStringLiteral("F4"), [this]() { close(); });
+            cmdId(menu, "close_window", QStringLiteral("F4"), [this]() {
+                // #85：不能在 menu->exec() 的嵌套事件循环里同步 close()——菜单尚未
+                // 退出时关主窗口，QMenu 的收尾（deleteLater / 焦点归还）会和窗口
+                // 销毁抢顺序。推迟到事件循环下一拍，等 exec() 自然返回再关。
+                QTimer::singleShot(0, this, &QWidget::close);
+            });
         }
         if (vis("quit")) {
-            cmdId(menu, "quit", QStringLiteral("X"), [this]() { close(); });
+            cmdId(menu, "quit", QStringLiteral("X"), [this]() {
+                // 同上：退出与「关闭窗口」同走 close()（由 closeEvent 询问未保存草稿）。
+                QTimer::singleShot(0, this, &QWidget::close);
+            });
         }
     }
 
@@ -9859,6 +9867,67 @@ void MainWindow::runSmokeCommand(const QString &cmd)
                 QApplication::postEvent(menu, new QKeyEvent(
                     QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier));
             });
+        });
+    }
+    // ctxmenuclick:<id> —— #85 回归探针：用**真实鼠标事件**（QMouseEvent press +
+    // release，走 CtxMenu 的 mousePressEvent / mouseReleaseEvent 全链路）点击
+    // id 对应的正文行，把「鼠标点击到底有没有生效」落成可断言的事实。
+    // 与 ctxmenuenter 的区别：后者走 setActiveAction + 回车，**绕过** Qt 的鼠标
+    // 命中测试，因此此前一直测不出 #85。键盘路径正常而鼠标路径失效正是本单根因。
+    // 报告必须在关闭生效**之前**同步落盘（窗口一关进程就退，延后写会丢证据）：
+    // 先发 press/release，再 processEvents 让排队的 close() 真正执行，然后立刻写
+    // Temp/ctxclick-report.txt（closed=1 即主窗口确实关了）。
+    else if (c.startsWith(QLatin1String("ctxmenuclick:"))) {
+        const QString id = c.mid(13);
+        auto *menu = qobject_cast<CtxMenu *>(buildContextMenu());
+        menu->popup(mapToGlobal(QPoint(width() / 2 - 120, height() / 3)));
+        QTimer::singleShot(300, menu, [this, menu, id]() {
+            std::function<QAction *(QMenu *)> findById = [&](QMenu *m) -> QAction * {
+                const QList<QAction *> acts = m->actions();
+                for (QAction *a : acts) {
+                    if (a->property(CtxMenu::kIdProp).toString() == id) {
+                        return a;
+                    }
+                    if (QMenu *sub = a->menu()) {
+                        if (QAction *hit = findById(sub)) {
+                            return hit;
+                        }
+                    }
+                }
+                return nullptr;
+            };
+            QAction *target = findById(menu);
+            const QRect row = target ? menu->actionGeometry(target) : QRect();
+            const QPoint c = row.center();
+            const int menuH = menu->height();
+            const bool inMenu = target && row.isValid() && row.bottom() + 1 <= menuH;
+            // 真实鼠标按下 + 释放（与用户左键点击同一条事件链路）
+            QMouseEvent press(QEvent::MouseButtonPress, c, menu->mapToGlobal(c),
+                              Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(menu, &press);
+            const bool activeAfterPress = (menu->activeAction() == target);
+            QMouseEvent release(QEvent::MouseButtonRelease, c, menu->mapToGlobal(c),
+                                Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(menu, &release);
+            // 让排队的 close()（singleShot(0)）与菜单收尾真正跑完，再同步落盘。
+            for (int i = 0; i < 20 && isVisible(); ++i) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            }
+            const bool closed = !isVisible();
+            if (QFile f(QStringLiteral("Temp/ctxclick-report.txt"));
+                f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+                QTextStream ts(&f);
+                ts.setEncoding(QStringConverter::Utf8);
+                ts << "id=" << id
+                   << " found=" << (row.isValid() ? 1 : 0)
+                   << " rowgeom=" << row.x() << ',' << row.y() << ','
+                   << row.width() << ',' << row.height()
+                   << " menuh=" << menuH
+                   << " inmenu=" << (inMenu ? 1 : 0)
+                   << " activeafterpress=" << (activeAfterPress ? 1 : 0)
+                   << " closed=" << (closed ? 1 : 0)
+                   << '\n';
+            }
         });
     }
     // opendialog:<file> —— 「文件 → 打开」链路的验收探针。
