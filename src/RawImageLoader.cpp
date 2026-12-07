@@ -144,6 +144,10 @@ int rawProgressCallback(void *data, enum LibRaw_progress, int, int)
     return (fn && *fn && (*fn)()) ? 1 : 0;
 }
 
+} // namespace
+
+namespace {
+
 // 读 TIFF 头里 IFD0 的 Orientation(0x0112) 原始值，容忍非标值（如 Kodak DCS 的 9）。
 // RAW 绝大多数是 TIFF 容器（NEF/CR2/DNG/ARW/DCS），文件头即 TIFF 块；不是 TIFF 或
 // 读不到就返回 0（未知）。返回 1..8 为 EXIF 标准方向，9 为 Kodak DCS 非标值。
@@ -351,6 +355,25 @@ QImage loadRawImage(const QString &path, QString *errorOut, bool toneMapSdr,
         }
         return QImage();
     }
+    // 机身有效画幅（DefaultCrop）裁切：Sony A7 IV 等 Lossless ARW 按 512×512 分块
+    // 存储，传感器区 7168×5120 里只有 7008×4672 是真实成像区，其余是黑边
+    // （实测右侧 127px、底边 431px 纯黑）。不裁就会在右侧/底边露出大黑边。
+    // 必须在 unpack/dcraw_process 之前设 cropbox（raw2image 阶段生效）。
+    {
+        const libraw_image_sizes_t &sz = raw.imgdata.sizes;
+        const libraw_raw_inset_crop_t &inset = sz.raw_inset_crops[0];
+        unsigned cb[4] = {0, 0, 0, 0};
+        if (computeRawInsetCropbox(int(sz.raw_width), int(sz.raw_height),
+                                   int(sz.left_margin), int(sz.top_margin),
+                                   int(sz.width), int(sz.height), int(inset.cleft),
+                                   int(inset.ctop), int(inset.cwidth),
+                                   int(inset.cheight), cb)) {
+            raw.imgdata.params.cropbox[0] = cb[0];
+            raw.imgdata.params.cropbox[1] = cb[1];
+            raw.imgdata.params.cropbox[2] = cb[2];
+            raw.imgdata.params.cropbox[3] = cb[3];
+        }
+    }
     if (raw.unpack() != LIBRAW_SUCCESS) {
         if (errorOut && !(isCancelled && isCancelled())) {
             *errorOut = QCoreApplication::translate("RawImageLoader", "libraw 解包失败");
@@ -476,6 +499,49 @@ QImage loadRawImage(const QString &, QString *errorOut, bool,
     return QImage();
 }
 #endif
+
+// 机身有效画幅 → params.cropbox 的换算与守卫（纯函数，无 libraw 依赖）。
+// 放在 #ifdef 之外：单测在未启用 libraw 的构建里也必须能直接覆盖坐标换算。
+// 与 HAS_LIBRAW 分支内的 decideRawInsetCrop 保持同一套口径。
+bool computeRawInsetCropbox(int rawWidth, int rawHeight, int leftMargin, int topMargin,
+                            int activeWidth, int activeHeight, int cleft, int ctop,
+                            int cwidth, int cheight, unsigned cropbox[4])
+{
+    const auto reject = [&]() {
+        if (cropbox) {
+            cropbox[0] = cropbox[1] = cropbox[2] = cropbox[3] = 0;
+        }
+        return false;
+    };
+    // 1. inset 本身必须合法。
+    if (cwidth <= 0 || cheight <= 0 || rawWidth <= 0 || rawHeight <= 0
+        || activeWidth <= 0 || activeHeight <= 0
+        || leftMargin < 0 || topMargin < 0) {
+        return reject();
+    }
+    // 2. inset 必须完整落在传感器原始区内（raw 坐标系，含 margin）。
+    if (cleft < 0 || ctop < 0
+        || cleft + cwidth > rawWidth || ctop + cheight > rawHeight) {
+        return reject();
+    }
+    // 3. inset 必须落在**有效活动区**内（活动区 = raw 去掉 margin）。
+    if (cleft < leftMargin || ctop < topMargin
+        || cleft + cwidth > leftMargin + activeWidth
+        || ctop + cheight > topMargin + activeHeight) {
+        return reject();
+    }
+    // 4. 只有确实小于活动区才裁；全幅 crop 一律不动（严防误裁正常相机 RAW）。
+    if (cwidth >= activeWidth && cheight >= activeHeight) {
+        return reject();
+    }
+    if (cropbox) {
+        cropbox[0] = static_cast<unsigned>(cleft - leftMargin);
+        cropbox[1] = static_cast<unsigned>(ctop - topMargin);
+        cropbox[2] = static_cast<unsigned>(cwidth);
+        cropbox[3] = static_cast<unsigned>(cheight);
+    }
+    return true;
+}
 
 const QStringList &rawFileExtensions()
 {

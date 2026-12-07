@@ -984,6 +984,17 @@ if(BUILD_TESTING)
     add_test(NAME ctxmenu-mouse-click.pure COMMAND soleview-ctxmenu-mouse-click-test)
     soleview_reset_integrity_label(soleview-ctxmenu-mouse-click-test)
 
+    # 机身有效画幅（LibRaw raw_inset_crops[0]）→ params.cropbox 换算与守卫。
+    # 纯函数单测，不依赖 libraw：覆盖 Sony ARW 真实样本、Canon 带 margin 样本、
+    # flip=5/6 样本、边界保护、非法 inset 与全幅 crop 不误裁。
+    add_executable(soleview-raw-inset-crop-test
+        tests/unit/raw_inset_crop_test.cpp
+        src/RawImageLoader.cpp)
+    target_include_directories(soleview-raw-inset-crop-test PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR}/shared)
+    target_link_libraries(soleview-raw-inset-crop-test PRIVATE Qt6::Gui)
+    add_test(NAME raw-inset-crop.pure COMMAND soleview-raw-inset-crop-test)
+    soleview_reset_integrity_label(soleview-raw-inset-crop-test)
+
     add_executable(soleview-rotate-save-migration-test tests/unit/rotate_save_migration_test.cpp src/Config.cpp src/DockLayout.cpp)
     target_include_directories(soleview-rotate-save-migration-test PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR}/shared)
     target_link_libraries(soleview-rotate-save-migration-test PRIVATE Qt6::Gui)
