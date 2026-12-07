@@ -1,0 +1,7 @@
+<RCC>
+    <!-- 实况组件只内嵌应用图标：窗口图标 / 任务栏兜底用 :/soleview.ico。
+         与 pano.qrc 同口径，不并入主程序的 ui.qrc，避免白白撑大可选组件包。 -->
+    <qresource prefix="/">
+        <file>soleview.ico</file>
+    </qresource>
+</RCC>

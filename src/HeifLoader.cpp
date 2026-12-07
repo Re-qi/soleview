@@ -237,41 +237,28 @@ QImage toneMapRgb16LeToRgb888(const uint8_t *data, size_t stride, int w, int h)
 
 } // namespace
 
-QImage loadHeifImage(const QString &path, QString *errorOut, bool toneMapSdr,
-                     LoadErrorCategory *categoryOut)
+namespace {
+
+// libheif 上下文解码主流程：ctx 的所有权交给本函数，成功失败都负责释放。
+// sequenceFallbackPath 为空时不做「纯序列容器退第一帧」（内存来源没有文件路径）。
+QImage decodeHeifContext(heif_context *ctx, const QString &sequenceFallbackPath,
+                         QString *errorOut, bool toneMapSdr,
+                         LoadErrorCategory *categoryOut)
 {
-    if (categoryOut) *categoryOut = LoadErrorCategory::None;
-    // libheif 1.23（MSYS2 构建）按 UTF-8 解释 char* 路径：toLocal8Bit（GBK）
-    // 在中文目录下必然打不开文件（实测 .heic 同样受害）。统一转 UTF-8。
-    const QByteArray local = QFileInfo(path).absoluteFilePath().toUtf8();
-
-    heif_context *ctx = heif_context_alloc();
-    if (!ctx) {
-        if (errorOut) *errorOut = QCoreApplication::translate("HeifLoader", "libheif 上下文分配失败");
-        return QImage();
-    }
-
-    heif_error err = heif_context_read_from_file(ctx, local.constData(), nullptr);
-    if (err.code != heif_error_Ok) {
-        if (errorOut) *errorOut = QCoreApplication::translate("HeifLoader", "libheif 读取失败：%1").arg(QString::fromUtf8(err.message));
-        if (categoryOut) *categoryOut = LoadErrorCategory::Corrupt;
-        heif_context_free(ctx);
-        return QImage();
-    }
-
     heif_image_handle *handle = nullptr;
-    err = heif_context_get_primary_image_handle(ctx, &handle);
+    heif_error err = heif_context_get_primary_image_handle(ctx, &handle);
     if (err.code != heif_error_Ok || !handle) {
         if (handle) {
             heif_image_handle_release(handle);
             handle = nullptr;
         }
         // 纯图像序列容器（部分 .avifs / .heics 无主项 pitm，只有序列轨道）：回退取第一帧视觉轨道。
-        if (heif_context_has_sequence(ctx)) {
+        if (heif_context_has_sequence(ctx) && !sequenceFallbackPath.isEmpty()) {
             QVector<QImage> seqFrames;
             QVector<int> seqDelays;
             heif_context_free(ctx);
-            if (loadHeifAnimationFrames(path, seqFrames, seqDelays, errorOut) && !seqFrames.isEmpty()) {
+            if (loadHeifAnimationFrames(sequenceFallbackPath, seqFrames, seqDelays, errorOut)
+                && !seqFrames.isEmpty()) {
                 return seqFrames.first();
             }
             if (categoryOut) *categoryOut = LoadErrorCategory::Corrupt;
@@ -412,6 +399,58 @@ QImage loadHeifImage(const QString &path, QString *errorOut, bool toneMapSdr,
     return out;
 }
 
+} // namespace
+
+QImage loadHeifImage(const QString &path, QString *errorOut, bool toneMapSdr,
+                     LoadErrorCategory *categoryOut)
+{
+    if (categoryOut) *categoryOut = LoadErrorCategory::None;
+    // libheif 1.23（MSYS2 构建）按 UTF-8 解释 char* 路径：toLocal8Bit（GBK）
+    // 在中文目录下必然打不开文件（实测 .heic 同样受害）。统一转 UTF-8。
+    const QByteArray local = QFileInfo(path).absoluteFilePath().toUtf8();
+
+    heif_context *ctx = heif_context_alloc();
+    if (!ctx) {
+        if (errorOut) *errorOut = QCoreApplication::translate("HeifLoader", "libheif 上下文分配失败");
+        return QImage();
+    }
+
+    const heif_error err = heif_context_read_from_file(ctx, local.constData(), nullptr);
+    if (err.code != heif_error_Ok) {
+        if (errorOut) *errorOut = QCoreApplication::translate("HeifLoader", "libheif 读取失败：%1").arg(QString::fromUtf8(err.message));
+        if (categoryOut) *categoryOut = LoadErrorCategory::Corrupt;
+        heif_context_free(ctx);
+        return QImage();
+    }
+    return decodeHeifContext(ctx, path, errorOut, toneMapSdr, categoryOut);
+}
+
+QImage loadHeifImageFromData(const QByteArray &bytes, QString *errorOut, bool toneMapSdr,
+                             LoadErrorCategory *categoryOut)
+{
+    if (categoryOut) *categoryOut = LoadErrorCategory::None;
+    if (bytes.isEmpty()) {
+        if (errorOut) *errorOut = QCoreApplication::translate("HeifLoader", "HEIC/AVIF 数据为空");
+        if (categoryOut) *categoryOut = LoadErrorCategory::Corrupt;
+        return QImage();
+    }
+    heif_context *ctx = heif_context_alloc();
+    if (!ctx) {
+        if (errorOut) *errorOut = QCoreApplication::translate("HeifLoader", "libheif 上下文分配失败");
+        return QImage();
+    }
+    // without_copy：数据只在本次调用期间由调用方持有，与 ctx 生命周期严格对齐。
+    const heif_error err = heif_context_read_from_memory_without_copy(
+        ctx, bytes.constData(), size_t(bytes.size()), nullptr);
+    if (err.code != heif_error_Ok) {
+        if (errorOut) *errorOut = QCoreApplication::translate("HeifLoader", "libheif 读取失败：%1").arg(QString::fromUtf8(err.message));
+        if (categoryOut) *categoryOut = LoadErrorCategory::Corrupt;
+        heif_context_free(ctx);
+        return QImage();
+    }
+    return decodeHeifContext(ctx, QString(), errorOut, toneMapSdr, categoryOut);
+}
+
 bool hasHeifAnimation(const QString &path)
 {
     const QByteArray local = QFileInfo(path).absoluteFilePath().toUtf8();
@@ -523,6 +562,14 @@ bool loadHeifAnimationFrames(const QString &path, QVector<QImage> &frames,
 }
 #else
 QImage loadHeifImage(const QString &, QString *errorOut, bool, LoadErrorCategory *categoryOut)
+{
+    if (errorOut) *errorOut = QCoreApplication::translate("HeifLoader", "当前构建未启用 libheif，无法解码 HEIC/AVIF");
+    if (categoryOut) *categoryOut = LoadErrorCategory::Unsupported;
+    return QImage();
+}
+
+QImage loadHeifImageFromData(const QByteArray &, QString *errorOut, bool,
+                             LoadErrorCategory *categoryOut)
 {
     if (errorOut) *errorOut = QCoreApplication::translate("HeifLoader", "当前构建未启用 libheif，无法解码 HEIC/AVIF");
     if (categoryOut) *categoryOut = LoadErrorCategory::Unsupported;

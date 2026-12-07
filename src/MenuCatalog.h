@@ -102,6 +102,11 @@ inline const Node kNodes[] = {
     // 右键菜单」独立关闭。目录父级挂在「浏览与显示」分组下：parent_view 的其余
     // 子项都是 Leaf（不可配置），若挂在它下面按开关层级规则不会得到独立开关。
     {"view_pano",      "view",         Single, true,  "group_browse"},
+    // 实况照片（B1 / Issue #12）：两个条件项，只在「当前图确实命中实况视频」时
+    // 出现在右键「浏览方式」里（其余时机整项省略，不占可见菜单空间）。
+    // 与 view_pano 同层级：设置页可以关掉这两个开关，关掉后即便命中也不显示。
+    {"view_live_play",  "play",        Single, true,  "group_browse"},
+    {"view_live_export","save-edit",   Single, true,  "group_browse"},
     // —— 图像处理（外层分组，总开关；默认四个子项全关，整组不出现父入口）——
     {"group_image",    "imageproc",    Group,  true,  "group_task"},
     {"parent_interp",  "interp",       Parent, false, "group_image"},
@@ -287,6 +292,8 @@ inline const char *labelSource(const QString &id)
     if (id == QLatin1String("parent_sort"))       return QT_TRANSLATE_NOOP("AppMenu", "排序方式");
     if (id == QLatin1String("parent_view"))       return QT_TRANSLATE_NOOP("AppMenu", "浏览方式");
     if (id == QLatin1String("view_pano"))         return QT_TRANSLATE_NOOP("AppMenu", "以 360° 查看");
+    if (id == QLatin1String("view_live_play"))    return QT_TRANSLATE_NOOP("AppMenu", "播放实况 / 逐帧选存");
+    if (id == QLatin1String("view_live_export"))  return QT_TRANSLATE_NOOP("AppMenu", "导出动态视频…");
     if (id == QLatin1String("parent_zoom"))       return QT_TRANSLATE_NOOP("AppMenu", "缩放工具");
     if (id == QLatin1String("group_image"))       return QT_TRANSLATE_NOOP("AppMenu", "图像处理");
     if (id == QLatin1String("parent_interp"))     return QT_TRANSLATE_NOOP("AppMenu", "插值算法");

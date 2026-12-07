@@ -23,6 +23,7 @@
 #include "PsdLoader.h"
 #include "DirectoryLoader.h"
 #include "PanoMetadata.h"
+#include "LivePhotoMetadata.h"
 #include "ImagePerf.h"
 
 class QFileDialog;
@@ -30,6 +31,7 @@ class PhotoFolderPanel;
 
 class ImageCanvas;
 class PanoChip;
+class LivePhotoChip;
 class ImageCache;
 class PyramidEngine;
 class ITileSource;
@@ -508,6 +510,14 @@ private:
     // 全景入口唯一落点：组件已装 → 显式启动独立进程；未装 → 定位到「设置 → 扩展」
     // 的组件行；启动失败保留原图与缩放，只给可操作的 toast。
     void onOpenPano();
+    // —— 实况照片（B1 / Issue #12）——
+    // 与全景探测同一口径：切图即异步探一次（纯字节扫，无解码），m_liveGen 代次
+    // 令牌保证快速翻图时旧结果不会落到新图上；只有命中才显示「实况播放」入口。
+    void updateLiveProbe(const QString &path);
+    // 实况入口统一落点：组件已装 → 拉起 soleview-live；未装 → 定位「设置 → 扩展」。
+    void onOpenLive();
+    // 「导出动态视频…」：主程序里直接做字节拷贝，不装组件也能无损导出。
+    void onExportLiveVideo();
     void setTopChromeVisible(bool visible, bool animate = true);
     void setDockVisible(bool visible, bool animate = true);
     // 工具栏实际可见状态（Visible/Showing 算可见）；浮层位置联动只认这两个相位。
@@ -746,6 +756,12 @@ private:
     Pano::Info m_pano;              // 当前图识别结果（默认 NotFound）
     QString m_panoPath;             // m_pano 对应的路径
     quint64 m_panoGen = 0;          // 识别代次：换图即自增，旧回调据此丢弃
+    // 实况照片入口与探测结果（与全景同一套代次防竞态口径）。
+    LivePhotoChip *m_liveChip = nullptr;
+    LivePhoto::Info m_live;
+    QString m_livePath;
+    quint64 m_liveGen = 0;
+    bool m_liveExportBusy = false;  // 导出进行中：重复点击直接忽略
     QWidget *m_sidePrev = nullptr;
     QWidget *m_sideNext = nullptr;
 

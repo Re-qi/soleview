@@ -162,6 +162,15 @@ add_executable(soleview WIN32
     src/HeifLoader.h
     src/ExtraImageLoader.cpp
     src/ExtraImageLoader.h
+    # 实况照片（B1 / Issue #12）：字节级探测与抽取在主程序内（零多媒体依赖，
+    # .livp 静图直接走上面的静图解码链路）；视频播放与逐帧选存在独立进程
+    # soleview-live（见下方 target），主包不引入任何视频解码器 DLL。
+    src/LivePhotoMetadata.cpp
+    src/LivePhotoMetadata.h
+    src/LivePhotoExtension.cpp
+    src/LivePhotoExtension.h
+    src/LivePhotoChip.cpp
+    src/LivePhotoChip.h
     # HDR/EXR 线性场景光 → SDR 预览（需求池 I3-2）：解码与曲线独立成文件，
     # 全景组件 soleview-pano 也编译这两个，保证平面与球面同一次色调映射。
     src/HdrPreview.cpp
@@ -511,6 +520,49 @@ if(WIN32)
     )
 endif()
 soleview_reset_integrity_label(soleview-pano)
+
+# ===========================================================================
+# 实况照片组件 soleview-live（B1 / Issue #12）
+# ---------------------------------------------------------------------------
+# 可选组件，与 soleview-pano 同一范式：独立进程、独立包、不进主包 STAGE。
+# 主程序只做纯字节探测 / 抽取 / .livp 静图；视频解码放在这里，用 Windows 自带
+# Media Foundation（mfplat/mfreadwrite/mfuuid，系统导入库，零新增 DLL），打不开
+# 时退回 PATH 里的 ffmpeg.exe 逐帧兜底。
+# ===========================================================================
+add_executable(soleview-live WIN32
+    src/live/main.cpp
+    src/live/LiveWindow.cpp
+    src/live/LiveWindow.h
+    src/live/LiveVideoDecoder.cpp
+    src/live/LiveVideoDecoder.h
+    # 探测与抽取与主程序共用同一份实现：组件也用它复核来源、无损导出。
+    src/LivePhotoMetadata.cpp
+    src/LivePhotoMetadata.h
+    src/ZipArchive.cpp
+    src/IArchive.h
+    src/ArchiveStore.h
+)
+target_include_directories(soleview-live PRIVATE src third_party/psd_sdk)
+target_compile_definitions(soleview-live PRIVATE
+    SOLEVIEW_LIVE_VERSION="${PROJECT_VERSION}")
+target_link_libraries(soleview-live PRIVATE Qt6::Widgets Psd)
+if(WIN32)
+    # Media Foundation 是系统组件：导入库随 MinGW 工具链提供，运行时不需要
+    # 附带任何解码 DLL（HEVC 是否可解取决于用户系统已装的视频扩展）。
+    target_link_libraries(soleview-live PRIVATE mfplat mfreadwrite mfuuid ole32)
+endif()
+set_target_properties(soleview-live PROPERTIES
+    OUTPUT_NAME "soleview-live"
+    WIN32_EXECUTABLE TRUE
+)
+if(WIN32)
+    target_sources(soleview-live PRIVATE resources/live.rc resources/live.qrc)
+    set_source_files_properties(resources/live.rc PROPERTIES
+        COMPILE_OPTIONS "--include-dir=${CMAKE_CURRENT_SOURCE_DIR}/resources;--include-dir=${CMAKE_CURRENT_BINARY_DIR}"
+        OBJECT_DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/qv_version.h"
+    )
+endif()
+soleview_reset_integrity_label(soleview-live)
 
 # ===========================================================================
 # 显隐回归（CTest）：弹出菜单与上下悬浮铬件的隔离
@@ -934,6 +986,8 @@ if(BUILD_TESTING)
         src/RawImageLoader.cpp
         src/HeifLoader.cpp
         src/ExtraImageLoader.cpp
+        src/LivePhotoMetadata.cpp
+        src/LivePhotoMetadata.h
         src/HdrPreview.cpp
         src/HdrExrDecode.cpp
         src/FrameNavigator.cpp
@@ -1018,6 +1072,8 @@ if(BUILD_TESTING)
         src/RawImageLoader.cpp
         src/HeifLoader.cpp
         src/ExtraImageLoader.cpp
+        src/LivePhotoMetadata.cpp
+        src/LivePhotoMetadata.h
         src/HdrPreview.cpp
         src/HdrExrDecode.cpp
         src/FrameNavigator.cpp
@@ -1062,6 +1118,60 @@ if(BUILD_TESTING)
     soleview_reset_integrity_label(soleview-formats-test)
     soleview_enable_rar(soleview-formats-test)
 
+    # B1 / Issue #12：实况照片字节级探测与抽取。素材全部运行时生成到 QTemporaryDir：
+    # Google 新旧 XMP / Samsung 标记 / 同 stem 侧车 / ftyp 偏移纠偏 / .livp 容器 /
+    # Apple 侧车，以及伪 XMP、损坏 ZIP、截断文件等负样本。
+    # 带上 ExtraImageLoader 的最小依赖闭包：.livp 静图要真的走主程序解码链路。
+    add_executable(soleview-livephoto-meta-test
+        tests/unit/livephoto_meta_test.cpp
+        src/LivePhotoMetadata.cpp
+        src/PathNormalize.cpp
+        src/ZipArchive.cpp
+        src/PsdLoader.cpp
+        src/SvgLoader.cpp
+        src/RawImageLoader.cpp
+        src/HeifLoader.cpp
+        src/ExtraImageLoader.cpp
+        src/HdrPreview.cpp
+        src/HdrExrDecode.cpp
+        src/ToneMap.cpp
+        src/DisplayFrame.cpp
+        src/ExifParser.cpp
+    )
+    target_include_directories(soleview-livephoto-meta-test PRIVATE src third_party/psd_sdk ${CMAKE_CURRENT_SOURCE_DIR}/shared)
+    target_link_libraries(soleview-livephoto-meta-test PRIVATE Qt6::Widgets Qt6::Svg Psd)
+    if(WIN32)
+        target_link_libraries(soleview-livephoto-meta-test PRIVATE windowscodecs gdiplus)
+    endif()
+    if(LIBHEIF_FOUND)
+        target_link_libraries(soleview-livephoto-meta-test PRIVATE PkgConfig::LIBHEIF)
+        target_compile_definitions(soleview-livephoto-meta-test PRIVATE HAS_LIBHEIF=1)
+    endif()
+    if(LIBJXL_FOUND)
+        target_link_libraries(soleview-livephoto-meta-test PRIVATE PkgConfig::LIBJXL)
+        target_compile_definitions(soleview-livephoto-meta-test PRIVATE HAS_LIBJXL=1)
+    endif()
+    if(OPENEXR_FOUND)
+        target_link_libraries(soleview-livephoto-meta-test PRIVATE PkgConfig::OPENEXR)
+        target_compile_definitions(soleview-livephoto-meta-test PRIVATE HAS_OPENEXR=1)
+    endif()
+    add_test(NAME livephoto-meta.pure COMMAND soleview-livephoto-meta-test)
+    soleview_reset_integrity_label(soleview-livephoto-meta-test)
+
+    # B1 / Issue #12：实况视频解码器（组件侧）。用系统 ffmpeg 生成 0.5s/64x64/10fps
+    # 样本，验证 MF 打开与解帧，并断言 close() 之后源文件能立刻删除（零句柄泄漏）。
+    add_executable(soleview-livephoto-decoder-test
+        tests/unit/livephoto_decoder_test.cpp
+        src/live/LiveVideoDecoder.cpp
+    )
+    target_include_directories(soleview-livephoto-decoder-test PRIVATE src src/live)
+    target_link_libraries(soleview-livephoto-decoder-test PRIVATE Qt6::Gui)
+    if(WIN32)
+        target_link_libraries(soleview-livephoto-decoder-test PRIVATE mfplat mfreadwrite mfuuid ole32)
+    endif()
+    add_test(NAME livephoto-decoder.pure COMMAND soleview-livephoto-decoder-test)
+    soleview_reset_integrity_label(soleview-livephoto-decoder-test)
+
     # Issue #56：SVG intrinsic size / 栅格硬上限 / 缩放落点防抖纯逻辑（无窗口）。
     add_executable(soleview-svg-intrinsic-test
         tests/unit/svg_intrinsic_test.cpp
@@ -1086,6 +1196,8 @@ if(BUILD_TESTING)
         src/RawImageLoader.cpp
         src/HeifLoader.cpp
         src/ExtraImageLoader.cpp
+        src/LivePhotoMetadata.cpp
+        src/LivePhotoMetadata.h
         src/HdrPreview.cpp
         src/HdrExrDecode.cpp
         src/FrameNavigator.cpp
@@ -1145,6 +1257,8 @@ if(BUILD_TESTING)
         src/RawImageLoader.cpp
         src/HeifLoader.cpp
         src/ExtraImageLoader.cpp
+        src/LivePhotoMetadata.cpp
+        src/LivePhotoMetadata.h
         src/HdrPreview.cpp
         src/HdrExrDecode.cpp
         src/FrameNavigator.cpp
@@ -1252,6 +1366,8 @@ if(BUILD_TESTING)
     add_executable(soleview-jxl-icc-test
         tests/unit/jxl_icc_test.cpp
         src/ExtraImageLoader.cpp
+        src/LivePhotoMetadata.cpp
+        src/LivePhotoMetadata.h
         src/HeifLoader.cpp
         src/HdrPreview.cpp
         src/HdrExrDecode.cpp
@@ -1308,6 +1424,8 @@ if(BUILD_TESTING)
         src/RawImageLoader.cpp
         src/HeifLoader.cpp
         src/ExtraImageLoader.cpp
+        src/LivePhotoMetadata.cpp
+        src/LivePhotoMetadata.h
         src/HdrPreview.cpp
         src/HdrExrDecode.cpp
         src/FrameNavigator.cpp
@@ -1396,6 +1514,8 @@ if(BUILD_TESTING)
         src/RawImageLoader.cpp
         src/HeifLoader.cpp
         src/ExtraImageLoader.cpp
+        src/LivePhotoMetadata.cpp
+        src/LivePhotoMetadata.h
         src/HdrPreview.cpp
         src/HdrExrDecode.cpp
         src/FrameNavigator.cpp

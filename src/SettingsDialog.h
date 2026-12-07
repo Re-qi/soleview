@@ -292,6 +292,9 @@ private:
     void refreshExtensionsPage();
     // 组件行动作：未安装→安装，安装中→取消，已安装→卸载，失败→重试。
     void onExtensionsAction();
+    // 实况照片卡片（B1 / Issue #12）：与全景卡片同构的第二张卡。
+    void refreshLiveExtensionRow();
+    void onLiveExtensionsAction();
     // 查看器右键菜单页的应用内右键菜单可见性区（2026-11-14 全量配置修订）：
     // 打开与定位 / 常用动作 / 任务菜单 / 图像处理 / 文件操作 / 危险操作 / 应用
     // 七段 + 列表开头的「恢复默认菜单」。
@@ -570,6 +573,13 @@ private:
     QPushButton *m_extAction = nullptr;    // 安装 / 取消 / 卸载 / 重试
     QLabel *m_extWhereHint = nullptr;      // 安装位置与清理范围的说明
     QString m_extLastStatusText;           // 供外部深连高亮对照
+    // —— 扩展页 · 实况照片扩展卡片（B1 / Issue #12）——
+    QWidget *m_liveExtRow = nullptr;
+    QLabel *m_liveExtStatus = nullptr;
+    QProgressBar *m_liveExtProgress = nullptr;
+    QPushButton *m_liveExtAction = nullptr;
+    QLabel *m_liveExtWhereHint = nullptr;
+    QString m_liveExtLastStatusText;
     int m_extPageIndex = -1;               // 扩展页下标（2026-11-22 起「关于」排在它后面）
     int m_aboutPageIndex = -1;             // 关于页下标（验收探针定位用）
     std::function<void(int)> m_layoutAppMenuOutline;
