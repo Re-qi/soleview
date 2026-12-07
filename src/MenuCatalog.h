@@ -21,6 +21,10 @@
 // 单个可配置子项由父开关代表（如「危险操作 → 删除」）。
 // 缺键（首次安装 / 旧配置 / 恢复默认）一律按 defOn 出值。
 // 顺序即本表顺序，第一版无拖拽排序。
+//
+// 除可见性目录外，本文件还持有「顶部快捷区」目录（kQuickCandidates /
+// defaultQuickActions / normalizeQuickActions）：快捷区最多 5 格，进了快捷区的
+// 命令由 bodyHiddenByQuick 从正文去重，移出后自动回退正文原位。
 namespace AppMenu {
 
 enum Kind { Single, Group, Parent, Fixed, Leaf, Section };
@@ -50,6 +54,9 @@ inline const Node kNodes[] = {
     {"copy_path",      "folder-target",Single, true,  "group_common"},
     {"copy_visible",   "image",        Single, true,  "group_common"},
     {"copy_file",      "copy-more",    Single, true,  "group_common"},
+    // #88 顶部快捷区（2026-12-07）：重命名此前只在快捷区出现，没有正文位置；
+    // 收进目录后「从快捷区移出」就有正文原位可回退，设置页大纲与预览也同源。
+    {"rename_file",    "pencil",       Single, true,  "group_common"},
     {"always_on_top",  "pin",          Single, true,  "group_common"},
     // —— 任务菜单（根组；下辖三个收纳分组）——
     {"group_task",     "grid",         Section,true,  ""},
@@ -273,6 +280,7 @@ inline const char *labelSource(const QString &id)
     if (id == QLatin1String("copy_path"))         return QT_TRANSLATE_NOOP("AppMenu", "复制图片路径");
     if (id == QLatin1String("copy_visible"))      return QT_TRANSLATE_NOOP("AppMenu", "复制当前可见图像");
     if (id == QLatin1String("copy_file"))         return QT_TRANSLATE_NOOP("AppMenu", "复制图像文件");
+    if (id == QLatin1String("rename_file"))       return QT_TRANSLATE_NOOP("AppMenu", "重命名…");
     if (id == QLatin1String("always_on_top"))     return QT_TRANSLATE_NOOP("AppMenu", "窗口置顶");
     if (id == QLatin1String("group_browse"))      return QT_TRANSLATE_NOOP("AppMenu", "浏览与显示");
     if (id == QLatin1String("parent_nav"))        return QT_TRANSLATE_NOOP("AppMenu", "浏览导航");
@@ -328,6 +336,7 @@ inline const char *sectionOf(const Node &n)
     if (id == QLatin1String("image_info") || id == QLatin1String("copy_clipboard") ||
         id == QLatin1String("copy_exif") || id == QLatin1String("copy_path") ||
         id == QLatin1String("copy_visible") || id == QLatin1String("copy_file") ||
+        id == QLatin1String("rename_file") ||
         id == QLatin1String("always_on_top"))
         return "common";
     if (id == QLatin1String("group_browse") || id == QLatin1String("group_image") ||
@@ -350,6 +359,7 @@ inline const char *shortcutSource(const QString &id)
     if (id == QLatin1String("copy_clipboard"))return "Ctrl+C";
     if (id == QLatin1String("copy_exif"))    return "Ctrl+Shift+C";
     if (id == QLatin1String("copy_path"))    return "Ctrl+Alt+Shift+C";
+    if (id == QLatin1String("rename_file"))  return "F6";
     if (id == QLatin1String("copy_visible")) return "Ctrl+Alt+C";
     if (id == QLatin1String("copy_file"))    return "Alt+C";
     if (id == QLatin1String("always_on_top"))return "Ctrl+A";
@@ -392,6 +402,125 @@ inline QString shortcut(const QString &id)
         return QCoreApplication::translate("AppMenu", src);
     }
     return {};
+}
+
+// ---------------------------------------------------------------------------
+// 顶部快捷区目录（#88 升级版 2026-12-07）
+// ---------------------------------------------------------------------------
+// 右键菜单最上面一行是「最多 kMaxQuickActions 格」的图标按钮；格里的顺序与
+// 内容由键 config/appmenu/quick_actions（逗号分隔 id）保存，缺键 = 出厂五项，
+// 显式空串 = 用户清空（整行与下方分隔线一起消失）。
+//
+// 候选池只收「单命令」（Single / Fixed / Leaf，且必须是真正执行命令的行）：
+// Section / Group / Parent 一律不进（一格放不下子菜单），纯执行参数行
+// （copy_folder、open_editor 这类挂在「复制更多 / 打开方式」下的 Entry）也不进，
+// 因为它们会随父入口显隐，没有稳定的正文回退位。
+// 每个入池 id 都必须在正文里有自己的位置，从快捷区移出后自动回退正文原位：
+//   · 顶层单命令：打开 / 复制 / 重命名 / 删除 / 设置 / 置顶 / 信息 / 定位 …
+//   · 二级单命令：旋转 / 原大 / 适合 / 打印 / 壁纸 / 复制路径 / 复制图像文件
+// rename_file 原先只为快捷区存在，本次一并登记进 kNodes（正文在「常用动作」），
+// 于是它的「移出快捷区」也有正文原位可回退。
+// 图标名与 kNodes 同一套 MenuIcons；短标签取 2–3 字，保证 5 格不撑宽菜单
+// （长语种由 CtxMenu 自动降字号，不会撞格）。
+// 「收藏 / 另存为 / 全屏」等目前不是应用内右键菜单命令（只在顶栏与快捷键），
+// 不在 kNodes 里，故不进候选池：宁可少一项，也不放一个正文无回退位的格子。
+constexpr int kMaxQuickActions = 5;
+
+struct QuickItem {
+    const char *id;     // 与 MenuCatalog::Node::id 同一套命名
+    const char *icon;   // MenuIcons id
+    const char *label;  // 快捷格短标签（QT_TRANSLATE_NOOP，简体中文为原文）
+};
+
+inline const QuickItem kQuickCandidates[] = {
+    // —— 高频的打开 / 复制 / 改名 / 删除 / 设置（出厂五项）——
+    {"open_image",     "image",        QT_TRANSLATE_NOOP("AppMenu", "打开")},
+    {"copy_clipboard", "copy",         QT_TRANSLATE_NOOP("AppMenu", "复制")},
+    {"rename_file",    "pencil",       QT_TRANSLATE_NOOP("AppMenu", "重命名")},
+    {"delete_file",    "trash",        QT_TRANSLATE_NOOP("AppMenu", "删除")},
+    {"settings",       "sliders",      QT_TRANSLATE_NOOP("AppMenu", "设置")},
+    // —— 同样高频的单命令（正文里各有位置）——
+    {"always_on_top",  "pin",          QT_TRANSLATE_NOOP("AppMenu", "置顶")},
+    {"image_info",     "info",         QT_TRANSLATE_NOOP("AppMenu", "信息")},
+    {"locate_file",    "folder-target",QT_TRANSLATE_NOOP("AppMenu", "定位")},
+    {"copy_path",      "folder-target",QT_TRANSLATE_NOOP("AppMenu", "路径")},
+    {"copy_file",      "copy-more",    QT_TRANSLATE_NOOP("AppMenu", "复制文件")},
+    {"rot_left",       "rotate",       QT_TRANSLATE_NOOP("AppMenu", "左转")},
+    {"rot_right",      "rotate-cw",    QT_TRANSLATE_NOOP("AppMenu", "右转")},
+    {"view_actual",    "frame",        QT_TRANSLATE_NOOP("AppMenu", "原大")},
+    {"view_fit",       "fit-window",   QT_TRANSLATE_NOOP("AppMenu", "适合")},
+    {"print",          "printer",      QT_TRANSLATE_NOOP("AppMenu", "打印")},
+    {"wallpaper",      "monitor",      QT_TRANSLATE_NOOP("AppMenu", "壁纸")},
+};
+
+// 出厂五项：打开 / 复制 / 重命名 / 删除 / 设置。每次返回新副本，调用方可随意改。
+inline QStringList defaultQuickActions()
+{
+    return QStringList{ QStringLiteral("open_image"), QStringLiteral("copy_clipboard"),
+                        QStringLiteral("rename_file"), QStringLiteral("delete_file"),
+                        QStringLiteral("settings") };
+}
+
+inline QVector<QuickItem> quickCandidates()
+{
+    QVector<QuickItem> out;
+    out.reserve(int(sizeof(kQuickCandidates) / sizeof(kQuickCandidates[0])));
+    for (const QuickItem &q : kQuickCandidates) {
+        out.append(q);
+    }
+    return out;
+}
+
+inline const QuickItem *findQuickItem(const QString &id)
+{
+    for (const QuickItem &q : kQuickCandidates) {
+        if (QLatin1String(q.id) == id) {
+            return &q;
+        }
+    }
+    return nullptr;
+}
+
+inline bool isQuickCandidate(const QString &id)
+{
+    return findQuickItem(id) != nullptr;
+}
+
+// 快捷格短标签（界面语言跟随 translate；无译文时用中文原文）。
+inline QString quickLabel(const QString &id)
+{
+    if (const QuickItem *q = findQuickItem(id)) {
+        return QCoreApplication::translate("AppMenu", q->label);
+    }
+    return label(id);
+}
+
+// 归一化：去空白、去空项、去重（保留首次出现）、丢掉不在候选池里的 id、
+// 按原顺序截断到 kMaxQuickActions。非法 id 一律丢弃，避免拼错的键把菜单
+// 塞进一个没有图标/没有正文回退位的空壳按钮。
+inline QStringList normalizeQuickActions(const QStringList &raw)
+{
+    QStringList out;
+    out.reserve(qMin<int>(raw.size(), kMaxQuickActions));
+    for (const QString &value : raw) {
+        const QString id = value.trimmed();
+        if (id.isEmpty() || !isQuickCandidate(id) || out.contains(id)) {
+            continue;
+        }
+        out.append(id);
+        if (out.size() >= kMaxQuickActions) {
+            break;
+        }
+    }
+    return out;
+}
+
+// 正文去重：某 id 已经进了顶部快捷区就不再在正文重复出现（移出后自动回退）。
+// MainWindow::buildContextMenu 的每一处正文判定都走这一条，保证快捷区与正文
+// 永远只有一个入口。
+inline bool bodyHiddenByQuick(const QStringList &quickIds, const QString &id)
+{
+    return quickIds.contains(id);
 }
 
 } // namespace AppMenu

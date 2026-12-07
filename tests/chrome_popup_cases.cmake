@@ -38,6 +38,8 @@ set(SOLEVIEW_CHROME_CASES
     hud_deactivate
     hud_hist_fold_persist
     ctxmenu_default_grouping
+    ctxmenu_quick_custom
+    ctxmenu_quick_empty
 )
 
 # 合成光标固定在窗口中央（1080x815），既不在顶栏 76px 热区，也不在底部 124px 热区。
@@ -182,8 +184,27 @@ set(QV_CASE_hud_layer_esc_priority_PSD "shell-ext/testdata/test-thumb.psd")
 
 # 菜单必须真的弹出且不是顶栏菜单；结构报告（Temp/ctxmenu-report.txt）递归
 # 导出首层与各层子菜单的标签/勾选/单选/可用态与几何，逐项验收用它断言。
+# #88 起顶部快捷区可自定义：默认五项为 打开 / 复制 / 重命名 / 删除 / 设置，
+# 「置顶」不在默认快捷区，因此仍留在正文（ctxbodytop=1）；「设置」在快捷区，
+# 正文不再重复，但整条菜单必须仍然可达（ctxsettings=1）。
 soleview_chrome_case(ctxmenu_default_grouping
     "hover:540:400,ctxmenu,report"
-    "popup=1;popuptop=0;dock=0;dockvis=0;dockop=0.00;top=0"
+    "popup=1;popuptop=0;dock=0;dockvis=0;dockop=0.00;top=0;ctxquick=5;ctxquickids=open_image/copy_clipboard/rename_file/delete_file/settings;ctxdup=0;ctxbodytop=1;ctxsettings=1"
+    ""
+    "Temp/ctxmenu-report.txt")
+
+# #88 自定义快捷区：改配置后快捷区顺序即配置顺序（信息 / 置顶），置顶从正文
+# 消失（ctxbodytop=0），设置回到正文原位（ctxsettings=1），正文无重复（ctxdup=0）。
+soleview_chrome_case(ctxmenu_quick_custom
+    "hover:540:400,quickcfg:image_info/always_on_top,ctxmenu,report"
+    "popup=1;ctxquick=2;ctxquickids=image_info/always_on_top;ctxdup=0;ctxbodytop=0;ctxsettings=1"
+    ""
+    "Temp/ctxmenu-report.txt")
+
+# #88 显式清空快捷区：整行与下方分隔线一起消失（ctxquick=0），正文完整回退
+# （置顶回到正文），设置仍在正文原位，正文依旧没有重复项。
+soleview_chrome_case(ctxmenu_quick_empty
+    "hover:540:400,quickcfg:empty,ctxmenu,report"
+    "popup=1;ctxquick=0;ctxquickids=-;ctxdup=0;ctxbodytop=1;ctxsettings=1"
     ""
     "Temp/ctxmenu-report.txt")

@@ -183,6 +183,21 @@ public:
     // 上下文菜单
     bool contextCopy() const;          // 复制到剪贴板启用
 
+    // 顶部快捷区（#88 升级版，2026-12-07）：键 config/appmenu/quick_actions，
+    // 逗号分隔的菜单 id 列表（最多 AppMenu::kMaxQuickActions 项）。
+    //   缺键（首次安装 / 旧配置升级 / 恢复默认后）→ AppMenu::defaultQuickActions()
+    //     即出厂五项：打开 / 复制 / 重命名 / 删除 / 设置；
+    //   键存在但为空串 → 空列表（用户主动清空快捷区，整行与分隔线一起消失）。
+    // 读到的历史值一律先经 AppMenu::normalizeQuickActions 归一化（去重 / 过滤
+    // 非法 id / 截断到 5 项），非法内容不会让菜单出现空壳快捷格。
+    QStringList appMenuQuickActions() const;
+    // 归一化后写盘；写盘失败返回 false（内存值不回滚，调用方按写盘结果提示）。
+    bool setAppMenuQuickActions(const QStringList &ids);
+    // 快捷格的生效可见性（#88）：本项开关 + 各级「分组 / 根组」总开关；
+    // Parent（子菜单入口，如「图像旋转」默认关）的开关只决定正文要不要那个
+    // 二级菜单，不拦用户显式放进快捷区的单命令。settings 恒可见。
+    bool appMenuQuickVisible(const QString &id) const;
+
     // 应用内右键菜单可见性（键 config/appmenu/<id>；目录与默认值唯一来源是
     // MenuCatalog.h）。缺键 = 首次安装 / 旧配置 / 恢复默认，一律按目录默认表出值。
     // appMenuOwnVisible 只读本节点自己那份键；appMenuVisible 返回**生效**可见性
@@ -193,7 +208,8 @@ public:
     void repairCriticalMenuEntries();
     // 本次启动自愈回落的关键入口 id（空 = 无需回落）；供启动后落盘取证。
     QStringList repairedCriticalEntries() const;
-    // 「恢复默认菜单」：清掉全部 config/appmenu/* 键（只重置上下文菜单可见性，
+    // 「恢复默认菜单」：清掉全部 config/appmenu/* 键（可见性开关 + 顶部快捷区
+    // quick_actions 一起复位，即正文可见性与出厂五项快捷区同时恢复默认；
     // 不动浏览模式、快捷键、图像效果等其他设置）。
     bool resetAppMenuVisibility();
 
