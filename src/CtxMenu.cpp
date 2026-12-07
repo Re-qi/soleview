@@ -51,10 +51,9 @@ constexpr int kQuickBtnRadius = 6;   // 反馈底圆角
 // 给顶层快捷菜单的 item 加 min-width，让正文行与快捷区同宽；87 是按当前
 // UiStyle QSS（菜单 padding 8 + item 左右 padding 44 + 右侧箭头列等）标定的
 // 装饰宽度，QSS 改动后需重跑 ctxmenu-report 复测。
-constexpr int kQuickRowMinW   = 2 * kQuickInsetX + 5 * kQuickMinBtnW
-                                + 4 * kQuickGap + 2;  // 目标正文行宽 310（实测 312，菜单 320）
-constexpr int kQuickItemChromeW = 87;
-constexpr int kQuickItemMinW  = kQuickRowMinW - kQuickItemChromeW;  // 223
+// #88 起 min-width 按**实际格数**计算（5 格 = 225，与旧版一致；更少则收窄），
+// 见 setQuickActions()。
+constexpr int kQuickItemChromeW = 87;  // 正文行装饰宽（图标/勾选/快捷键/箭头列）
 // 按下底：转发全局反馈套系 feedback::press()，不再本地维护色对。
 inline QColor quickPressedBg() { return UiStyle::feedback::press(); }
 
@@ -188,11 +187,24 @@ void CtxMenu::setQuickActions(const QList<QAction *> &acts)
     m_quick = acts;
     m_quickHover = m_quickPressed = m_quickFocus = -1;
     setObjectName(QStringLiteral("ctxQuickMenu"));
-    setStyleSheet(acts.isEmpty() ? QString()
-                                : QStringLiteral("QMenu#ctxQuickMenu { padding-top: %1px; }"
-                                                 "QMenu#ctxQuickMenu::item { min-width: %2px; }")
-                                      .arg(4 + kQuickReserve)
-                                      .arg(kQuickItemMinW));
+    if (acts.isEmpty()) {
+        // 用户把快捷区清空（0 格）：整行与下方分隔都不出现，菜单宽回到正文自身
+        // 尺寸，不保留 5 格的空位。
+        setStyleSheet(QString());
+        return;
+    }
+    // 正文行最小宽按**实际格数**算（#88）：5 格 = 225px（与旧版 5 格观感一致），
+    // 更少则跟着收窄，菜单不再为已经不存在的格子留宽度。格数很少时快捷区一行
+    // 本来就比正文行窄，不需要这条规则（宽度由 sizeHint 统一取大值）。
+    const int cells = int(acts.size());
+    const int minItemW = 2 * kQuickInsetX + cells * kQuickMinBtnW
+                         + (cells - 1) * kQuickGap - kQuickItemChromeW;
+    QString sheet = QStringLiteral("QMenu#ctxQuickMenu { padding-top: %1px; }")
+                        .arg(4 + kQuickReserve);
+    if (minItemW > 0) {
+        sheet += QStringLiteral("QMenu#ctxQuickMenu::item { min-width: %1px; }").arg(minItemW);
+    }
+    setStyleSheet(sheet);
 }
 
 int CtxMenu::quickBodyTop() const
@@ -537,15 +549,17 @@ QSize CtxMenu::sizeHint() const
     }
     // 外框内边距（全局 QSS QMenu padding 4px）+ 1px 描边。
     content += 8 + 2;
-    // 快捷区是 5 个等分格，菜单宽必须容纳最小格宽，窄窗下不被正文行宽挤压。
-    if (!m_quick.isEmpty()) {
-        const int quickContent = 2 * kQuickInsetX + m_quick.size() * kQuickMinBtnW
-                                 + (m_quick.size() - 1) * kQuickGap;
-        content = qMax(content, quickContent + 8 + 2);
-    }
+    // 快捷区一行所需宽度（按实际格数，窄窗下不被正文行宽挤压）。
+    const int quickRowW = m_quick.isEmpty()
+                              ? 0
+                              : 2 * kQuickInsetX + int(m_quick.size()) * kQuickMinBtnW
+                                    + (int(m_quick.size()) - 1) * kQuickGap + 8 + 2;
 
+    // 宽度直接按内容定：正文最宽行 / m_minWidth / 快捷区一行宽，三者取大。
+    // 不再用 QMenu::sizeHint() 的宽度 —— 带 QSS padding-top 且只剩 1 个快捷格时
+    // Qt 会把宽度算成两倍（实测 1 格 508px vs 正文 256px），高度仍用 Qt 的。
     QSize sh = QMenu::sizeHint();
-    sh.setWidth(qMax(qMax(sh.width(), m_minWidth), content));
+    sh.setWidth(qMax(qMax(m_minWidth, content), quickRowW));
 
     // Qt 的菜单尺寸会重复计入不对称的顶部内边距。以实际行布局为准，
     // 在最后一行之后只保留底部内边距和描边。

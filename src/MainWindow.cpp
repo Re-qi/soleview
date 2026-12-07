@@ -3760,71 +3760,117 @@ QMenu *MainWindow::buildContextMenu()
 
     auto vis = [&cfg](const char *id) { return cfg.appMenuVisible(QLatin1String(id)); };
 
-    // —— 顶部快捷区（#70 2026-12-04；2026-12-06 改五项）——
-    // 顺序固定：打开 → 复制到剪贴板 → 重命名 → 删除 → 置顶。
-    // 换下来的三项（图片信息 / 旋转 / 设置）不再占快捷格，靠 quickIds 过滤后
-    // 自动回退到正文原位（信息在「常用动作」、旋转在「图像旋转」子菜单、
-    // 设置在「应用」段带锁图标）；置顶已上岛，正文用 bodyAlwaysOnTop 去重。
-    // 不再与正文共用实例：快捷区按本次实际渲染的 id 集合过滤正文（quickIds），
-    // 这样「正文默认关掉重复项」不会连带隐藏汉堡菜单，也不需要改 MenuCatalog::defOn。
-    QSet<QString> quickIds;
+    // —— 顶部快捷区（#70 2026-12-04；#88 2026-12-07 支持自定义，最多 5 项）——
+    // 顺序与内容来自 config/appmenu/quick_actions（缺键 = 出厂五项：打开 / 复制 /
+    // 重命名 / 删除 / 设置，见 AppMenu::defaultQuickActions）。每格是独立 QAction
+    // （不与正文共用实例），逐项保留既有行为：hasImage 禁用、cfg.contextCopy()
+    // 双门槛、actualTopmost() 勾选态、delete_file 的危险色。
+    // 不再按固定顺序写死：quickIds 记录**本次实际渲染**的 id，正文一律用
+    // AppMenu::bodyHiddenByQuick 去重 —— 进了快捷区就从正文隐藏，从快捷区移出后
+    // 自动回退正文原位（settings 与 always_on_top 同样按这条规则走）。
+    QStringList quickIds;
     QList<QAction *> quick;
-    auto addQuick = [&](const char *id, const char *iconId, const QString &label,
-                        const QString &quickLabel, const QString &shortcut,
-                        bool danger, const std::function<void()> &fn) -> QAction * {
+    auto addQuick = [&](const QString &id) -> QAction * {
+        const AppMenu::Node *node = AppMenu::find(id);
+        if (!node) {
+            return nullptr;   // 目录外的 id 不进快捷格（normalize 已挡过一次）
+        }
+        const QString label = AppMenu::label(id);
         QAction *a = new QAction(menu);
         a->setText(label);
-        QObject::connect(a, &QAction::triggered, a, [fn]() { fn(); });
-        decorate(a, iconId, label, shortcut, false, danger);
-        a->setProperty(CtxMenu::kQuickLabelProp, quickLabel);
-        a->setProperty(CtxMenu::kIdProp, QLatin1String(id));
-        quickIds.insert(QLatin1String(id));
+        decorate(a, node->icon, label, AppMenu::shortcut(id), false,
+                 id == QLatin1String("delete_file"));
+        a->setProperty(CtxMenu::kQuickLabelProp, AppMenu::quickLabel(id));
+        a->setProperty(CtxMenu::kIdProp, id);
+        // 真实行为逐项接既有槽；不再另写一套执行逻辑。
+        if (id == QLatin1String("open_image")) {
+            QObject::connect(a, &QAction::triggered, a, [this]() { onOpen(); });
+        } else if (id == QLatin1String("copy_clipboard")) {
+            QObject::connect(a, &QAction::triggered, a,
+                             [this]() { onCopyToClipboard(); });
+            a->setEnabled(hasImage);
+        } else if (id == QLatin1String("rename_file")) {
+            QObject::connect(a, &QAction::triggered, a, [this]() { onRename(); });
+            a->setEnabled(hasImage);
+        } else if (id == QLatin1String("delete_file")) {
+            QObject::connect(a, &QAction::triggered, a, [this]() { onDeleteFile(); });
+            a->setEnabled(hasImage);
+        } else if (id == QLatin1String("settings")) {
+            QObject::connect(a, &QAction::triggered, a, [this]() { onSettings(); });
+        } else if (id == QLatin1String("always_on_top")) {
+            // 复用 toggleAlwaysOnTop 的真实槽与禁区语义；勾选态每次弹菜单都从
+            // 原生置顶带重取（与正文同一个真值来源）。
+            QObject::connect(a, &QAction::triggered, a,
+                             [this]() { toggleAlwaysOnTop(); });
+            a->setCheckable(true);
+            a->setChecked(actualTopmost());
+        } else if (id == QLatin1String("image_info")) {
+            // 勾选态 = 信息面板真实可见性；触发走既有 actToggleMeta 反向开关。
+            a->setCheckable(true);
+            a->setChecked(m_metadata->isVisible());
+            a->setEnabled(hasImage);
+            QObject::connect(a, &QAction::triggered, this, [this]() {
+                actToggleMeta->setChecked(!m_metadata->isVisible());
+            });
+        } else if (id == QLatin1String("locate_file")) {
+            QObject::connect(a, &QAction::triggered, a, [this]() { onLocateFile(); });
+        } else if (id == QLatin1String("copy_path")) {
+            QObject::connect(a, &QAction::triggered, a,
+                             [this]() { onCopyImagePath(); });
+            a->setEnabled(hasImage);
+        } else if (id == QLatin1String("copy_file")) {
+            QObject::connect(a, &QAction::triggered, a,
+                             [this]() { onCopyImageFile(); });
+            a->setEnabled(hasImage);
+        } else if (id == QLatin1String("rot_left")) {
+            QObject::connect(a, &QAction::triggered, a, [this]() { onRotateLeft(); });
+        } else if (id == QLatin1String("rot_right")) {
+            QObject::connect(a, &QAction::triggered, a, [this]() { onRotateRight(); });
+        } else if (id == QLatin1String("view_actual")) {
+            QObject::connect(a, &QAction::triggered, a,
+                             [this]() { actActualSize->trigger(); });
+        } else if (id == QLatin1String("view_fit")) {
+            QObject::connect(a, &QAction::triggered, a,
+                             [this]() { actFit->trigger(); });
+        } else if (id == QLatin1String("print")) {
+            QObject::connect(a, &QAction::triggered, a,
+                             [this]() { actPrint->trigger(); });
+        } else if (id == QLatin1String("wallpaper")) {
+            QObject::connect(a, &QAction::triggered, a,
+                             [this]() { actWallpaper->trigger(); });
+        } else {
+            delete a;   // 目录外的意外 id：不制造无行为的空格子
+            return nullptr;
+        }
+        quickIds << id;
         quick.append(a);
         return a;
     };
 
-    if (vis("open_image")) {
-        addQuick("open_image", "image", AppMenu::label(QLatin1String("open_image")),
-                 tr("打开"), QStringLiteral("F2"), false, [this]() { onOpen(); });
-    }
-    if (vis("copy_clipboard") && cfg.contextCopy()) {
-        QAction *a = addQuick("copy_clipboard", "copy",
-                              AppMenu::label(QLatin1String("copy_clipboard")),
-                              tr("复制"), QStringLiteral("Ctrl+C"), false,
-                              [this]() { onCopyToClipboard(); });
-        a->setEnabled(hasImage);
-    }
-    // 重命名没有 appmenu 节点（不在可见性大纲里），快捷区是它的固定入口；
-    // 无图时禁用，真实行为仍走 onRename 的既有规则（含扩展名/只改名）。
-    {
-        QAction *a = addQuick("rename_file", "pencil", tr("重命名…"),
-                              tr("重命名"), QStringLiteral("F6"), false,
-                              [this]() { onRename(); });
-        a->setEnabled(hasImage);
-    }
-    if (vis("delete_file")) {
-        QAction *a = addQuick("delete_file", "trash",
-                              AppMenu::label(QLatin1String("delete_file")),
-                              tr("删除"), QStringLiteral("Del"), true,
-                              [this]() { onDeleteFile(); });
-        a->setEnabled(hasImage);
-    }
-    if (vis("always_on_top")) {
-        // 复用 actAlwaysOnTop 的真实槽（toggleAlwaysOnTop）与禁区语义：仅把显示属性
-        // 与勾选态挂到快捷格上，勾选每次弹菜单都从原生置顶带重取。
-        QAction *a = addQuick("always_on_top", "pin",
-                              AppMenu::label(QLatin1String("always_on_top")),
-                              tr("置顶"), QStringLiteral("Ctrl+A"), false,
-                              [this]() { toggleAlwaysOnTop(); });
-        a->setCheckable(true);
-        a->setChecked(actualTopmost());
+    for (const QString &id : cfg.appMenuQuickActions()) {
+        if (quick.size() >= AppMenu::kMaxQuickActions) {
+            break;
+        }
+        // 大纲里被关掉的命令不进快捷格（与正文同一套生效可见性；子菜单入口
+        // 的 Parent 开关不拦快捷格，见 Config::appMenuQuickVisible）；
+        // 剪贴板入口还受既有的 cfg.contextCopy() 开关双重约束。
+        if (!cfg.appMenuQuickVisible(id)) {
+            continue;
+        }
+        if (id == QLatin1String("copy_clipboard") && !cfg.contextCopy()) {
+            continue;
+        }
+        addQuick(id);
     }
 
     // —— 打开与定位 ——
     // 根组 group_open 关掉时整段不出现；只有确实要加行时才落分隔线，
     // 否则空段会留下两条相邻分隔（开关层级修订后根组可整体关闭，必须防）。
-    const bool bodyOpen = vis("open_image") && !quickIds.contains(QLatin1String("open_image"));
-    if (bodyOpen || vis("select_image") || vis("locate_file")) {
+    const bool bodyOpen = vis("open_image")
+                          && !AppMenu::bodyHiddenByQuick(quickIds, QLatin1String("open_image"));
+    const bool bodyLocate = vis("locate_file")
+                            && !AppMenu::bodyHiddenByQuick(quickIds, QLatin1String("locate_file"));
+    if (bodyOpen || vis("select_image") || bodyLocate) {
         beforeItem();
     }
     if (bodyOpen) {
@@ -3833,7 +3879,7 @@ QMenu *MainWindow::buildContextMenu()
     if (vis("select_image")) {
         cmdId(menu, "select_image", QStringLiteral("Enter"), [this]() { onPageSelect(); });
     }
-    if (vis("locate_file")) {
+    if (bodyLocate) {
         cmdId(menu, "locate_file", QStringLiteral("Ctrl+Enter"), [this]() {
             onLocateFile();
         });
@@ -3841,15 +3887,29 @@ QMenu *MainWindow::buildContextMenu()
     pendingSep = true;
 
     // —— 常用动作 ——
-    const bool bodyInfo = vis("image_info") && !quickIds.contains(QLatin1String("image_info"));
+    // 每一项都在这里按 quickIds 去重（#88）：进了快捷区就从正文隐藏，移出后
+    // 自动回退本段原位；分隔线只由「本段是否还有可见行」决定，不留空段。
+    const bool bodyInfo = vis("image_info")
+                          && !AppMenu::bodyHiddenByQuick(quickIds, QLatin1String("image_info"));
     const bool bodyCopy = vis("copy_clipboard") && cfg.contextCopy()
-                          && !quickIds.contains(QLatin1String("copy_clipboard"));
+                          && !AppMenu::bodyHiddenByQuick(quickIds,
+                                                         QLatin1String("copy_clipboard"));
+    const bool bodyRename = vis("rename_file")
+                            && !AppMenu::bodyHiddenByQuick(quickIds,
+                                                           QLatin1String("rename_file"));
+    const bool bodyCopyPath = vis("copy_path")
+                              && !AppMenu::bodyHiddenByQuick(quickIds,
+                                                             QLatin1String("copy_path"));
+    const bool bodyCopyFile = vis("copy_file")
+                              && !AppMenu::bodyHiddenByQuick(quickIds,
+                                                             QLatin1String("copy_file"));
     // 「置顶」已进快捷区时正文不再重复；用户在大纲里关掉它时，快捷区与正文
     // 也都不出现（bodyAlwaysOnTop 同时吸掉它所在的分隔线）。
     const bool bodyAlwaysOnTop = vis("always_on_top")
-                                 && !quickIds.contains(QLatin1String("always_on_top"));
-    if (bodyInfo || bodyCopy || bodyAlwaysOnTop
-        || vis("copy_exif") || vis("copy_path") || vis("copy_visible") || vis("copy_file")) {
+                                 && !AppMenu::bodyHiddenByQuick(quickIds,
+                                                                QLatin1String("always_on_top"));
+    if (bodyInfo || bodyCopy || bodyRename || bodyAlwaysOnTop
+        || vis("copy_exif") || bodyCopyPath || vis("copy_visible") || bodyCopyFile) {
         beforeItem();
     }
     if (bodyInfo) {
@@ -3878,7 +3938,7 @@ QMenu *MainWindow::buildContextMenu()
                            [this]() { onCopyExif(); });
         a->setEnabled(hasImage);
     }
-    if (vis("copy_path")) {
+    if (bodyCopyPath) {
         QAction *a = cmdId(menu, "copy_path", QStringLiteral("Ctrl+Alt+Shift+C"),
                            [this]() { onCopyImagePath(); });
         a->setEnabled(hasImage);
@@ -3888,9 +3948,16 @@ QMenu *MainWindow::buildContextMenu()
                            [this]() { onCopyVisibleImage(); });
         a->setEnabled(hasImage);
     }
-    if (vis("copy_file")) {
+    if (bodyCopyFile) {
         QAction *a = cmdId(menu, "copy_file", QStringLiteral("Alt+C"),
                            [this]() { onCopyImageFile(); });
+        a->setEnabled(hasImage);
+    }
+    if (bodyRename) {
+        // 从快捷区移出后回退到「常用动作」原位（#88 起重命名在目录内有正文位置）；
+        // 无图禁用，真实行为仍走 onRename 的既有规则（含扩展名/只改名）。
+        QAction *a = cmdId(menu, "rename_file", AppMenu::shortcut(QLatin1String("rename_file")),
+                           [this]() { onRename(); });
         a->setEnabled(hasImage);
     }
     if (m_pictureBorderless || canEnterPictureBorderless()) {
@@ -3985,10 +4052,16 @@ QMenu *MainWindow::buildContextMenu()
     if (vis("parent_view")) {
         auto *show = newSub();
         syncViewModeActions();
-        reuse(show, actActualSize, "frame", AppMenu::label(QLatin1String("view_actual")),
-              QString(), true, "view_actual");
-        reuse(show, actFit, "fit-window", AppMenu::label(QLatin1String("view_fit")),
-              QString(), true, "view_fit");
+        // 「实际大小 / 适合窗口」若已进顶部快捷区，二级菜单里不再重复同一 id
+        // （#88：候选池里的每一项都要在正文有去重回退位）。
+        if (!AppMenu::bodyHiddenByQuick(quickIds, QLatin1String("view_actual"))) {
+            reuse(show, actActualSize, "frame", AppMenu::label(QLatin1String("view_actual")),
+                  QString(), true, "view_actual");
+        }
+        if (!AppMenu::bodyHiddenByQuick(quickIds, QLatin1String("view_fit"))) {
+            reuse(show, actFit, "fit-window", AppMenu::label(QLatin1String("view_fit")),
+                  QString(), true, "view_fit");
+        }
         reuse(show, actFitWidth, "fit-width", AppMenu::label(QLatin1String("view_fitwidth")),
               QString(), true, "view_fitwidth");
         reuse(show, actTwoL2R, "book", AppMenu::label(QLatin1String("view_two_l2r")),
@@ -4084,9 +4157,12 @@ QMenu *MainWindow::buildContextMenu()
         decorate(aNone, "image", AppMenu::label(QLatin1String("rot_none")),
                  QStringLiteral("Alt+Up"), false, false);
         aNone->setProperty(CtxMenu::kIdProp, QLatin1String("rot_none"));
-        cmdId(rot, "rot_left", QStringLiteral("Alt+Left"), [this]() { onRotateLeft(); });
-        // 「顺时针 90°」已由快捷区承担；正文子菜单不再重复同一 id（R2）。
-        if (!quickIds.contains(QLatin1String("rot_right"))) {
+        // 已进顶部快捷区的旋转命令，正文子菜单不再重复同一 id（#88：快捷区与正文
+        // 只留一个入口；移出快捷区后这里自动恢复）。
+        if (!AppMenu::bodyHiddenByQuick(quickIds, QLatin1String("rot_left"))) {
+            cmdId(rot, "rot_left", QStringLiteral("Alt+Left"), [this]() { onRotateLeft(); });
+        }
+        if (!AppMenu::bodyHiddenByQuick(quickIds, QLatin1String("rot_right"))) {
             cmdId(rot, "rot_right", QStringLiteral("Alt+Right"), [this]() { onRotateRight(); });
         }
         cmdId(rot, "rot_180", QStringLiteral("Alt+Down"), [this]() { rotateImage(180); });
@@ -4103,15 +4179,23 @@ QMenu *MainWindow::buildContextMenu()
     }
 
     // —— 文件操作段（扁平化 · 方案 B：一个「文件操作」入口，四命令二级直达）——
+    // 壁纸 / 打印若已进顶部快捷区，二级菜单不再重复同一 id（#88）。
+    const bool bodyWallpaper = vis("wallpaper")
+                               && !AppMenu::bodyHiddenByQuick(quickIds,
+                                                              QLatin1String("wallpaper"));
+    const bool bodyPrint = vis("print")
+                           && !AppMenu::bodyHiddenByQuick(quickIds, QLatin1String("print"));
     const bool hasFileCmds = vis("parent_copymore") || vis("parent_openwith")
-        || vis("wallpaper") || vis("print");
+        || bodyWallpaper || bodyPrint;
     if (hasFileCmds && vis("group_file")) {
         beforeItem();
         auto *file = newSub();
         // 固定行（无开关，随分组显隐）——设为桌面壁纸、打印
-        file->addAction(actWallpaper);
-        decorate(actWallpaper, "monitor", QString(), QString(), false, false);
-        actWallpaper->setProperty(CtxMenu::kIdProp, QLatin1String("wallpaper"));
+        if (bodyWallpaper) {
+            file->addAction(actWallpaper);
+            decorate(actWallpaper, "monitor", QString(), QString(), false, false);
+            actWallpaper->setProperty(CtxMenu::kIdProp, QLatin1String("wallpaper"));
+        }
         if (vis("parent_copymore")) {
             reuse(file, actCopyToFolder, "folder-copy",
                   AppMenu::label(QLatin1String("copy_folder")), QString(), false, "copy_folder");
@@ -4120,10 +4204,12 @@ QMenu *MainWindow::buildContextMenu()
             reuse(file, actOpenWithEditor, "image-edit", QString(), QStringLiteral("Ctrl+E"), false,
                   "open_editor");
         }
-        file->addAction(actPrint);
-        decorate(actPrint, "printer", AppMenu::label(QLatin1String("print")),
-                 QString(), false, false);
-        actPrint->setProperty(CtxMenu::kIdProp, QLatin1String("print"));
+        if (bodyPrint) {
+            file->addAction(actPrint);
+            decorate(actPrint, "printer", AppMenu::label(QLatin1String("print")),
+                     QString(), false, false);
+            actPrint->setProperty(CtxMenu::kIdProp, QLatin1String("print"));
+        }
         file->addAction(actPrintPreview);
         decorate(actPrintPreview, "printer", AppMenu::label(QLatin1String("print_preview")),
                  QString(), false, false);
@@ -4134,7 +4220,9 @@ QMenu *MainWindow::buildContextMenu()
 
     // —— 危险操作（根组总开关控制「删除」行与顶部快捷区删除按钮）——
     // 删除已在快捷区渲染时，正文不再重复；group_danger 的开关仍决定两者是否可用。
-    const bool bodyDelete = vis("delete_file") && !quickIds.contains(QLatin1String("delete_file"));
+    const bool bodyDelete = vis("delete_file")
+                            && !AppMenu::bodyHiddenByQuick(quickIds,
+                                                           QLatin1String("delete_file"));
     if (bodyDelete) {
         beforeItem();
         // 无图禁用（设计 06）；危险行样式（图标危险色、悬停低饱和危险底），
@@ -4147,9 +4235,11 @@ QMenu *MainWindow::buildContextMenu()
     pendingSep = true;
 
     // —— 应用（根组总开关控制整段；设置… 组内固定显示，锁标记说明固定入口）——
-    // 「设置…」已由快捷区承担时正文不重复；但设置是 critical 入口，快捷区恒有，
-    // 因此 group_app 被配置关掉时仍能从这里/自愈日志确认恢复路径存在。
-    const bool bodySettings = vis("settings") && !quickIds.contains(QLatin1String("settings"));
+    // 「设置…」进快捷区时正文不重复；settings 是 critical 入口，appMenuVisible
+    // 恒为 true，因此「快捷区里有 / 正文原位有」必居其一，恢复路径永不丢失。
+    const bool bodySettings = vis("settings")
+                              && !AppMenu::bodyHiddenByQuick(quickIds,
+                                                             QLatin1String("settings"));
     const bool bodyApp = bodySettings || vis("about") || vis("close_window") || vis("quit");
     if (bodyApp) {
         beforeItem();
@@ -4171,8 +4261,9 @@ QMenu *MainWindow::buildContextMenu()
         }
     }
 
-    // 快捷区在函数前段按固定顺序组装完毕（独立 QAction，最多五项）；全不可用时
-    // setQuickActions 收到空列表，整行与下方分隔一并省略。
+    // 快捷区在上文按 config/appmenu/quick_actions 的顺序组装完毕（独立 QAction，
+    // 最多 5 项，全被大纲关掉/清空时 setQuickActions 收到空列表：整行与下方
+    // 分隔一并省略，菜单回到纯正文）。
     menu->setQuickActions(quick);
 
     UiStyle::polishMenu(menu);
@@ -9356,6 +9447,25 @@ void MainWindow::runSmokeCommand(const QString &cmd)
             }
         }
     }
+    // quickcfg:<id/id/... | empty | default> —— 回归前置：直接改顶部快捷区配置。
+    //   用 '/' 分隔 id：逗号是 --smoke 的命令分隔符，这里不能再抢。
+    //   id/id/... = 自定义顺序（内部仍归一化：去重 / 过滤非法 / 截断 5 项）
+    //   empty     = 显式清空（整行与分隔线消失）
+    //   default   = 删键，回到出厂五项
+    // 下一次 buildContextMenu() 即生效（配置每次弹菜单现读，不缓存）。
+    else if (c.startsWith(QLatin1String("quickcfg:"))) {
+        const QString arg = c.mid(9);
+        if (arg == QLatin1String("default")) {
+            Config::instance().settings().remove(
+                QStringLiteral("config/appmenu/quick_actions"));
+            Config::instance().settings().sync();
+        } else if (arg == QLatin1String("empty")) {
+            Config::instance().setAppMenuQuickActions({});
+        } else {
+            Config::instance().setAppMenuQuickActions(
+                arg.split(QLatin1Char('/'), Qt::SkipEmptyParts));
+        }
+    }
     // ctxquickhover:<n> —— 弹出菜单并把**真实光标**移到快捷区第 n 个按钮上，
     // 截图验收普通悬停（12）与删除悬停（15，Tooltip 同帧可见）。
     else if (c.startsWith(QLatin1String("ctxquickhover:"))) {
@@ -10626,8 +10736,8 @@ void MainWindow::runSmokeCommand(const QString &cmd)
                 };
             dump(menu, 0, QString());
             ts << "commands=" << seq << '\n';
-            // 顶部快捷区（解冻增量 2026-11-14）：按钮与正文共用 QAction，
-            // 这里导出每个按钮的绑定动作/可用/勾选/几何，供同步断言。
+            // 顶部快捷区：每个按钮是独立 QAction（#88 起顺序/内容由配置决定，
+            // 不与正文共用实例），这里导出绑定 id / 可用 / 勾选 / 几何，供同步断言。
             if (auto *root = qobject_cast<CtxMenu *>(menu); root && root->hasQuickArea()) {
                 const QList<QAction *> quickActs = root->quickActions();
                 ts << "quick=" << quickActs.size() << '\n';
@@ -11059,6 +11169,54 @@ void MainWindow::runSmokeCommand(const QString &cmd)
         }
     }
     else if (c == QLatin1String("report")) {
+        // 顶部快捷区探针（#88 回归断言）：只描述**当前弹出的**右键菜单，没弹层时
+        // 各字段给 -1，避免把上一次的残留当成本次结果。
+        QStringList ctxQuick;
+        QStringList ctxBody;
+        int ctxQuickCount = -1;
+        int ctxDup = 0;
+        int ctxWidth = -1;
+        bool ctxTopInBody = false;
+        bool ctxSettings = false;
+        if (auto *ctx = qobject_cast<CtxMenu *>(QApplication::activePopupWidget())) {
+            for (QAction *a : ctx->quickActions()) {
+                const QString id = a->property(CtxMenu::kIdProp).toString();
+                if (!id.isEmpty()) {
+                    ctxQuick << id;
+                }
+            }
+            ctxQuickCount = int(ctxQuick.size());
+            ctxWidth = ctx->width();
+            std::function<void(QMenu *)> collect = [&](QMenu *m) {
+                for (QAction *a : m->actions()) {
+                    if (a->isSeparator()) {
+                        continue;
+                    }
+                    const QString id = a->property(CtxMenu::kIdProp).toString();
+                    if (!id.isEmpty()) {
+                        ctxBody << id;
+                    }
+                    if (a->menu()) {
+                        collect(a->menu());
+                    }
+                }
+            };
+            collect(ctx);
+            for (const QString &id : std::as_const(ctxBody)) {
+                if (ctxQuick.contains(id)) {
+                    ++ctxDup;   // 同一命令同时出现在快捷区与正文 = 去重漏了
+                }
+                if (id == QLatin1String("always_on_top")) {
+                    ctxTopInBody = true;
+                }
+                if (id == QLatin1String("settings")) {
+                    ctxSettings = true;
+                }
+            }
+            if (ctxQuick.contains(QStringLiteral("settings"))) {
+                ctxSettings = true;
+            }
+        }
         QFile f(QStringLiteral("Temp/zoom-report.txt"));
         if (f.open(QIODevice::Append | QIODevice::Text)) {
             QTextStream ts(&f);
@@ -11137,6 +11295,19 @@ void MainWindow::runSmokeCommand(const QString &cmd)
                // popuptop 表示它是顶栏自有菜单。两者都不参与显隐判定本身。
                << " popup=" << (QApplication::activePopupWidget() ? 1 : 0)
                << " popuptop=" << (isTopBarPopup(QApplication::activePopupWidget()) ? 1 : 0)
+               // 顶部快捷区（#88）：ctxquick=实际格数 / ctxquickids=渲染顺序 /
+               // ctxdup=同一 id 在正文重复出现的次数（必须 0）/
+               // ctxbodytop=置顶是否在正文（快捷区没它时应为 1）/
+               // ctxsettings=设置入口可达（快捷区或正文原位，critical 入口必须 1）/
+               // ctxwin=弹出菜单宽度（5 格与更少格数的收窄断言）
+               << " ctxquick=" << ctxQuickCount
+               << " ctxquickids=" << (ctxQuick.isEmpty()
+                                         ? QStringLiteral("-")
+                                         : ctxQuick.join(QLatin1Char('/')))
+               << " ctxdup=" << ctxDup
+               << " ctxbodytop=" << (ctxTopInBody ? 1 : 0)
+               << " ctxsettings=" << (ctxSettings ? 1 : 0)
+               << " ctxwin=" << ctxWidth
                // 信息 HUD 状态机（Tab-HUD 回归断言用）：hud= 有效可见（关闭动画
                // 85ms 窗口内不算），menuhud= 菜单勾选态，hudfold= 直方图折叠，
                // hudgeo= 浮层几何 x,y,w,h（锚点/宽度约束验收）

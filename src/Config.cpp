@@ -956,6 +956,63 @@ bool Config::contextCopy() const
     return m_settings.value(QStringLiteral("config/context_copy"), true).toBool();
 }
 
+QStringList Config::appMenuQuickActions() const
+{
+    const QString key = QStringLiteral("config/appmenu/quick_actions");
+    // 缺键 = 首次安装 / 旧配置升级 / 恢复默认：出厂五项。
+    if (!m_settings.contains(key)) {
+        return AppMenu::defaultQuickActions();
+    }
+    // 显式空串 = 用户主动清空快捷区：整行与下方分隔线一起消失，不回落到默认。
+    // INI 里逗号分隔的同名键也可能被 QSettings 读成 QStringList（多值写法），
+    // 两种形态都要接住，否则升级到新版会把用户的顺序读丢。
+    const QVariant stored = m_settings.value(key);
+    QStringList parts;
+    if (stored.metaType().id() == QMetaType::QStringList) {
+        parts = stored.toStringList();
+    } else {
+        parts = stored.toString().split(QLatin1Char(','), Qt::SkipEmptyParts);
+    }
+    return AppMenu::normalizeQuickActions(parts);
+}
+
+bool Config::setAppMenuQuickActions(const QStringList &ids)
+{
+    const QString key = QStringLiteral("config/appmenu/quick_actions");
+    const QStringList normalized = AppMenu::normalizeQuickActions(ids);
+    m_settings.setValue(key, normalized.join(QLatin1Char(',')));
+    m_settings.sync();
+    return m_settings.status() == QSettings::NoError;
+}
+
+bool Config::appMenuQuickVisible(const QString &id) const
+{
+    // 设置… 是防呆关键入口：任何配置下快捷格都在。
+    if (AppMenu::isCriticalEntry(id)) {
+        return true;
+    }
+    const AppMenu::Node *node = AppMenu::find(id);
+    if (!node) {
+        return false;
+    }
+    // 本项开关（有独立开关时）：用户在大纲里关掉 = 快捷格也摘掉。
+    if (AppMenu::ownsSwitch(*node) && !appMenuOwnVisible(id)) {
+        return false;
+    }
+    // 祖先：分组 / 根组总开关照旧生效；Parent 是「正文二级菜单入口」的开关
+    // （如「图像旋转」出厂关闭），不该拦用户显式放进快捷区的旋转命令。
+    for (QString p = AppMenu::parentOf(id); !p.isEmpty(); p = AppMenu::parentOf(p)) {
+        const AppMenu::Node *parent = AppMenu::find(p);
+        if (parent && parent->kind == AppMenu::Parent) {
+            continue;
+        }
+        if (!appMenuOwnVisible(p)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool Config::appMenuOwnVisible(const QString &id) const
 {
     // 防呆关键入口（设置…）永不可被配置隐藏：无论库里存了什么值都强制可见。

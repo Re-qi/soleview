@@ -905,6 +905,18 @@ if(BUILD_TESTING)
     add_test(NAME dock-savepending.pure COMMAND soleview-dock-savepending-test)
     soleview_reset_integrity_label(soleview-dock-savepending-test)
 
+    # #88 升级版：右键菜单顶部快捷区（最多 5 项可自定义）。只测纯函数与配置层
+    # （出厂五项 / 候选池 / 归一化 / 缺键与显式空串 / 恢复默认 / 正文去重规则），
+    # 配置文件写进 QTemporaryDir，不碰真实 AppData。
+    add_executable(soleview-ctxmenu-quick-test
+        tests/unit/ctxmenu_quick_test.cpp
+        src/Config.cpp
+        src/DockLayout.cpp)
+    target_include_directories(soleview-ctxmenu-quick-test PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR}/shared)
+    target_link_libraries(soleview-ctxmenu-quick-test PRIVATE Qt6::Gui)
+    add_test(NAME ctxmenu-quick.pure COMMAND soleview-ctxmenu-quick-test)
+    soleview_reset_integrity_label(soleview-ctxmenu-quick-test)
+
     add_executable(soleview-rotate-save-migration-test tests/unit/rotate_save_migration_test.cpp src/Config.cpp src/DockLayout.cpp)
     target_include_directories(soleview-rotate-save-migration-test PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR}/shared)
     target_link_libraries(soleview-rotate-save-migration-test PRIVATE Qt6::Gui)

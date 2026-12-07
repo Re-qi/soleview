@@ -5657,6 +5657,10 @@ struct OutlineState {
     void refresh() const
     {
         const Config &config = Config::instance();
+        // 顶部快捷区当前项（#88）：现读配置，只用于在大纲行说明里点出
+        // 「这一项已在快捷区、开关也会同时摘掉快捷格」，不改变可见性语义。
+        const QStringList quickIds =
+            AppMenu::normalizeQuickActions(config.appMenuQuickActions());
         for (const OutlineRow &item : rows) {
             bool visible = query.isEmpty() || searchPath.contains(item.id);
             QString disabledBy;
@@ -5668,8 +5672,19 @@ struct OutlineState {
             }
             const bool inactive = !disabledBy.isEmpty();
             const bool groupOff = item.group && !config.appMenuOwnVisible(item.id);
+            // 已在顶部快捷区的单命令：说明里补一句，避免用户以为「正文关掉了、
+            // 菜单里也没有」，也提前告知关开关会同时摘掉快捷格。
+            const bool inQuick = !item.group
+                                 && AppMenu::isQuickCandidate(item.id)
+                                 && AppMenu::bodyHiddenByQuick(quickIds, item.id);
+            QString summary = item.summary;
+            if (inQuick) {
+                summary = summary.isEmpty()
+                    ? SettingsDialog::tr("在顶部快捷区；关掉开关会同时摘掉快捷格。")
+                    : summary + SettingsDialog::tr(" 另在顶部快捷区。");
+            }
             item.desc->setText(groupOff ? SettingsDialog::tr("总开关已关闭，可展开查看子项。")
-                                        : item.summary);
+                                        : summary);
             const bool hit = !query.isEmpty() && item.label.contains(query, Qt::CaseInsensitive);
             item.row->setVisible(visible);
             item.row->setMatchHit(hit);
@@ -5713,6 +5728,178 @@ struct OutlineState {
         table->setMaximumHeight(header->height() + margins.top()
                                 + contentHeight + margins.bottom());
     }
+};
+
+// ---------------------------------------------------------------------------
+// 顶部快捷区槽位条（#88 2026-12-07）
+// ---------------------------------------------------------------------------
+// 一条「最多 5 格」的紧凑预览：每格 18px 线性图标 + 短标签，选中格描边，
+// 悬停格浅底，空格时画一句空态说明（整行在真实菜单里会一起消失）。
+// 只负责呈现与「选哪一格」，顺序 / 增删由页面上的「上移 / 下移 / 移除 / 添加」
+// 驱动，写盘统一走 SettingsDialog::writeValues（与大纲开关同一条入口）。
+class QuickSlotStrip : public QWidget
+{
+public:
+    explicit QuickSlotStrip(QWidget *parent) : QWidget(parent)
+    {
+        setObjectName(QStringLiteral("appMenuQuickStrip"));
+        setAttribute(Qt::WA_Hover);
+        setFocusPolicy(Qt::StrongFocus);
+        setFixedHeight(kSlotH);
+        setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    }
+
+    QStringList ids;
+    int selected = -1;                      // 当前选中格（-1 = 无）
+    std::function<void(int)> onSelect;      // 点击 / ←→ 改选后回告页面
+
+    void setIds(const QStringList &next, int keepSelected)
+    {
+        ids = next;
+        selected = ids.isEmpty() ? -1 : qBound(0, keepSelected, int(ids.size()) - 1);
+        setFixedWidth(sizeHint().width());
+        update();
+    }
+
+    QSize sizeHint() const override
+    {
+        const int cells = qMax(1, int(ids.size()));
+        return QSize(kSlotPad * 2 + cells * kSlotW + (cells - 1) * kSlotGap, kSlotH);
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        const QFont f = UiStyle::font(11);
+        p.setFont(f);
+        const QFontMetrics fm(f);
+        const QColor ink = UiStyle::fluent::textColor();
+        const QColor desc = UiStyle::fluent::descColor();
+        if (ids.isEmpty()) {
+            p.setPen(QPen(desc));
+            p.drawText(rect().adjusted(kSlotPad, 0, -kSlotPad, 0),
+                       Qt::AlignLeft | Qt::AlignVCenter,
+                       SettingsDialog::tr("尚未选择快捷项：这一行会整个隐藏。"));
+            return;
+        }
+        for (int i = 0; i < ids.size(); ++i) {
+            const QRect cell = cellRect(i);
+            p.setPen(Qt::NoPen);
+            if (i == m_hovered) {
+                p.setBrush(UiStyle::fluent::hoverColor());
+                p.drawRoundedRect(QRectF(cell), 6, 6);
+            } else {
+                p.setBrush(QColor(UiStyle::fluent::outlineAlt()));
+                p.drawRoundedRect(QRectF(cell), 6, 6);
+            }
+            if (i == selected) {
+                p.setBrush(Qt::NoBrush);
+                p.setPen(QPen(QColor(UiStyle::fluent::focus()), 2));
+                p.drawRoundedRect(QRectF(cell).adjusted(1, 1, -1, -1), 6, 6);
+            }
+            const AppMenu::QuickItem *quick = AppMenu::findQuickItem(ids.at(i));
+            const QPixmap px = MenuIcons::pixmap(
+                quick ? QLatin1String(quick->icon) : QStringLiteral("image"), ink, 18);
+            p.drawPixmap(cell.left() + (cell.width() - 18) / 2, cell.top() + 6, px);
+            p.setPen(QPen(ink));
+            const QString text =
+                fm.elidedText(AppMenu::quickLabel(ids.at(i)), Qt::ElideRight, cell.width() - 6);
+            p.drawText(cell.adjusted(3, 0, -3, -4), Qt::AlignHCenter | Qt::AlignBottom, text);
+        }
+    }
+
+    void mousePressEvent(QMouseEvent *e) override
+    {
+        if (e->button() != Qt::LeftButton) {
+            QWidget::mousePressEvent(e);
+            return;
+        }
+        const int idx = indexAt(e->position().toPoint());
+        if (idx >= 0) {
+            selected = idx;
+            update();
+            if (onSelect) {
+                onSelect(idx);
+            }
+        }
+    }
+
+    void mouseMoveEvent(QMouseEvent *e) override
+    {
+        const int idx = indexAt(e->position().toPoint());
+        if (idx != m_hovered) {
+            m_hovered = idx;
+            update();
+        }
+        QWidget::mouseMoveEvent(e);
+    }
+
+    void leaveEvent(QEvent *e) override
+    {
+        m_hovered = -1;
+        update();
+        QWidget::leaveEvent(e);
+    }
+
+    void keyPressEvent(QKeyEvent *e) override
+    {
+        if (ids.isEmpty()) {
+            QWidget::keyPressEvent(e);
+            return;
+        }
+        int next = selected;
+        switch (e->key()) {
+        case Qt::Key_Left:  next = qMax(0, selected - 1); break;
+        case Qt::Key_Right: next = qMin(int(ids.size()) - 1, selected + 1); break;
+        case Qt::Key_Home:  next = 0; break;
+        case Qt::Key_End:   next = int(ids.size()) - 1; break;
+        default: QWidget::keyPressEvent(e); return;
+        }
+        selected = next;
+        update();
+        if (onSelect) {
+            onSelect(selected);
+        }
+        e->accept();
+    }
+
+    void focusInEvent(QFocusEvent *e)
+    {
+        QWidget::focusInEvent(e);
+        update();
+    }
+
+    void focusOutEvent(QFocusEvent *e)
+    {
+        QWidget::focusOutEvent(e);
+        update();
+    }
+
+private:
+    QRect cellRect(int index) const
+    {
+        return QRect(kSlotPad + index * (kSlotW + kSlotGap),
+                     (height() - kSlotCellH) / 2, kSlotW, kSlotCellH);
+    }
+
+    int indexAt(const QPoint &pos) const
+    {
+        for (int i = 0; i < ids.size(); ++i) {
+            if (cellRect(i).contains(pos)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    static constexpr int kSlotW = 60;      // 单格宽（5 格 + 间距 ≈ 316）
+    static constexpr int kSlotH = 48;
+    static constexpr int kSlotCellH = 42;
+    static constexpr int kSlotGap = 4;
+    static constexpr int kSlotPad = 0;
+    int m_hovered = -1;
 };
 
 } // namespace
@@ -6051,6 +6238,193 @@ void SettingsDialog::buildAppMenuSections(QWidget *page)
     auto *pageLay = qobject_cast<QVBoxLayout *>(page->layout());
     const auto st = std::make_shared<OutlineState>();
     QSettings &settings = Config::instance().settings();
+
+    // ===================== 顶部快捷区自定义（#88 升级版 2026-12-07）=====================
+    // 位置：大纲与预览之上的一整条，用户不用在长长的可见性列表里翻找快捷设置。
+    // 组成：一条「最多 5 格」的槽位条（选中一格）+ 上移 / 下移 / 移除 + 候选下拉「添加」。
+    // 数据：唯一真源 config/appmenu/quick_actions（AppMenu::normalizeQuickActions 归一化，
+    //       Config 读写）。每次改动都即时写盘（与大纲开关共用 writeValues 入口，
+    //       「保存设置 / 取消」对两者一致：都是即时生效项），随后刷新槽位条、大纲
+    //       说明与右侧预览；「恢复默认菜单」会把整组复位回出厂五项。
+    auto *quickSec = new QWidget(page);
+    quickSec->setObjectName(QStringLiteral("pageSection"));
+    auto *quickSecLay = new QVBoxLayout(quickSec);
+    quickSecLay->setContentsMargins(0, 0, 0, 14);
+    quickSecLay->setSpacing(0);
+
+    auto *quickTitle = new QLabel(tr("顶部快捷区（最多 %1 项）").arg(AppMenu::kMaxQuickActions),
+                                  quickSec);
+    quickTitle->setObjectName(QStringLiteral("sectionTitle"));
+    quickTitle->setContentsMargins(kRowPadX, 0, 0, 0);
+    quickSecLay->addWidget(quickTitle);
+    quickSecLay->addSpacing(6);
+
+    auto *quickCard = new QFrame(quickSec);
+    quickCard->setObjectName(QStringLiteral("setGroup"));
+    auto *quickCardLay = new QVBoxLayout(quickCard);
+    quickCardLay->setContentsMargins(0, 0, 0, 0);
+    quickCardLay->setSpacing(0);
+    quickSecLay->addWidget(quickCard);
+
+    auto *slotRow = new QWidget(quickCard);
+    auto *slotLay = new QHBoxLayout(slotRow);
+    slotLay->setContentsMargins(kGenRowPadX, 12, kGenRowPadX, 8);
+    slotLay->setSpacing(8);
+    auto *strip = new QuickSlotStrip(slotRow);
+    strip->setAccessibleName(tr("顶部快捷区"));
+    slotLay->addWidget(strip, 0, Qt::AlignVCenter);
+
+    auto *countLab = new QLabel(slotRow);
+    countLab->setObjectName(QStringLiteral("setNote"));
+    slotLay->addWidget(countLab, 0, Qt::AlignVCenter);
+    slotLay->addStretch(1);
+
+    auto *upBtn = new QPushButton(tr("上移"), slotRow);
+    auto *downBtn = new QPushButton(tr("下移"), slotRow);
+    auto *removeBtn = new QPushButton(tr("移除"), slotRow);
+    for (QPushButton *b : {upBtn, downBtn, removeBtn}) {
+        b->setObjectName(QStringLiteral("genNeutral"));
+        b->setFixedHeight(kGenCtrlH);
+        b->setCursor(Qt::PointingHandCursor);
+        slotLay->addWidget(b, 0, Qt::AlignVCenter);
+    }
+    upBtn->setAccessibleName(tr("快捷区：上移选中项"));
+    downBtn->setAccessibleName(tr("快捷区：下移选中项"));
+    removeBtn->setAccessibleName(tr("快捷区：移除选中项"));
+    upBtn->setToolTip(tr("把选中的快捷项往前挪一格"));
+    downBtn->setToolTip(tr("把选中的快捷项往后挪一格"));
+    removeBtn->setToolTip(tr("从快捷区移出；该命令回到正文原位。"));
+    quickCardLay->addWidget(slotRow);
+
+    auto *addRow = new QWidget(quickCard);
+    auto *addLay = new QHBoxLayout(addRow);
+    addLay->setContentsMargins(kGenRowPadX, 0, kGenRowPadX, 10);
+    addLay->setSpacing(8);
+    auto *addLab = new QLabel(tr("从候选添加"), addRow);
+    addLay->addWidget(addLab, 0, Qt::AlignVCenter);
+    auto *addCombo = makePopupCombo(addRow);
+    addCombo->setObjectName(QStringLiteral("appMenuQuickAdd"));
+    addCombo->setMinimumWidth(132);
+    addCombo->setCursor(Qt::PointingHandCursor);
+    addCombo->setAccessibleName(tr("快捷区候选命令"));
+    addLay->addWidget(addCombo, 0, Qt::AlignVCenter);
+    auto *addBtn = new QPushButton(tr("添加"), addRow);
+    addBtn->setObjectName(QStringLiteral("genNeutral"));
+    addBtn->setFixedHeight(kGenCtrlH);
+    addBtn->setCursor(Qt::PointingHandCursor);
+    addBtn->setAccessibleName(tr("快捷区：添加候选命令"));
+    addLay->addWidget(addBtn, 0, Qt::AlignVCenter);
+    auto *fullLab = new QLabel(tr("已满 %1 项，需先移除一项").arg(AppMenu::kMaxQuickActions),
+                               addRow);
+    fullLab->setObjectName(QStringLiteral("setNote"));
+    addLay->addWidget(fullLab, 0, Qt::AlignVCenter);
+    addLay->addStretch(1);
+    quickCardLay->addWidget(addRow);
+
+    auto *quickHint = new QLabel(
+        tr("进入顶部快捷区的项会自动从正文隐藏，避免重复；移出后回到正文原位。"),
+        quickCard);
+    quickHint->setObjectName(QStringLiteral("setNote"));
+    quickHint->setWordWrap(true);
+    quickHint->setContentsMargins(kGenRowPadX, 0, kGenRowPadX, 10);
+    quickCardLay->addWidget(quickHint);
+    pageLay->insertWidget(0, quickSec);
+
+    // 槽位条 → 页面：刷新显示态与三个按钮 / 候选下拉的可用性。
+    std::function<void(int)> refreshQuick;
+    refreshQuick = [=](int keepSelected) {
+        const QStringList ids = Config::instance().appMenuQuickActions();
+        strip->setIds(ids, keepSelected);
+        countLab->setText(tr("%1 / %2").arg(ids.size()).arg(AppMenu::kMaxQuickActions));
+
+        // 候选池只列「还没进快捷区」的命令，顺序沿用目录顺序（稳定、好找）。
+        const QString prev = addCombo->currentData().toString();
+        addCombo->clear();
+        for (const AppMenu::QuickItem &item : AppMenu::kQuickCandidates) {
+            const QString id = QLatin1String(item.id);
+            if (ids.contains(id)) {
+                continue;
+            }
+            addCombo->addItem(AppMenu::quickLabel(id), id);
+        }
+        const int prevIndex = addCombo->findData(prev);
+        if (prevIndex >= 0) {
+            addCombo->setCurrentIndex(prevIndex);
+        }
+
+        const int selected = strip->selected;
+        const bool full = ids.size() >= AppMenu::kMaxQuickActions;
+        const bool canAdd = !full && addCombo->count() > 0;
+        addCombo->setEnabled(canAdd);
+        addBtn->setEnabled(canAdd);
+        fullLab->setVisible(full || addCombo->count() == 0);
+        if (addCombo->count() == 0 && !full) {
+            fullLab->setText(tr("候选已全部进入快捷区"));
+        }
+        upBtn->setEnabled(selected > 0);
+        downBtn->setEnabled(selected >= 0 && selected + 1 < ids.size());
+        removeBtn->setEnabled(selected >= 0);
+        countLab->setToolTip(full ? tr("已满 %1 项：先移除一项，或把多余项挪回正文。")
+                                        .arg(AppMenu::kMaxQuickActions)
+                                 : QString());
+    };
+
+    // 统一提交：归一化 → 写盘（失败弹一次）→ 刷新槽位条与预览。
+    auto commitQuick = [=](const QStringList &want, int keepSelected) {
+        const QStringList normalized = AppMenu::normalizeQuickActions(want);
+        QString error;
+        if (!writeValues({{QStringLiteral("appmenu/quick_actions"),
+                           normalized.join(QLatin1Char(','))}}, false, &error)) {
+            QMessageBox::warning(this, tr("查看器右键菜单"), error);
+        }
+        refreshQuick(keepSelected);
+        refreshAppMenuPreview(false);
+        if (st->table) {
+            st->refresh();   // 大纲行的「在顶部快捷区」说明随内容变化
+        }
+    };
+
+    strip->onSelect = [refreshQuick](int index) { refreshQuick(index); };
+
+    connect(upBtn, &QPushButton::clicked, this, [=]() {
+        const int at = strip->selected;
+        QStringList ids = Config::instance().appMenuQuickActions();
+        if (at <= 0 || at >= ids.size()) {
+            return;
+        }
+        ids.move(at, at - 1);
+        commitQuick(ids, at - 1);
+    });
+    connect(downBtn, &QPushButton::clicked, this, [=]() {
+        const int at = strip->selected;
+        QStringList ids = Config::instance().appMenuQuickActions();
+        if (at < 0 || at + 1 >= ids.size()) {
+            return;
+        }
+        ids.move(at, at + 1);
+        commitQuick(ids, at + 1);
+    });
+    connect(removeBtn, &QPushButton::clicked, this, [=]() {
+        const int at = strip->selected;
+        QStringList ids = Config::instance().appMenuQuickActions();
+        if (at < 0 || at >= ids.size()) {
+            return;
+        }
+        ids.removeAt(at);
+        commitQuick(ids, qMin(at, int(ids.size()) - 1));
+    });
+    connect(addBtn, &QPushButton::clicked, this, [=]() {
+        const QString id = addCombo->currentData().toString();
+        QStringList ids = Config::instance().appMenuQuickActions();
+        if (id.isEmpty() || ids.size() >= AppMenu::kMaxQuickActions) {
+            return;
+        }
+        ids.append(id);
+        commitQuick(ids, int(ids.size()) - 1);
+    });
+    refreshQuick(-1);
+    // ===================== 顶部快捷区自定义（结束） =====================
+
 
     // 2026-11-17 注释精简：分组只数个数、父组只罗列子项、叶子只换说法的一律不写说明；
     // 常驻说明只留三类——父组关闭后的影响、固定项不能关的原因、随某总开关显隐的依赖。
@@ -6428,7 +6802,7 @@ void SettingsDialog::buildAppMenuSections(QWidget *page)
         });
     });
 
-    connect(reset, &QPushButton::clicked, this, [this, st]() {
+    connect(reset, &QPushButton::clicked, this, [this, st, refreshQuick]() {
         if (!Config::instance().resetAppMenuVisibility()) {
             QMessageBox::warning(this, tr("查看器右键菜单"), tr("无法恢复默认菜单，配置未写入。"));
             return;
@@ -6439,6 +6813,9 @@ void SettingsDialog::buildAppMenuSections(QWidget *page)
                 item.toggle->setChecked(AppMenu::defaultOn(item.id));
             }
         }
+        // 同一组复位也包含 config/appmenu/quick_actions：快捷区回到出厂五项
+        // （打开 / 复制 / 重命名 / 删除 / 设置），槽位条与预览同步刷新。
+        refreshQuick(-1);
         st->refresh();
         refreshAppMenuPreview(false);
     });
@@ -6908,6 +7285,27 @@ void SettingsDialog::refreshAppMenuPreview(bool relayout)
     bool hasContent = false;      // 已有可见入口（决定要不要画分段线）
     bool segmentStarted = true;   // 当前分段是否已经开始
 
+    // 顶部快捷区（#88）：预览顶端一条「顶部快捷区（N 项）」入口，点开就是快捷格
+    // 里的命令；进了快捷区的命令正文不再重复（与真实菜单同一套去重规则），
+    // 所以预览与实际弹出顺序一致。全部被关掉 / 用户清空时不画这一条。
+    const QStringList quickAll = AppMenu::normalizeQuickActions(cfg.appMenuQuickActions());
+    QStringList quickIds;
+    for (const QString &id : quickAll) {
+        if (!cfg.appMenuQuickVisible(id)) {
+            continue;
+        }
+        if (id == QLatin1String("copy_clipboard") && !cfg.contextCopy()) {
+            continue;
+        }
+        if (quickIds.size() >= AppMenu::kMaxQuickActions) {
+            break;
+        }
+        quickIds.append(id);
+    }
+    auto hiddenByQuick = [&quickIds](const QString &id) {
+        return AppMenu::bodyHiddenByQuick(quickIds, id);
+    };
+
     auto beginSegment = [&]() {
         if (hasContent && !segmentStarted) {
             AppMenuPreview::Row sep;
@@ -6919,7 +7317,7 @@ void SettingsDialog::refreshAppMenuPreview(bool relayout)
         segmentStarted = true;
     };
     auto addLeaf = [&](const AppMenu::Node &n) {
-        if (!visible(n)) {
+        if (!visible(n) || hiddenByQuick(QLatin1String(n.id))) {
             return;
         }
         beginSegment();
@@ -6932,12 +7330,12 @@ void SettingsDialog::refreshAppMenuPreview(bool relayout)
         }
         QVector<AppMenuPreview::Row> kids;
         for (const AppMenu::Node *c : AppMenu::childrenOf(QLatin1String(n.id))) {
-            if (!visible(*c)) {
+            if (!visible(*c) || hiddenByQuick(QLatin1String(c->id))) {
                 continue;
             }
             if (c->kind == AppMenu::Parent) {
                 for (const AppMenu::Node *gc : AppMenu::childrenOf(QLatin1String(c->id))) {
-                    if (visible(*gc)) {
+                    if (visible(*gc) && !hiddenByQuick(QLatin1String(gc->id))) {
                         kids.append(makeRow(*gc, false));
                     }
                 }
@@ -6954,6 +7352,28 @@ void SettingsDialog::refreshAppMenuPreview(bool relayout)
         children.insert(row.id, kids);
         hasContent = true;
     };
+
+    if (!quickIds.isEmpty()) {
+        // 快捷区分组行：图标用 grid（与「分组显示」同一族），点开看 5 格内容。
+        AppMenuPreview::Row quickRow;
+        quickRow.id = QStringLiteral("__quick__");
+        quickRow.label = tr("顶部快捷区（%1 项）").arg(quickIds.size());
+        quickRow.icon = QStringLiteral("grid");
+        quickRow.isGroup = true;
+        quickRow.enabled = true;
+        QVector<AppMenuPreview::Row> quickRows;
+        for (const QString &id : quickIds) {
+            if (const AppMenu::Node *n = AppMenu::find(id)) {
+                AppMenuPreview::Row r = makeRow(*n, false);
+                r.label = AppMenu::quickLabel(id);   // 与快捷格里同一短标签
+                quickRows.append(r);
+            }
+        }
+        level1.append(quickRow);
+        children.insert(quickRow.id, quickRows);
+        hasContent = true;
+        segmentStarted = true;   // 正文第一段之前补分段线，和真实菜单一致
+    }
 
     for (const AppMenu::Node *root : AppMenu::childrenOf(QString())) {
         if (!cfg.appMenuOwnVisible(QLatin1String(root->id))) {
