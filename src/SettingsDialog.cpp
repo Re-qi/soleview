@@ -9,6 +9,7 @@
 #include "DirectoryLoader.h"
 #include "LanguageRuntime.h"
 #include "PanoExtension.h"
+#include "LivePhotoExtension.h"
 #include "TileStore.h"
 
 #include "sole_config_keys.h"
@@ -5953,18 +5954,72 @@ void SettingsDialog::buildExtensionsPage(QWidget *page)
                     "2:1 宽图只在右键提供「尝试以 360° 查看」。"
                     "局部裁切、其它投影与相片拼接不在本版。"));
 
+    // —— 第二张卡片：实况照片扩展（B1 / Issue #12）——
+    // 与上一张同构：左侧名称与用途，右侧状态 + 进度竖排、动作按钮单列；
+    // 两个组件的状态都只认文件事实，卡片之间互不影响（可以只装其中一个）。
+    SettingRowParts liveRow = addSettingRow(
+        sec, tr("实况照片扩展（Live / Motion Photo）"),
+        tr("播放 iPhone/Android 实况照片里的动态片段，可逐帧选存 PNG/JPEG、无损导出原始视频；"
+           "独立进程运行，缺失时主程序仍可查看实况静图并直接导出视频。"));
+    m_liveExtRow = liveRow.row;
+
+    auto *liveStatusBox = new QWidget(liveRow.row);
+    liveStatusBox->setObjectName(QStringLiteral("extStatusBox"));
+    liveStatusBox->setMinimumWidth(100);
+    auto *lsv = new QVBoxLayout(liveStatusBox);
+    lsv->setContentsMargins(0, 0, 0, 0);
+    lsv->setSpacing(4);
+
+    m_liveExtStatus = new QLabel(liveStatusBox);
+    m_liveExtStatus->setObjectName(QStringLiteral("rowTag"));
+    m_liveExtStatus->setWordWrap(false);
+    m_liveExtStatus->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    lsv->addWidget(m_liveExtStatus, 0, Qt::AlignRight);
+
+    m_liveExtProgress = new QProgressBar(liveStatusBox);
+    m_liveExtProgress->setRange(0, 100);
+    m_liveExtProgress->setValue(0);
+    m_liveExtProgress->setTextVisible(false);
+    m_liveExtProgress->setFixedWidth(96);
+    m_liveExtProgress->setFixedHeight(6);
+    m_liveExtProgress->setAccessibleName(tr("实况组件下载进度"));
+    lsv->addWidget(m_liveExtProgress, 0, Qt::AlignRight);
+
+    liveRow.controls->addWidget(liveStatusBox, 0, Qt::AlignVCenter);
+
+    m_liveExtAction = addButton(liveRow.row, tr("安装"));
+    m_liveExtAction->setAccessibleName(tr("实况照片扩展：安装"));
+    liveRow.controls->addWidget(m_liveExtAction, 0, Qt::AlignVCenter);
+    connect(m_liveExtAction, &QPushButton::clicked, this,
+            &SettingsDialog::onLiveExtensionsAction);
+
+    addHint(sec, tr("范围：Android Motion Photo（Google 新旧 XMP、Samsung 标记、同 stem 侧车）"
+                    "与 Apple 实况图（.livp 压缩容器、HEIC/JPG + MOV 侧车）。"
+                    "视频解码走系统 Media Foundation，不随包分发解码 DLL；"
+                    "系统缺 HEVC 扩展时组件会提示改用「导出动态视频…」。"));
+    addHint(sec, tr("首版默认静音：只做画面、逐帧选存与无损导出；"
+                    "主程序即便不装本组件，也能在右键菜单直接导出原始动态视频。"));
+
     // —— 组件信息（安装位置 / 下载源，只读）——
     // 长路径与长地址放「说明行」而不是控件列：控件列整页同宽，塞长路径会把
     // 同页其它行的文字列一起挤窄。
     QWidget *info = beginSection(page, tr("组件信息"));
-    addSettingRow(info, tr("安装位置"),
+    addSettingRow(info, tr("全景组件位置"),
                   QDir::toNativeSeparators(PanoExt::Manager::exePath()));
+    addSettingRow(info, tr("实况组件位置"),
+                  QDir::toNativeSeparators(LivePhotoExt::Manager::exePath()));
     m_extWhereHint = addHint(info, QString());
+    m_liveExtWhereHint = addHint(info, QString());
 
     QWidget *secSource = beginSection(page, tr("下载源"));
-    addSettingRow(secSource, tr("组件包地址"),
+    addSettingRow(secSource, tr("全景组件包"),
                   [this]() {
                       const QString source = PanoExt::Manager::instance().sourceUrl();
+                      return source.isEmpty() ? tr("未配置") : source;
+                  }());
+    addSettingRow(secSource, tr("实况组件包"),
+                  [this]() {
+                      const QString source = LivePhotoExt::Manager::instance().sourceUrl();
                       return source.isEmpty() ? tr("未配置") : source;
                   }());
     addHint(secSource,
@@ -5972,10 +6027,14 @@ void SettingsDialog::buildExtensionsPage(QWidget *page)
                "未配置地址可运行安装包勾选该组件，或在 config.ini 写入 "
                "config/ext/pano_source（支持 http(s) 与本地 file:// 测试源）。"));
     addHint(secSource,
+            tr("实况组件对应 config/ext/live_source（或环境变量 SOLEVIEW_LIVE_SOURCE），"
+               "规则与全景组件一致。"));
+    addHint(secSource,
             tr("下载包须带同址 .sha256 摘要，校验通过才落盘；取消、断网、摘要不符"
                "都保留原有可用状态。卸载只删组件自身文件，不碰主程序与设置。"));
 
     refreshExtensionsPage();
+    refreshLiveExtensionRow();
 
     // 安装/取消/卸载/失败都从组件管理器广播，页面开着时即时刷新。
     auto &mgr = PanoExt::Manager::instance();
@@ -5983,6 +6042,12 @@ void SettingsDialog::buildExtensionsPage(QWidget *page)
             [this]() { refreshExtensionsPage(); });
     connect(&mgr, &PanoExt::Manager::progressChanged, this,
             [this](int) { refreshExtensionsPage(); });
+
+    auto &liveMgr = LivePhotoExt::Manager::instance();
+    connect(&liveMgr, &LivePhotoExt::Manager::changed, this,
+            [this]() { refreshLiveExtensionRow(); });
+    connect(&liveMgr, &LivePhotoExt::Manager::progressChanged, this,
+            [this](int) { refreshLiveExtensionRow(); });
 
     applyPageRhythm(page);
 }
@@ -6187,9 +6252,103 @@ void SettingsDialog::refreshExtensionsPage()
     }
 }
 
-void SettingsDialog::onExtensionsAction()
+// 实况卡片刷新：与全景卡片同一套状态语义（只认文件事实），但文案与操作各自独立。
+void SettingsDialog::refreshLiveExtensionRow()
 {
-    auto &mgr = PanoExt::Manager::instance();
+    if (!m_liveExtStatus || !m_liveExtAction || !m_liveExtProgress) {
+        return;   // 页面还没建（懒构建）
+    }
+    const LivePhotoExt::Status st = LivePhotoExt::Manager::instance().status();
+    QString stateText;
+    const char *color = UiStyle::fluent::desc();
+    QString actionText = tr("安装");
+
+    switch (st.state) {
+    case LivePhotoExt::State::Installing:
+        stateText = st.percent > 0 ? tr("安装中 %1%").arg(st.percent)
+                                   : tr("正在连接下载源");
+        actionText = tr("取消");
+        color = UiStyle::fluent::statusWarn();
+        m_liveExtProgress->setVisible(true);
+        m_liveExtProgress->setValue(st.percent);
+        break;
+    case LivePhotoExt::State::Installed:
+        stateText = st.compatible ? tr("已安装 %1").arg(st.version)
+                                  : tr("已安装 %1（版本不兼容）").arg(st.version);
+        actionText = tr("卸载");
+        color = st.compatible ? UiStyle::fluent::statusOk() : UiStyle::fluent::statusWarn();
+        m_liveExtProgress->setVisible(false);
+        break;
+    case LivePhotoExt::State::Failed:
+        stateText = tr("安装失败");
+        actionText = tr("重试");
+        color = UiStyle::Danger;
+        m_liveExtProgress->setVisible(false);
+        break;
+    case LivePhotoExt::State::NotInstalled:
+    default:
+        stateText = tr("未安装");
+        actionText = tr("安装");
+        color = UiStyle::fluent::desc();
+        m_liveExtProgress->setVisible(false);
+        break;
+    }
+    if (!m_liveExtProgress->isVisible() && st.state == LivePhotoExt::State::Installing)
+        m_liveExtProgress->setVisible(true);
+
+    m_liveExtStatus->setText(stateText);
+    m_liveExtStatus->setStyleSheet(
+        QStringLiteral("color:%1;font-size:11px;").arg(QLatin1String(color)));
+    m_liveExtStatus->setToolTip(st.state == LivePhotoExt::State::Failed ? st.error : stateText);
+    m_liveExtAction->setText(actionText);
+    m_liveExtAction->setEnabled(true);
+    m_liveExtLastStatusText = stateText;
+
+    if (m_liveExtWhereHint) {
+        const QString dir = QCoreApplication::applicationDirPath();
+        QString text;
+        if (st.state == LivePhotoExt::State::Failed)
+            text = tr("上次操作没有完成：%1").arg(st.error);
+        else if (st.state == LivePhotoExt::State::Installed)
+            text = tr("已装好，播放与逐帧选存都走这个独立进程；升级主程序不会动它。");
+        else if (st.state == LivePhotoExt::State::Installing)
+            text = tr("正在获取组件包：校验通过后才写入 %1。")
+                       .arg(QDir::toNativeSeparators(dir));
+        else
+            text = tr("尚未安装。不装也能查看实况静图、在右键直接导出动态视频；"
+                      "需要播放与逐帧选存时再装（安装目录需可写：%1）。")
+                       .arg(QDir::toNativeSeparators(dir));
+        m_liveExtWhereHint->setText(text);
+    }
+}
+
+void SettingsDialog::onLiveExtensionsAction()
+{
+    auto &mgr = LivePhotoExt::Manager::instance();
+    const LivePhotoExt::Status st = mgr.status();
+    switch (st.state) {
+    case LivePhotoExt::State::Installing:
+        mgr.cancelInstall();
+        return;
+    case LivePhotoExt::State::Installed: {
+        QString error;
+        if (!mgr.uninstall(&error))
+            showSettingsToast(error, false);
+        else
+            showSettingsToast(tr("已卸载实况照片扩展"), true);
+        return;
+    }
+    case LivePhotoExt::State::Failed:
+    case LivePhotoExt::State::NotInstalled:
+    default:
+        mgr.startInstall();
+        refreshLiveExtensionRow();
+        return;
+    }
+}
+
+void SettingsDialog::onExtensionsAction()
+{    auto &mgr = PanoExt::Manager::instance();
     const PanoExt::Status st = mgr.status();
     switch (st.state) {
     case PanoExt::State::Installing:
@@ -6219,16 +6378,30 @@ void SettingsDialog::focusExtensionsPage()
     if (idx < 0 || idx >= m_pages.size())
         return;
     selectPage(idx);
-    if (m_extRow) {
-        m_extRow->setFocusPolicy(Qt::StrongFocus);
-        if (auto *scroll = qobject_cast<QScrollArea *>(m_pages.at(idx)->parentWidget()))
-            scroll->ensureWidgetVisible(m_extRow, 0, 24);
-        m_extRow->setFocus(Qt::OtherFocusReason);
+    // 两张卡片：全景在上、实况在下。谁没装就把视口与焦点落在谁那一行，
+    // 否则用户从实况入口跳过来会停在不相干的全景卡片上。
+    const bool panoMissing =
+        PanoExt::Manager::instance().status().state == PanoExt::State::NotInstalled;
+    const bool liveMissing =
+        LivePhotoExt::Manager::instance().status().state == LivePhotoExt::State::NotInstalled;
+    QWidget *focusRow = (panoMissing || !liveMissing) ? m_extRow : m_liveExtRow;
+    QPushButton *focusAction = (panoMissing || !liveMissing) ? m_extAction : m_liveExtAction;
+    if (!focusRow) {
+        focusRow = m_extRow;
+        focusAction = m_extAction;
     }
-    if (m_extAction)
-        m_extAction->setFocus(Qt::OtherFocusReason);
-    if (PanoExt::Manager::instance().status().state == PanoExt::State::NotInstalled)
+    if (focusRow) {
+        focusRow->setFocusPolicy(Qt::StrongFocus);
+        if (auto *scroll = qobject_cast<QScrollArea *>(m_pages.at(idx)->parentWidget()))
+            scroll->ensureWidgetVisible(focusRow, 0, 24);
+        focusRow->setFocus(Qt::OtherFocusReason);
+    }
+    if (focusAction)
+        focusAction->setFocus(Qt::OtherFocusReason);
+    if (panoMissing)
         showSettingsToast(tr("360° 全景查看器尚未安装：点右侧「安装」后即可用原图打开"), false);
+    else if (liveMissing)
+        showSettingsToast(tr("实况照片扩展尚未安装：点右侧「安装」后即可播放与逐帧选存"), false);
 }
 
 void SettingsDialog::buildAppMenuSections(QWidget *page)

@@ -59,7 +59,10 @@ const char *const kOtherExts[]  = { "tga", "mng", "wbmp",
                                     "pam", "pfm", "ras", "sun",
                                     "ff", "xwd", "dpx", "apng",
                                     "jp2", "j2k", "j2c", "jpf", "jpx",
-                                    "jxl", "exr", "kra", "ora" };
+                                    "jxl", "exr", "kra", "ora",
+                                    // Apple 实况图容器（B1 / Issue #12）：主程序只解
+                                    // 内嵌静图，视频播放在可选组件 soleview-live。
+                                    "livp" };
 const char *const kCameraExts[] = { "heic", "heif", "hif", "avif", "avifs", "heics",
                                     "dng", "nef", "cr2", "cr3", "crw",
                                     "arw", "sr2", "srf", "srw", "rw2",

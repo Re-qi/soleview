@@ -144,6 +144,9 @@
 #include "PanoChip.h"
 #include "PanoExtension.h"
 #include "PanoMetadata.h"
+#include "LivePhotoChip.h"
+#include "LivePhotoExtension.h"
+#include "LivePhotoMetadata.h"
 #include "HdrExrDecode.h"
 
 // 版本号由 CMakeLists 的 project(VERSION ...) 注入（见 SOLEVIEW_VERSION），
@@ -847,6 +850,11 @@ MainWindow::MainWindow(QWidget *parent, bool gpuCanvas)
     m_panoChip = new PanoChip(this);
     connect(m_panoChip, &PanoChip::clicked, this, &MainWindow::onOpenPano);
 
+    // 「实况播放」入口（B1 / Issue #12）：与全景胶囊同一套视觉与 NoFocus 口径，
+    // 位置靠全景胶囊左侧，二者同时出现时互不遮挡（见 applyChromeLayout）。
+    m_liveChip = new LivePhotoChip(this);
+    connect(m_liveChip, &LivePhotoChip::clicked, this, &MainWindow::onOpenLive);
+
     // 悬浮铬件透明度：顶部两条同步淡入淡出，底部胶囊独立。
     auto setupFade = [this](QWidget *widget, QGraphicsOpacityEffect *&effect,
                             QPropertyAnimation *&animation) {
@@ -1033,12 +1041,22 @@ void MainWindow::applyChromeLayout()
         }
         m_control->raise();
     }
+    const int chipBottom = m_control ? m_control->y() : y + h;
+    int panoChipLeft = -1;
     if (m_panoChip && m_panoChip->isVisible()) {
         // 与底岛同一条中轴，贴在岛上方 10px；岛隐藏时按画布底边回落。
-        const int bottom = m_control ? m_control->y() : y + h;
-        m_panoChip->move(x + (w - m_panoChip->width()) / 2,
-                         bottom - 10 - m_panoChip->height());
+        panoChipLeft = x + (w - m_panoChip->width()) / 2;
+        m_panoChip->move(panoChipLeft, chipBottom - 10 - m_panoChip->height());
         m_panoChip->raise();
+    }
+    if (m_liveChip && m_liveChip->isVisible()) {
+        // 实况胶囊在左、全景胶囊在右，间隔 8px：两张胶囊都不会被对方盖住。
+        // 全景胶囊不在时，实况胶囊独占中轴（与全景胶囊同一条基线）。
+        const int left = panoChipLeft >= 0
+                             ? panoChipLeft - 8 - m_liveChip->width()
+                             : x + (w - m_liveChip->width()) / 2;
+        m_liveChip->move(left, chipBottom - 10 - m_liveChip->height());
+        m_liveChip->raise();
     }
     if (m_toast) {
         // 通知位置由 config/notify_corner 决定：开=右下角（抬高避开胶囊），关=顶部居中
@@ -2311,6 +2329,8 @@ void MainWindow::togglePictureBorderless()
     m_canvas->setZoom(previous.zoom);
     m_topBar->setOverlayBackground(true);
     m_panoChip->setActive(false);
+    if (m_liveChip)
+        m_liveChip->setActive(false);
 #ifdef Q_OS_WIN
     applyNativeFrameStyles();
 #endif
@@ -2339,6 +2359,8 @@ void MainWindow::leavePictureBorderless()
         showMaximized();
     m_topBar->setOverlayBackground(false);
     m_panoChip->setActive(m_pano.autoEntry && m_panoPath == m_currentPath);
+    if (m_liveChip)
+        m_liveChip->setActive(m_live.valid() && m_livePath == m_currentPath);
 #ifdef Q_OS_WIN
     applyNativeFrameStyles();
 #endif
@@ -4079,6 +4101,18 @@ QMenu *MainWindow::buildContextMenu()
         // 关闭。已识别球形图仍走真实初始视角，未识别图按默认视角强制打开。
         if (vis("view_pano")) {
             cmdId(show, "view_pano", QString(), [this]() { onOpenPano(); });
+        }
+        // 实况照片（B1 / Issue #12）：条件项——当前图确实是实况图才出现。
+        // 「播放/逐帧选存」拉起可选组件（未装则引导到设置页），「导出动态视频」
+        // 是主程序内的纯字节拷贝，不装组件也能用。
+        const bool liveNow = m_live.valid()
+                             && (m_livePath == m_displayedPath
+                                 || m_livePath == m_currentPath);
+        if (liveNow && vis("view_live_play")) {
+            cmdId(show, "view_live_play", QString(), [this]() { onOpenLive(); });
+        }
+        if (liveNow && vis("view_live_export")) {
+            cmdId(show, "view_live_export", QString(), [this]() { onExportLiveVideo(); });
         }
         attachDirect(show, "parent_view");
     }
@@ -6942,6 +6976,9 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
     syncHdrPanelState();
     // 全景识别跟着「已显示的图」走：异步读 JPEG 头部，不阻塞上屏。
     updatePanoProbe(path);
+    // 实况探测同样跟着「已显示的图」走：纯字节扫（XMP / 尾部标记 / 侧车 / livp
+    // 中央目录），不解码视频，线程池里跑，首帧上屏不等它。
+    updateLiveProbe(path);
     m_displayedIndex = m_dir->files().indexOf(path);
     if (m_displayedIndex < 0) {
         m_displayedIndex = m_dir->index();   // 路径不在目录清单（拖入单图等）回落当前索引
@@ -7215,6 +7252,150 @@ void MainWindow::onOpenPano()
     if (m_toast) {
         m_toast->showMessage(error, Chrome::Toast::Tone::Error);
     }
+}
+
+// 实况探测（B1 / Issue #12）：与全景同一套范式 —— 切图即异步跑一次纯字节扫描，
+// m_liveGen 是代次令牌，快速翻图时旧结果回来直接丢弃。探测本身不解码视频、不读
+// 整张图，命中才显示「实况播放」入口；不命中（含伪 XMP、损坏 livp）安静退出。
+void MainWindow::updateLiveProbe(const QString &path)
+{
+    const quint64 gen = ++m_liveGen;
+    m_livePath = path;
+    m_live = LivePhoto::Info();
+    if (m_liveChip) {
+        m_liveChip->setActive(false);
+    }
+    // 双页拼图是合成图、压缩包条目没有独立路径：都不参与实况判定。
+    if (path.isEmpty() || isSpreadMode() || ArchiveStore::isEntryPath(path)) {
+        return;
+    }
+    // 只有可能承载实况的格式才探：JPEG（XMP / Samsung 标记 / 侧车主图）、
+    // HEIC/HEIF/PNG（侧车主图）、.livp（Apple 容器）。其余格式连文件都不开。
+    const QString suffix = QFileInfo(path).suffix().toLower();
+    static const QSet<QString> kLiveSuffixes = {
+        QStringLiteral("jpg"), QStringLiteral("jpeg"), QStringLiteral("jfif"),
+        QStringLiteral("heic"), QStringLiteral("heif"), QStringLiteral("hif"),
+        QStringLiteral("png"), QStringLiteral("livp"),
+    };
+    if (!kLiveSuffixes.contains(suffix)) {
+        return;
+    }
+
+    auto *watcher = new QFutureWatcher<LivePhoto::Info>(this);
+    connect(watcher, &QFutureWatcher<LivePhoto::Info>::finished, this,
+            [this, watcher, gen, path]() {
+        const LivePhoto::Info info = watcher->result();
+        watcher->deleteLater();
+        if (gen != m_liveGen || path != m_livePath || path != m_displayedPath) {
+            return;   // 已翻到别的图，旧结果作废
+        }
+        m_live = info;
+        if (m_liveChip) {
+            m_liveChip->setActive(info.live && !m_pictureBorderless);
+            if (m_liveChip->isVisible()) {
+                applyChromeLayout();
+            }
+        }
+    });
+    watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::Background,
+        [path]() { return LivePhoto::probeFile(path); }));
+}
+
+// 实况入口统一落点（与 onOpenPano 同口径）：已装 → 拉起 soleview-live（组件自己
+// 复核来源）；未装 → 定位「设置 → 扩展」第二张卡片；启动失败给可操作的 toast。
+void MainWindow::onOpenLive()
+{
+    const QString path = !m_displayedPath.isEmpty() ? m_displayedPath
+                        : (!m_currentPath.isEmpty() ? m_currentPath : m_livePath);
+    if (path.isEmpty() || !QFileInfo::exists(path)) {
+        if (m_toast) {
+            m_toast->showMessage(tr("当前图片不可用"), Chrome::Toast::Tone::Warning);
+        }
+        return;
+    }
+    QString error;
+    if (LivePhotoExt::Manager::instance().launch(path, &error)) {
+        return;
+    }
+    const LivePhotoExt::Status st = LivePhotoExt::Manager::instance().status();
+    if (st.state != LivePhotoExt::State::Installed) {
+        onSettings();
+        if (auto *dlg = qobject_cast<SettingsDialog *>(m_settingsDlg.data())) {
+            dlg->focusExtensionsPage();
+        }
+        if (m_toast) {
+            m_toast->showMessage(tr("实况照片查看器未安装，已定位到「设置 → 扩展」"),
+                                 Chrome::Toast::Tone::Info);
+        }
+        return;
+    }
+    if (m_toast) {
+        m_toast->showMessage(error, Chrome::Toast::Tone::Error);
+    }
+}
+
+// 「导出动态视频…」：主程序内的纯字节拷贝（零重编码），不装组件也能用。
+// 大于几十 MB 的视频在后台线程搬运，避免 UI 假死；导出结果只给名字与 toast。
+void MainWindow::onExportLiveVideo()
+{
+    if (m_liveExportBusy) {
+        return;
+    }
+    const QString path = !m_displayedPath.isEmpty() ? m_displayedPath
+                        : (!m_currentPath.isEmpty() ? m_currentPath : m_livePath);
+    if (path.isEmpty() || !QFileInfo::exists(path)) {
+        if (m_toast) {
+            m_toast->showMessage(tr("当前图片不可用"), Chrome::Toast::Tone::Warning);
+        }
+        return;
+    }
+    LivePhoto::Info info = (m_live.valid() && m_livePath == path) ? m_live
+                                                                 : LivePhoto::probeFile(path);
+    if (!info.live) {
+        if (m_toast) {
+            m_toast->showMessage(tr("当前图片没有可导出的动态视频"), Chrome::Toast::Tone::Warning);
+        }
+        return;
+    }
+
+    const bool apple = info.flavor == QLatin1String("livp")
+                       || info.flavor == QLatin1String("apple-sidecar");
+    const QString ext = apple ? QStringLiteral("mov") : QStringLiteral("mp4");
+    const QFileInfo fi(path);
+    QString dest = QFileDialog::getSaveFileName(
+        this, tr("导出动态视频"),
+        QDir(fi.absolutePath()).filePath(fi.completeBaseName() + QLatin1Char('.') + ext),
+        tr("视频 (*.mp4);;QuickTime (*.mov)"));
+    if (dest.isEmpty()) {
+        return;
+    }
+    if (QFileInfo(dest).suffix().isEmpty()) {
+        dest += QLatin1Char('.') + ext;
+    }
+
+    m_liveExportBusy = true;
+    auto *watcher = new QFutureWatcher<QString>(this);   // 返回值：空=成功，否则为错误文本
+    connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher, dest]() {
+        const QString error = watcher->result();
+        watcher->deleteLater();
+        m_liveExportBusy = false;
+        if (!m_toast) {
+            return;
+        }
+        if (error.isEmpty()) {
+            m_toast->showMessage(tr("已导出动态视频：%1").arg(QFileInfo(dest).fileName()),
+                                 Chrome::Toast::Tone::Success);
+        } else {
+            m_toast->showMessage(error, Chrome::Toast::Tone::Error);
+        }
+    });
+    watcher->setFuture(QtConcurrent::run([info, dest]() {
+        QString error;
+        if (LivePhoto::extractVideoToFile(info, dest, &error)) {
+            return QString();
+        }
+        return error;
+    }));
 }
 
 // 按当前图片像素尺寸调窗（键 "config/etc/fit_window_to_image"）：
@@ -8010,6 +8191,97 @@ void MainWindow::runSmokeCommand(const QString &cmd)
         QString error;
         const bool ok = PanoExt::Manager::instance().uninstall(&error);
         m_lastLoadError = ok ? QStringLiteral("uninstalled") : error;
+    }
+    // —— 实况照片（B1 / Issue #12）验收命令 ——
+    // liveinfo:<path> —— 同步跑一次探测，结论追加落盘，识别矩阵逐行取证用。
+    else if (c.startsWith(QLatin1String("liveinfo:"))) {
+        const QString p = c.mid(9).trimmed();
+        const LivePhoto::Info info = LivePhoto::probeFile(p);
+        QFile f(QStringLiteral("Temp/live-probe.txt"));
+        if (f.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
+            QTextStream ts(&f);
+            ts << "path=" << p << "\n"
+               << "live=" << (info.live ? 1 : 0) << " kind=" << LivePhoto::kindName(info.kind)
+               << " source=" << LivePhoto::sourceName(info.source) << "\n"
+               << "flavor=" << info.flavor << " offset=" << info.videoOffset
+               << " size=" << info.videoSize << "\n"
+               << "detail=" << info.detail << "\n---\n";
+        }
+    }
+    // livechip[:out] —— 实况入口的真实可见性、几何与焦点策略，布局核对用。
+    else if (c.startsWith(QLatin1String("livechip"))) {
+        QString out = QStringLiteral("Temp/live-chip.txt");
+        if (c.startsWith(QLatin1String("livechip:")))
+            out = c.mid(9).trimmed();
+        QFile f(out);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            QTextStream ts(&f);
+            ts << "path=" << m_livePath << " displayed=" << m_displayedPath << "\n"
+               << "live=" << (m_live.valid() ? 1 : 0) << " flavor=" << m_live.flavor << "\n"
+               << "chip_visible=" << (m_liveChip && m_liveChip->isVisible() ? 1 : 0)
+               << " geo=" << (m_liveChip ? QStringLiteral("%1,%2 %3x%4")
+                                               .arg(m_liveChip->x()).arg(m_liveChip->y())
+                                               .arg(m_liveChip->width()).arg(m_liveChip->height())
+                                             : QStringLiteral("-"))
+               << " focusp=" << (m_liveChip ? static_cast<int>(m_liveChip->focusPolicy()) : -1)
+               << " pano_visible=" << (m_panoChip && m_panoChip->isVisible() ? 1 : 0)
+               << " pano_geo=" << (m_panoChip ? QStringLiteral("%1,%2 %3x%4")
+                                                    .arg(m_panoChip->x()).arg(m_panoChip->y())
+                                                    .arg(m_panoChip->width()).arg(m_panoChip->height())
+                                                  : QStringLiteral("-"))
+               << "\n";
+        }
+    }
+    // liveextstatus[:out] —— 实况组件状态快照（安装前后对照、回执证据）。
+    else if (c.startsWith(QLatin1String("liveextstatus"))) {
+        QString out = QStringLiteral("Temp/live-ext-status.txt");
+        if (c.startsWith(QLatin1String("liveextstatus:")))
+            out = c.mid(15).trimmed();
+        const LivePhotoExt::Status st = LivePhotoExt::Manager::instance().status();
+        QFile f(out);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            QTextStream ts(&f);
+            ts << "state="
+               << (st.state == LivePhotoExt::State::Installed    ? "installed"
+                   : st.state == LivePhotoExt::State::Installing ? "installing"
+                   : st.state == LivePhotoExt::State::Failed     ? "failed"
+                                                                 : "not-installed")
+               << " version=" << st.version << " compatible=" << (st.compatible ? 1 : 0)
+               << " percent=" << st.percent << "\n"
+               << "path=" << st.path << "\n"
+               << "source=" << LivePhotoExt::Manager::instance().sourceUrl() << "\n"
+               << "error=" << st.error << "\n";
+        }
+    }
+    else if (c == QLatin1String("liveextinstall")) {
+        LivePhotoExt::Manager::instance().startInstall();
+    }
+    else if (c == QLatin1String("liveextcancel")) {
+        LivePhotoExt::Manager::instance().cancelInstall();
+    }
+    else if (c == QLatin1String("liveextuninstall")) {
+        QString error;
+        const bool ok = LivePhotoExt::Manager::instance().uninstall(&error);
+        m_lastLoadError = ok ? QStringLiteral("uninstalled") : error;
+    }
+    // liveopen —— 走入口真实链路（未装会定位「设置 → 扩展」，已装拉起组件）
+    else if (c == QLatin1String("liveopen")) {
+        onOpenLive();
+    }
+    // liveexport:<dest> —— 当前图直接无损导出到 dest（不开保存框），结果落盘。
+    else if (c.startsWith(QLatin1String("liveexport:"))) {
+        const QString dest = c.mid(11).trimmed();
+        const QString src = !m_displayedPath.isEmpty() ? m_displayedPath : m_currentPath;
+        LivePhoto::Info info = (m_live.valid() && m_livePath == src) ? m_live
+                                                                    : LivePhoto::probeFile(src);
+        QString error;
+        const bool ok = LivePhoto::extractVideoToFile(info, dest, &error);
+        QFile f(QStringLiteral("Temp/live-export.txt"));
+        if (f.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
+            QTextStream ts(&f);
+            ts << "src=" << src << "\n" << "dest=" << dest << "\n"
+               << "ok=" << (ok ? 1 : 0) << " error=" << error << "\n---\n";
+        }
     }
     // extpage —— 直接定位「设置 → 扩展」组件行（截图与深连取证用）
     else if (c == QLatin1String("extpage")) {
@@ -13652,6 +13924,11 @@ void MainWindow::finishDelete(const QString &deletedPath, bool ok)
         if (m_panoChip) {
             m_panoChip->hide();
         }
+        if (m_liveChip) {
+            m_liveChip->setActive(false);
+        }
+        m_live = LivePhoto::Info();
+        m_livePath.clear();
         if (m_overview) {
             closeOverview();
             m_overview->setFiles({}, -1);
@@ -13704,6 +13981,7 @@ void MainWindow::onRename()
         updateStatus(nextPath);
         updateInfoOverlay();
         updatePanoProbe(nextPath);
+        updateLiveProbe(nextPath);   // 改名会换掉路径（含侧车 stem），实况判定要跟着重探
     }
     startDirectoryRefresh();
     if (m_toast) {

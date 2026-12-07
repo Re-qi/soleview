@@ -215,7 +215,7 @@ fi
 
 # 安装清单：卸载时只删这里列出的文件，config.ini 与用户自己放进安装目录的
 # 图片不在清单里 → 卸载后原样保留。路径用反斜杠，NSIS 那边直接拼 $INSTDIR。
-echo "[5/7] 360° 全景查看器组件载荷"
+echo "[5/7] 可选组件载荷（360° 全景 / 实况照片）"
 # 组件是独立进程。载荷**故意不放进 staging**：主安装节是 File /r ${SRC}\*.*，
 # 只要组件在 staging 里就有被递归解出的风险（0.5.6 实测 /x "extensions\*.*" 并没有
 # 拦住它，静默安装后 extensions\soleview-pano.exe 照样落进了安装目录）。
@@ -259,6 +259,48 @@ elif [ "${SOLEVIEW_CI_SKIP_PANO:-${QUIKVIEW_CI_SKIP_PANO:-0}}" = "1" ]; then
     echo "  跳过组件载荷（CI 构建烟测；正式发布包不得设置此变量）" >&2
 else
     echo "缺 $PANO_EXE：先构建组件（cmake --build $BUILD_DIR --target soleview-pano）" >&2
+    exit 1
+fi
+
+# 实况照片组件（B1 / Issue #12）：与全景同一个范式、同一份打包纪律。
+# 载荷放 $OUT_DIR/_live-payload，**绝不进 $STAGE**：主安装节 File /r ${SRC}\*.*
+# 递归的目录里不能出现它，「没勾选就不会被装」由目录布局保证。
+LIVE_EXE="$BUILD_DIR/soleview-live.exe"
+if [ -f "$LIVE_EXE" ]; then
+    LIVE_PAYLOAD="$OUT_DIR/_live-payload"
+    rm -rf "$LIVE_PAYLOAD"
+    mkdir -p "$LIVE_PAYLOAD"
+    cp "$LIVE_EXE" "$LIVE_PAYLOAD/"
+
+    LIVE_ZIP="$OUT_DIR/soleview-live-${VERSION}.zip"
+    LIVE_PKG="$OUT_DIR/_live-pkg"
+    rm -rf "$LIVE_PKG"
+    mkdir -p "$LIVE_PKG"
+    cp "$LIVE_EXE" "$LIVE_PKG/"
+    # 版本文件是兼容性判断的唯一依据（major.minor 必须与主程序一致）。
+    printf '%s\n' "$VERSION" > "$LIVE_PKG/live-version.txt"
+    rm -f "$LIVE_ZIP" "$LIVE_ZIP.sha256"
+    if command -v zip >/dev/null 2>&1; then
+        ( cd "$LIVE_PKG" && zip -qr "$LIVE_ZIP" . )
+    elif command -v python >/dev/null 2>&1; then
+        ( cd "$LIVE_PKG" && python -m zipfile -c "$LIVE_ZIP" soleview-live.exe live-version.txt )
+    elif command -v powershell >/dev/null 2>&1; then
+        LIVE_PKG_WIN="$(cygpath -w "$LIVE_PKG" 2>/dev/null || echo "$LIVE_PKG")"
+        LIVE_ZIP_WIN="$(cygpath -w "$LIVE_ZIP" 2>/dev/null || echo "$LIVE_ZIP")"
+        powershell -NoProfile -Command \
+            "Compress-Archive -Path '${LIVE_PKG_WIN}\\*' -DestinationPath '${LIVE_ZIP_WIN}' -Force"
+    else
+        echo "没有可用的压缩工具（zip / python / powershell），无法产出实况组件包" >&2
+        exit 1
+    fi
+    [ -f "$LIVE_ZIP" ] || { echo "实况组件包未生成：$LIVE_ZIP" >&2; exit 1; }
+    rm -rf "$LIVE_PKG"
+    ( cd "$OUT_DIR" && sha256sum "$(basename "$LIVE_ZIP")" > "$(basename "$LIVE_ZIP").sha256" )
+    echo "  实况组件载荷 $(du -h "$LIVE_ZIP" | cut -f1)"
+elif [ "${SOLEVIEW_CI_SKIP_LIVE:-0}" = "1" ]; then
+    echo "  跳过实况组件载荷（CI 构建烟测；正式发布包不得设置该变量）" >&2
+else
+    echo "缺 $LIVE_EXE：先构建组件（cmake --build $BUILD_DIR --target soleview-live）" >&2
     exit 1
 fi
 

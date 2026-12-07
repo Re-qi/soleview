@@ -2,6 +2,7 @@
 
 #include "LoadError.h"
 
+#include <QByteArray>
 #include <QImage>
 #include <QString>
 #include <QVector>
@@ -15,6 +16,12 @@
 QImage loadHeifImage(const QString &path, QString *errorOut = nullptr,
                      bool toneMapSdr = false,
                      LoadErrorCategory *categoryOut = nullptr);
+
+// 从内存字节解 HEIC/AVIF（.livp 压缩包里的静图，不落盘）。语义与 loadHeifImage 一致：
+// 走同一个解码主流程与门限；序列容器无文件路径可回退时按「无主图」处理。
+QImage loadHeifImageFromData(const QByteArray &bytes, QString *errorOut = nullptr,
+                             bool toneMapSdr = false,
+                             LoadErrorCategory *categoryOut = nullptr);
 
 // 探测 HEIF/AVIF 文件是否包含多帧图像序列（如 .avifs / .heics / 动态 .avif）。
 bool hasHeifAnimation(const QString &path);

@@ -3,6 +3,7 @@
 #include "DecodeLimits.h"   // 全量解码门限（BUG-20261127-02）与主程序同源
 #include "HeifLoader.h"
 #include "HdrExrDecode.h"
+#include "LivePhotoMetadata.h"
 #include "MappedFile.h"
 #include "PsdPch.h"
 #include "Psdminiz.h"
@@ -2747,6 +2748,50 @@ QImage decodeExr(const QByteArray &data, QString *errOut, LoadErrorCategory *cat
 }
 #endif
 
+// .livp（Apple 实况图）：从 ZIP 里内存取出主静图（HEIC/JPEG/PNG 均可），再走
+// 各自的现有解码链路。不落盘、不重编码；ZIP 条目损坏 / 没有静图都按损坏处理。
+QImage decodeLivpStill(const QString &path, QString *errOut, LoadErrorCategory *catOut)
+{
+    QByteArray bytes;
+    QString ext;
+    QString error;
+    if (!LivePhoto::extractLivpStillImage(path, &bytes, &ext, &error)) {
+        setFail(error.isEmpty() ? QStringLiteral("livp 内没有可解码的静图") : error,
+                LoadErrorCategory::Corrupt, errOut, catOut);
+        return QImage();
+    }
+    if (bytes.size() > kMaxFileBytes) {
+        setFail(QStringLiteral("livp 静图超出单文件解码上限"), LoadErrorCategory::TooLarge,
+                errOut, catOut);
+        return QImage();
+    }
+    if (ext == QLatin1String("heic") || ext == QLatin1String("heif")
+        || ext == QLatin1String("hif") || ext == QLatin1String("avif")) {
+        return loadHeifImageFromData(bytes, errOut, false, catOut);
+    }
+
+    QBuffer buffer(&bytes);
+    if (!buffer.open(QIODevice::ReadOnly)) {
+        setFail(QStringLiteral("livp 静图缓冲不可读"), LoadErrorCategory::Corrupt, errOut, catOut);
+        return QImage();
+    }
+    QImageReader reader(&buffer, ext.toLatin1());
+    reader.setAutoTransform(true);
+    const QSize px = reader.size();
+    if (px.isValid() && !validRasterSize(px.width(), px.height())) {
+        setFail(QStringLiteral("livp 静图尺寸超出解码门限"), LoadErrorCategory::TooLarge,
+                errOut, catOut);
+        return QImage();
+    }
+    QImage img = reader.read();
+    if (img.isNull()) {
+        setFail(QStringLiteral("livp 静图解码失败：%1").arg(reader.errorString()),
+                LoadErrorCategory::Corrupt, errOut, catOut);
+        return QImage();
+    }
+    return img;
+}
+
 } // namespace
 
 namespace ExtraImageLoader {
@@ -2772,7 +2817,10 @@ bool isExtraPath(const QString &path)
         QStringLiteral("jp2"), QStringLiteral("j2k"), QStringLiteral("j2c"),
         QStringLiteral("jpf"), QStringLiteral("jpx"),
         QStringLiteral("jxl"), QStringLiteral("exr"),
-        QStringLiteral("kra"), QStringLiteral("ora")
+        QStringLiteral("kra"), QStringLiteral("ora"),
+        // Apple 实况图容器（ZIP 内静图 + 视频）：主程序只解内嵌静图，视频交给
+        // 可选组件 soleview-live。列在这里才会走 ExtraImageLoader 而不是 QImageReader。
+        QStringLiteral("livp")
     };
     return kExts.contains(extLower(path));
 }
@@ -2841,6 +2889,10 @@ QImage load(const QString &path, const QSize &viewportHint, QString *errorOut,
     if (categoryOut) *categoryOut = LoadErrorCategory::None;
 
     const QString s = extLower(path);
+
+    // .livp：先解 ZIP 取主静图，再分派到 HEIF / JPEG / PNG 解码。
+    if (s == QLatin1String("livp"))
+        return decodeLivpStill(path, errorOut, categoryOut);
 
 #ifdef Q_OS_WIN
     if (s == QLatin1String("jxr") || s == QLatin1String("wdp") || s == QLatin1String("hdp")) {
