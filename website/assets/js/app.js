@@ -527,6 +527,38 @@
 
   var FALLBACK_RELEASES = [
     {
+      tag: "v0.8.2",
+      version: "0.8.2",
+      title: "SoleView 0.8.2",
+      subtitle: "冷开提速 · 性能预算 · 实况照片 · 异步读盘",
+      date: "2026-12-09",
+      url: REPO_URL + "/releases/tag/v0.8.2",
+      prerelease: false,
+      unreleased: false,
+      assets: [
+        { name: "SoleView-0.8.2-setup.exe", size: 33500648, url: REPO_URL + "/releases/download/v0.8.2/SoleView-0.8.2-setup.exe" },
+        { name: "soleview-0.8.2-win64.zip", size: 47768828, url: REPO_URL + "/releases/download/v0.8.2/soleview-0.8.2-win64.zip" },
+        { name: "soleview-pano-0.8.2.zip", size: 210291, url: REPO_URL + "/releases/download/v0.8.2/soleview-pano-0.8.2.zip" },
+        { name: "SHA256SUMS.txt", size: 272, url: REPO_URL + "/releases/download/v0.8.2/SHA256SUMS.txt" }
+      ],
+      markdown: [
+        "> 本版发布基线 `b87b7b6`（`main`）。",
+        "",
+        "### 新增功能",
+        "- **实况照片播放控制与逐帧选存（可选扩展组件）**：支持实况照片的播放控制与逐帧浏览，并可按帧选存为静态图片。",
+        "- **设置页新增四档「性能预算」**：低档 / 中档 / 高档 / 无限制，联动默认缓存大小；预算内 1:1 整图直出，超限无缝回落低内存流式加载。",
+        "",
+        "### 大图与性能",
+        "- **超大图冷开提速约 3 倍**：PNG 单遍流水线 + 静态 zlib-ng + 查表快 CRC32 + 多核并发读块，并新增冷开进度提示。",
+        "- **已落盘大图瓦片后台异步并发读盘**：内存未命中改后台异步读盘，消除快速平移 / 缩放卡顿。",
+        "",
+        "### 问题修复",
+        "- **分块 TIFF 多核读块句柄池竞争、超大图 GPU 画布永久降级、后台建层覆盖编辑态修复**。",
+        "- **右键菜单交互修复**：「关闭窗口」「退出」点击生效，消除菜单底部空黑底并保持全行命中。",
+        "- **Sony Lossless ARW 等 RAW 大黑边修复**：按有效画幅正确裁切。"
+      ].join("\n")
+    },
+    {
       tag: "v0.8.1",
       version: "0.8.1",
       title: "SoleView 0.8.1",

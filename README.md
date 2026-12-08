@@ -10,7 +10,7 @@ SoleView 是一款开源的 Windows 看图器，支持目录翻页、双页阅�
 > **Windows x64 下载** · 到[最新发布页](https://github.com/xdsT2/soleview/releases/latest)选择安装版或便携 ZIP。便携版解压即可运行，无需另装 Qt。
 > **官方网站**：[https://xdst2.github.io/soleview/](https://xdst2.github.io/soleview/) · **QQ 交流群**：`1134122173`
 
-> **0.8.1** 已发布：右键菜单顶部快捷区支持自定义（最多 5 项，默认打开 / 复制 / 重命名 / 删除 / 设置，正文自动去重）；新增 Netpbm（P1–P6）与 XBM / XPM 图像格式支持；超大条带 TIFF 升级按需流式瓦片解码、冷开早帧保护与 D3D11 GPU 多瓦片渲染；修复 RAW 曝光白平衡回退、RAW 缩略图统一 sRGB 及收窄 TIFF 容器 RAW 判定；另存为补齐 EXIF 搬运与方向尺寸回写、统一 PSD / HEIF / RAW 解码内存门限，并修复启动预解码与若干交互细节。完整清单见 [更新日志](CHANGELOG.md) 与 [v0.8.1 发布说明](https://github.com/xdsT2/soleview/releases/tag/v0.8.1)。
+> **0.8.2** 已发布：实况照片播放控制与逐帧选存（可选扩展组件）；超大图冷开提速约 3 倍（PNG 单遍流水线 + 静态 zlib-ng + 查表快 CRC32 + 多核并发读块）并新增冷开进度提示；设置页新增四档「性能预算」（低档 / 中档 / 高档 / 无限制，联动默认缓存大小，预算内 1:1 整图直出、超限无缝回落低内存流式加载）；已落盘大图瓦片内存未命中改后台异步并发读盘，消除快速平移 / 缩放卡顿；修复分块 TIFF 多核读块句柄池竞争、超大图 GPU 画布永久降级、后台建层覆盖编辑态、右键菜单关闭退出无响应与底部空黑底、Sony Lossless ARW 等 RAW 大黑边。完整清单见 [更新日志](CHANGELOG.md) 与 [v0.8.2 发布说明](https://github.com/xdsT2/soleview/releases/tag/v0.8.2)。
 
 ![SoleView 主窗口：顶部栏与底部控制胶囊浮在照片上](docs/screenshots/01-main.webp)
 
