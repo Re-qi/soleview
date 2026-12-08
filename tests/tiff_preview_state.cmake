@@ -47,12 +47,13 @@ else()
 endif()
 
 # 第一条在 2.8s（早帧后、hold 内），第二条在 5.4s（actual=100% 后、仍 hold 内），
-# 第三条在 18.4s（hold + 全量建层/装源之后）。
+# 第三条在 18.4s（hold + 全量建层/装源之后），第四条在 19.7s（#92 之后再多给异步读盘一轮）。
 set(_smoke "noop,previewstate,actual,previewstate")
 foreach(_i RANGE 1 9)
     string(APPEND _smoke ",noop")
 endforeach()
 string(APPEND _smoke ",previewstate")
+string(APPEND _smoke ",noop,previewstate")   # #92：探针只入队，下一轮才命中 LRU
 
 set(_state "${_case_dir}/Temp/preview-state.txt")
 set(_perf "${_case_dir}/perf.csv")
@@ -88,12 +89,13 @@ file(READ "${_state}" _state_text)
 string(REPLACE "\r\n" "\n" _state_text "${_state_text}")
 string(REPLACE "\n" ";" _lines "${_state_text}")
 list(LENGTH _lines _line_count)
-if(_line_count LESS 3)
+if(_line_count LESS 4)
     message(FATAL_ERROR "preview-state 行数不足（${_line_count}）：\n${_state_text}")
 endif()
 list(GET _lines 0 _line1)
 list(GET _lines 1 _line2)
 list(GET _lines 2 _line3)
+list(GET _lines 3 _line4)
 
 function(pv_check_line line pairs tag)
     foreach(_pair IN LISTS pairs)
@@ -130,15 +132,23 @@ pv_check_line("${_line2}"
     "pending=1;previewOnly=1;tile=0;guarded=1;zoommode=0;zoom=1.000;srcsize=9000x8000;srcw=0;curw=0;l0tile=0"
     "actual-hold")
 
-# 高清装源后：预览态与 guard 自动解除，瓦片源已生效；100% 保持，L0 瓦片可取。
+# 高清装源后：预览态与 guard 自动解除，瓦片源已生效；100% 保持。
+# #92：已落盘层的读盘改为后台异步并发队列，GUI 线程零同步读盘——本探针这一次
+# 只把 L0(0,0) 入队并立即拿到空图（l0tile=0），命中要到回投落地之后。
 pv_check_line("${_line3}"
-    "pending=0;previewOnly=0;tile=1;guarded=0;zoommode=0;zoom=1.000;srcsize=0x0;l0tile=256x256"
+    "pending=0;previewOnly=0;tile=1;guarded=0;zoommode=0;zoom=1.000;srcsize=0x0;l0tile=0"
     "hd")
 string(REGEX MATCH " srcw=([^ ]+)" _m "${_line3}")
 set(_hd_src_w "${CMAKE_MATCH_1}")
 if(_hd_src_w STREQUAL "" OR _hd_src_w STREQUAL "0" OR _hd_src_w STREQUAL "${_preview_w}")
     message(FATAL_ERROR "高清后源像素仍像预览：preview_w=${_preview_w}, line=${_line3}")
 endif()
+
+# #92 异步回投落地：上一轮探针入队的 L0(0,0) 已写进内存 LRU，这一次直接命中。
+# 这一条同时证明「零同步读盘 + 后台回投 + tileReady 后重绘」整条链路在真机上成立。
+pv_check_line("${_line4}"
+    "pending=0;previewOnly=0;tile=1;guarded=0;l0tile=256x256"
+    "async-filled")
 
 # 复审 HOLD 的硬证据：tile-preview 到装源期间不得出现 ImageCache 整图补全。
 if(NOT EXISTS "${_perf}")
@@ -151,7 +161,7 @@ foreach(_pl IN LISTS _perf_lines)
     endif()
 endforeach()
 
-message(STATUS "tiff-preview-state PASS\n  early: ${_line1}\n  actual-hold: ${_line2}\n  hd: ${_line3}")
+message(STATUS "tiff-preview-state PASS\n  early: ${_line1}\n  actual-hold: ${_line2}\n  hd: ${_line3}\n  async-filled: ${_line4}")
 
 # 全部断言 PASS 之后才清本用例自己的临时目录（夹具 TIFF / 瓦片 / perf 全在里面，
 # 留着会把 build/ctest-tiff-preview 越攒越大）。FAIL 分支在上面直接

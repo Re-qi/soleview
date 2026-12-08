@@ -12,6 +12,8 @@
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
+#include <QElapsedTimer>
+#include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
@@ -19,10 +21,12 @@
 #include <QImageReader>
 #include <QLockFile>
 #include <QTemporaryDir>
+#include <QThread>
 
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <functional>
 #include <future>
 #include <memory>
 #include <thread>
@@ -112,6 +116,42 @@ struct HookReset
 {
     ~HookReset() { TileBuilder::setTestHook({}); }
 };
+
+// #92：已落盘层改为后台异步读盘，测试统一用事件循环等回投，绝不赌时序。
+bool waitUntil(const std::function<bool()> &pred, int timeoutMs = 8000)
+{
+    QElapsedTimer clock;
+    clock.start();
+    while (!pred()) {
+        if (clock.elapsed() > timeoutMs) {
+            return false;
+        }
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        QThread::msleep(1);
+    }
+    return true;
+}
+
+// 等本源的已落盘读盘队列排空（待读 + 在飞都为 0）。
+bool drainDiskReads(const std::shared_ptr<TileStoreSource> &src, int timeoutMs = 8000)
+{
+    return waitUntil([&]() {
+        return src->pendingDiskReads() == 0 && src->inflightDiskReads() == 0;
+    }, timeoutMs);
+}
+
+// 取一块好块：未命中入队 → 等异步回投落进 LRU → 再取。
+// 只用于「读盘必然成功」的块；坏块必须用 drainDiskReads 逐轮显式计数。
+QImage fetchTile(const std::shared_ptr<TileStoreSource> &src, int level, int tx, int ty,
+                 int timeoutMs = 8000)
+{
+    QImage hit = src->cachedTile(level, tx, ty);
+    if (!hit.isNull()) {
+        return hit;
+    }
+    waitUntil([&]() { return !src->cachedTile(level, tx, ty).isNull(); }, timeoutMs);
+    return src->cachedTile(level, tx, ty);
+}
 
 // 首遍失败注入复位 RAII：空串即恢复默认（零影响）。
 struct FirstPassReset
@@ -204,24 +244,32 @@ int main(int argc, char **argv)
         }
         QString terr;
         const QImage direct = TileStore::readTile(m, 0, 0, 0, &terr);
+        // #92：GUI 线程零同步读盘——未命中立即返回空图，只把块排进后台队列。
+        CHECK(source->cachedTile(0, 0, 0).isNull());
+        CHECK(source->pendingDiskReads() + source->inflightDiskReads() == 1);
+        CHECK(source->cacheBytes() == 0);
+        // 同一块重复请求严格去重（不会多排一条）。
+        CHECK(source->cachedTile(0, 0, 0).isNull());
+        CHECK(source->pendingDiskReads() + source->inflightDiskReads() == 1);
+        CHECK(drainDiskReads(source));
         const QImage viaSource = source->cachedTile(0, 0, 0);
         CHECK(!direct.isNull() && !viaSource.isNull());
         CHECK(direct.size() == viaSource.size());
         CHECK(direct.pixelColor(7, 7) == viaSource.pixelColor(7, 7));
         CHECK(source->cacheBytes() > 0);
 
-        // T3：两种取块路径都能触发 tileReady（同步读盘 + Heavy warm queued 回投）。
+        // T3：已落盘层（异步回投）与 Heavy warm（queued 回投）都能触发 tileReady。
         int readySignals = 0;
         QObject::connect(source.get(), &ITileSource::tileReady, source.get(),
                          [&](int, int, int) { ++readySignals; });
-        source->cachedTile(0, 1, 0);   // 新块：同步读盘命中
+        CHECK(source->cachedTile(0, 1, 0).isNull());   // 新块：入队后异步回投
+        CHECK(drainDiskReads(source));
         CHECK(readySignals == 1);
         source->setActiveLevel(1);
         PyramidMath::TileSpan span;
         span.tx0 = 0; span.ty0 = 0; span.tx1 = 0; span.ty1 = 0;
         source->warmViewport(1, span, source);
-        QCoreApplication::processEvents();   // 投递 queued 回投
-        CHECK(readySignals == 2);
+        CHECK(waitUntil([&]() { return readySignals == 2; }));   // 投递 queued 回投
         source->setActiveLevel(1);   // 同层不重置
 
         // 同块 3 次失败只发 1 次 tileFailed；用一个不存在 store 的 key 注入失败。
@@ -234,14 +282,20 @@ int main(int argc, char **argv)
         int failedSignals = 0;
         QObject::connect(bad.get(), &ITileSource::tileFailed, bad.get(),
                          [&](int, int, int) { ++failedSignals; });
+        for (int round = 1; round <= 2; ++round) {
+            CHECK(bad->cachedTile(0, 0, 0).isNull());
+            CHECK(drainDiskReads(bad));
+            CHECK(failedSignals == 0);   // 前 2 轮只计数
+            CHECK(bad->failureCount(0, 0, 0) == round);
+        }
         CHECK(bad->cachedTile(0, 0, 0).isNull());
-        CHECK(bad->cachedTile(0, 0, 0).isNull());
-        CHECK(failedSignals == 0);   // 前 2 次只计数
-        CHECK(bad->cachedTile(0, 0, 0).isNull());
-        CHECK(failedSignals == 1);   // 第 3 次恰好发一次
+        CHECK(drainDiskReads(bad));
+        CHECK(failedSignals == 1);   // 第 3 轮恰好发一次
         CHECK(bad->failureCount(0, 0, 0) == 3);
         CHECK(bad->cachedTile(0, 0, 0).isNull());
-        CHECK(failedSignals == 1);   // 第 4 次不再发
+        CHECK(drainDiskReads(bad));
+        CHECK(failedSignals == 1);   // 第 4 轮不再发
+        CHECK(bad->failureCount(0, 0, 0) == 4);
     }
 
     // K3 T2-b / §12.3：onOverview 恰好回调 1 次，且早于任何 writeTile、
@@ -334,8 +388,8 @@ int main(int argc, char **argv)
             QObject::connect(source.get(), &ITileSource::tileFailed, source.get(),
                              [&](int, int, int) { ++failedSignals; });
 
-            // 正常块可读、像素与源一致。
-            const QImage normal = source->cachedTile(0, 0, 0);
+            // 正常块可读、像素与源一致（#92：异步回投后取到）。
+            const QImage normal = fetchTile(source, 0, 0, 0);
             CHECK(!normal.isNull());
             CHECK(normal.pixelColor(7, 7) == QColor(200, 30, 40));
 
@@ -360,14 +414,19 @@ int main(int argc, char **argv)
             QString badErr;
             CHECK(TileStore::readTile(m, 0, 1, 0, &badErr).isNull());
             CHECK(!badErr.isEmpty());
+            // #92：坏块同样先返回空图，失败记账在异步回投里进行。
             CHECK(source->cachedTile(0, 1, 0).isNull());
+            CHECK(drainDiskReads(source));
             CHECK(corruptSignals == 0);   // 第 1 块：仍保留原有重试/状态栏路径
+            CHECK(source->failureCount(0, 1, 0) == 1);
             CHECK(source->cachedTile(0, 2, 0).isNull());
+            CHECK(drainDiskReads(source));
             CHECK(corruptSignals == 1);   // 第 2 个不同坏块：阈值到达，只请求一次
             CHECK(source->invalidationRequested());
             CHECK(failedSignals >= 1);    // A8 状态栏提示仍在
             CHECK(!source->cachedTile(0, 0, 0).isNull());   // 内存好块照常服务
             CHECK(source->cachedTile(0, 1, 0).isNull());    // 请求失效后不再读盘
+            CHECK(source->pendingDiskReads() == 0);         // #92：也不再入队
 
             // 旧 manifest 不再命中：墓碑已持久化；活跃源保护下目录暂留，解除保护后回收。
             TileStore::Manifest after;
@@ -393,8 +452,8 @@ int main(int argc, char **argv)
             CHECK(TileStore::load(key, &rebuilt));
             CHECK(rebuilt.complete);
             auto fresh = std::make_shared<TileStoreSource>(key, rebuilt, QImage(), 0);
-            const QImage t0 = fresh->cachedTile(0, 0, 0);
-            const QImage t2 = fresh->cachedTile(0, 2, 0);
+            const QImage t0 = fetchTile(fresh, 0, 0, 0);
+            const QImage t2 = fetchTile(fresh, 0, 2, 0);
             CHECK(!t0.isNull() && !t2.isNull());
             CHECK(t0.pixelColor(7, 7) == QColor(200, 30, 40));
             CHECK(t2.pixelColor(100, 0) == QColor(20, 60, 220));
@@ -623,9 +682,11 @@ int main(int argc, char **argv)
             CHECK(corrupt(TileStore::tilePath(k, 0, 0, 0)));
             CHECK(corrupt(TileStore::tilePath(k, 1, 0, 0)));
             CHECK(srcObj->cachedTile(0, 0, 0).isNull());
+            CHECK(drainDiskReads(srcObj));
             CHECK(corrupted == 0);
-            CHECK(!srcObj->cachedTile(0, 1, 0).isNull());   // 好块打断连续
+            CHECK(!fetchTile(srcObj, 0, 1, 0).isNull());   // 好块打断连续
             CHECK(srcObj->cachedTile(1, 0, 0).isNull());
+            CHECK(drainDiskReads(srcObj));
             CHECK(corrupted == 0);   // 上一层观察已被好块清零，这里只算第 1 块
             CHECK(srcObj->consecutiveBadBlocks() == 1);
             srcObj->setActiveLevel(1);   // 换层再清零（同层不重置）
@@ -689,10 +750,13 @@ int main(int argc, char **argv)
         auto b = std::make_shared<TileStoreSource>(key, lm, QImage(), 0);
         a->setCacheLimitBytes(2 * 256 * 1024);
         b->setCacheLimitBytes(2 * 256 * 1024);
+        // #92：6 块×2 实例全部走后台读盘，等回投落地后再对账。
         for (int tx = 0; tx < 6; ++tx) {
-            a->cachedTile(0, tx, 0);
-            b->cachedTile(0, tx, 0);
+            CHECK(a->cachedTile(0, tx, 0).isNull());
+            CHECK(b->cachedTile(0, tx, 0).isNull());
         }
+        CHECK(drainDiskReads(a));
+        CHECK(drainDiskReads(b));
         CHECK(a->cacheBytes() > 0);
         CHECK(b->cacheBytes() > 0);
         CHECK(ledger.tileBytes() == a->cacheBytes() + b->cacheBytes());   // 多实例不抹账

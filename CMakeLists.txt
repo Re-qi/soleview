@@ -707,6 +707,32 @@ if(BUILD_TESTING)
     add_test(NAME tilebuild.pure COMMAND soleview-tilebuild-test)
     soleview_reset_integrity_label(soleview-tilebuild-test)
 
+    # #92：TileStoreSource 已落盘层读盘迁后台异步并发队列（GUI 线程零同步读盘）。
+    add_executable(soleview-tilestore-async-test
+        tests/unit/tile_store_source_async_test.cpp
+        src/ITileSource.h
+        src/TileStoreSource.cpp
+        src/TileStoreSource.h
+        src/TileBuilder.cpp
+        src/TileStore.cpp
+        src/RegionProvider.cpp
+        src/TileRowPump.cpp
+        src/MemoryBudgetLedger.cpp
+        src/DecodeService.cpp)
+    target_include_directories(soleview-tilestore-async-test PRIVATE src)
+    target_link_libraries(soleview-tilestore-async-test PRIVATE Qt6::Gui Qt6::Concurrent Qt6::Network)
+    if(LIBPNG_FOUND)
+        target_include_directories(soleview-tilestore-async-test PRIVATE ${LIBPNG_INCLUDE_DIRS})
+        target_compile_definitions(soleview-tilestore-async-test PRIVATE ${SOLEVIEW_PNG_DEFS})
+        target_link_libraries(soleview-tilestore-async-test PRIVATE ${SOLEVIEW_PNG_LIBS})
+    endif()
+    if(LIBJPEG_FOUND)
+        target_link_libraries(soleview-tilestore-async-test PRIVATE PkgConfig::LIBJPEG)
+        target_compile_definitions(soleview-tilestore-async-test PRIVATE HAS_LIBJPEG=1)
+    endif()
+    add_test(NAME tilestore-async.pure COMMAND soleview-tilestore-async-test)
+    soleview_reset_integrity_label(soleview-tilestore-async-test)
+
     # #25 D3-1 M2：JPEG/BMP 行源 + 逐带 ICC→sRGB 端到端（小图，字节级比对）。
     add_executable(soleview-tilerowpump-test
         tests/unit/tile_row_pump_test.cpp
