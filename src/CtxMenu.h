@@ -6,6 +6,8 @@
 #include <QRect>
 #include <QVector>
 
+class QWidgetAction;
+
 // 应用内右键菜单与顶栏三横菜单共用的自绘层。
 // ---------------------------------------------------------------------------
 // 只接管绘制与尺寸，导航/级联/快捷键/Esc 仍走 QMenu 原生行为：
@@ -37,6 +39,16 @@ public:
     static constexpr const char *kLockProp     = "appmenu.lock";     // 标签后画固定锁（设置…）
     static constexpr const char *kQuickLabelProp = "appmenu.quicklabel"; // 快捷区短标签
     static constexpr const char *kIdProp       = "appmenu.id";       // MenuCatalog id（探针按 id 寻址）
+    // 快捷区顶部占位（#92 2026-12-09）：以一枚不可激活的 QWidgetAction 精确吃掉
+    // 64px 顶部空间，替代此前的不对称 QSS padding-top——后者会让 Qt 在
+    // QMenu::sizeHint() 里重复计高，底部多出 60px+ 空黑底；而把高度压回又会让
+    // Qt 的 actionAt 命中测试丢掉最后两行（#85）。所有遍历 actions() 的位置
+    // （绘制/几何/sizeHint/键盘/菜单可见项守卫/探针）都必须忽略这一项。
+    static constexpr const char *kQuickSpacerProp = "appmenu.quickspacer";
+    static bool isQuickSpacer(const QAction *action)
+    {
+        return action && action->property(kQuickSpacerProp).toBool();
+    }
 
     // 顶层最小宽 256 / 子菜单最小宽 238（规格）；更宽按最长标签+快捷键列扩。
     void setMinWidth(int w);
@@ -45,9 +57,9 @@ public:
     //    2026-12-06 收成 5 格：打开/复制/重命名/删除/置顶）——
     // 快捷区使用独立 QAction（不与正文共用实例），按钮带 20px 线性图标 + 12px
     // 短标签（长语种自动降到 9px），横向等分铺满菜单宽度；同时给顶层 item
-    // 设 min-width，让正文行宽与快捷区一致，消除右侧箭头列留下的死边。非空时在本菜单顶部保留 64px
-    // 布局空间（按钮区 59px + 1px 分隔 + 4px 间距），并自管悬停/按下/键盘焦点/
-    // 触发/Tooltip；全部隐藏时不调用本函数，整行与下方分隔一并省略。
+    // 设 min-width，让正文行宽与快捷区一致，消除右侧箭头列留下的死边。非空时在
+    // 本菜单顶部插一枚 64px 占位 QWidgetAction（按钮区 59px + 1px 分隔 + 4px 间距），
+    // 并自管悬停/按下/键盘焦点/触发/Tooltip；空列表时占位与整行一起移除。
     void setQuickActions(const QList<QAction *> &acts);
     bool hasQuickArea() const { return !m_quick.isEmpty(); }
     // 探针支持：把键盘焦点放到快捷区第 idx 个可用按钮（-1 清除）。
@@ -93,12 +105,16 @@ private:
     void quickGeometry(QVector<QRect> *buttons, int *sepBelowY) const;
     int quickBodyTop() const;
     int quickIndexAt(const QPoint &pos) const;
+    // 快捷区占位动作的创建 / 置顶 / 摘除（setQuickActions 内部维护）。
+    void ensureQuickSpacer();
+    void removeQuickSpacer();
 
     Presentation m_presentation;
     bool m_keyboardNavigation = false;
     QHash<const QAction *, QString> m_actionIcons;
     int m_minWidth = 0;
     QList<QAction *> m_quick;        // 顶部快捷区绑定的真实动作（顺序=固定顺序）
+    QWidgetAction *m_quickSpacer = nullptr; // 顶部 64px 占位（kQuickSpacerProp）
     int m_quickHover = -1;           // 悬停按钮下标
     int m_quickPressed = -1;         // 按下按钮下标
     int m_quickFocus = -1;           // 键盘焦点按钮下标

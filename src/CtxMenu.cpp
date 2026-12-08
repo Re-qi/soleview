@@ -14,6 +14,7 @@
 #include <QPainterPath>
 #include <QShowEvent>
 #include <QToolTip>
+#include <QWidgetAction>
 
 namespace {
 
@@ -56,6 +57,34 @@ constexpr int kQuickBtnRadius = 6;   // 反馈底圆角
 constexpr int kQuickItemChromeW = 87;  // 正文行装饰宽（图标/勾选/快捷键/箭头列）
 // 按下底：转发全局反馈套系 feedback::press()，不再本地维护色对。
 inline QColor quickPressedBg() { return UiStyle::feedback::press(); }
+
+// —— 顶部快捷区占位控件（#92 2026-12-09 治本）——
+// 此前用 `QMenu#ctxQuickMenu { padding-top: 72px }` 给快捷区腾高度：Qt 的
+// QStyleSheetStyle 对**不对称** padding 有双重计高缺陷——actionGeometry 已含
+// 顶部 68px，QMenu::sizeHint().height() 又重复加上一遍（530px → 593px），
+// 表现为「退出」行下多出 63px 空黑底；把 sizeHint 压回去又会让 Qt 的
+// QMenuPrivate::actionAt 命中测试丢掉最后两行（#85）。
+// 改成在菜单顶部插一枚不可激活的 QWidgetAction 占位：高度由本控件 sizeHint
+// 精确给出（= kQuickReserve），QMenu 的尺寸/布局/命中测试全部按同一份
+// 行矩形计算，既不会有重复计高，也不会矮到丢命中。
+//   - 透明 + WA_TransparentForMouseEvents：鼠标事件穿透回 CtxMenu 自己处理；
+//   - NoFocus + 动作禁用：键盘导航/回车/Esc 全部自动跳过；
+//   - 只占高度，不画任何像素（快捷区由 paintEvent 自绘）。
+constexpr int kQuickSpacerW = 8;
+class QuickSpacerWidget : public QWidget
+{
+public:
+    explicit QuickSpacerWidget(QWidget *parent = nullptr)
+        : QWidget(parent)
+    {
+        setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        setAttribute(Qt::WA_NoSystemBackground, true);
+        setFocusPolicy(Qt::NoFocus);
+        setFixedHeight(kQuickReserve);
+    }
+    QSize sizeHint() const override { return QSize(kQuickSpacerW, kQuickReserve); }
+    QSize minimumSizeHint() const override { return sizeHint(); }
+};
 
 // 设计指定的菜单专属色（规格 §视觉与交互；UiStyle 现有令牌没有这两个角色，
 // 本文件内联登记，不改共享令牌表）。
@@ -177,7 +206,8 @@ void CtxMenu::setMinWidth(int w)
 
 // ---------------------------------------------------------------------------
 // 顶部快捷区（解冻增量 2026-11-14）：与正文共用同一批真实 QAction。
-// 布局通过 QSS padding-top 保留 44px（快捷区 39 + 分隔 1 + 间距 4），
+// #92 起顶部 64px 空间改由一枚占位 QWidgetAction 提供（见 QuickSpacerWidget），
+// 不再用不对称 QSS padding-top——后者会让 Qt 重复计高、底部多出空黑底。
 // 绘制/悬停/按下/键盘/Tooltip 全部由本类自管，不复制行为实现——
 // 触发直接走 QAction::trigger()，可用/勾选实时读动作本体。
 // ---------------------------------------------------------------------------
@@ -188,31 +218,74 @@ void CtxMenu::setQuickActions(const QList<QAction *> &acts)
     m_quickHover = m_quickPressed = m_quickFocus = -1;
     setObjectName(QStringLiteral("ctxQuickMenu"));
     if (acts.isEmpty()) {
-        // 用户把快捷区清空（0 格）：整行与下方分隔都不出现，菜单宽回到正文自身
-        // 尺寸，不保留 5 格的空位。
+        // 用户把快捷区清空（0 格）：占位、整行与下方分隔都不出现，菜单宽回到
+        // 正文自身尺寸，不保留 5 格的空位。
+        removeQuickSpacer();
         setStyleSheet(QString());
+        updateGeometry();
+        update();
         return;
     }
+    // 占位永远在最顶部（本函数可能在正文 addAction 之后才调用，见
+    // MainWindow::buildContextMenu 末尾的 setQuickActions(quick)）。
+    ensureQuickSpacer();
     // 正文行最小宽按**实际格数**算（#88）：5 格 = 225px（与旧版 5 格观感一致），
     // 更少则跟着收窄，菜单不再为已经不存在的格子留宽度。格数很少时快捷区一行
     // 本来就比正文行窄，不需要这条规则（宽度由 sizeHint 统一取大值）。
     const int cells = int(acts.size());
     const int minItemW = 2 * kQuickInsetX + cells * kQuickMinBtnW
                          + (cells - 1) * kQuickGap - kQuickItemChromeW;
-    QString sheet = QStringLiteral("QMenu#ctxQuickMenu { padding-top: %1px; }")
-                        .arg(4 + kQuickReserve);
+    QString sheet;
     if (minItemW > 0) {
-        sheet += QStringLiteral("QMenu#ctxQuickMenu::item { min-width: %1px; }").arg(minItemW);
+        sheet = QStringLiteral("QMenu#ctxQuickMenu::item { min-width: %1px; }").arg(minItemW);
     }
     setStyleSheet(sheet);
+    updateGeometry();
+    update();
+}
+
+void CtxMenu::ensureQuickSpacer()
+{
+    if (!m_quickSpacer) {
+        m_quickSpacer = new QWidgetAction(this);
+        m_quickSpacer->setProperty(kQuickSpacerProp, true);
+        // 禁用：Qt 的键盘导航、回车激活、悬停高亮都会自动跳过它，
+        // 不需要在每个导航分支里额外打补丁。
+        m_quickSpacer->setEnabled(false);
+        m_quickSpacer->setDefaultWidget(new QuickSpacerWidget());
+    }
+    if (actions().value(0) != m_quickSpacer) {
+        if (actions().contains(m_quickSpacer)) {
+            removeAction(m_quickSpacer);
+        }
+        if (QAction *first = actions().value(0)) {
+            insertAction(first, m_quickSpacer);
+        } else {
+            addAction(m_quickSpacer);
+        }
+    }
+}
+
+void CtxMenu::removeQuickSpacer()
+{
+    if (!m_quickSpacer) {
+        return;
+    }
+    QAction *spacer = m_quickSpacer;
+    m_quickSpacer = nullptr;
+    // 先摘出菜单再延迟删除：若恰好在弹出期间被调用，Qt 可能仍持有它的
+    // widget/rect，下一拍释放最稳。
+    removeAction(spacer);
+    spacer->deleteLater();
 }
 
 int CtxMenu::quickBodyTop() const
 {
     for (QAction *a : actions()) {
-        if (!a->isSeparator()) {
-            return actionGeometry(a).top();
+        if (isQuickSpacer(a) || a->isSeparator()) {
+            continue;
         }
+        return actionGeometry(a).top();
     }
     return contentsMargins().top();
 }
@@ -224,16 +297,17 @@ void CtxMenu::quickGeometry(QVector<QRect> *buttons, int *sepBelowY) const
     int bodyLeft = 0;
     int bodyRight = width();
     for (QAction *a : actions()) {
-        if (!a->isSeparator()) {
-            const QRect g = actionGeometry(a);
-            bodyLeft = g.left();
-            bodyRight = g.right();
-            break;
+        if (isQuickSpacer(a) || a->isSeparator()) {
+            continue;
         }
+        const QRect g = actionGeometry(a);
+        bodyLeft = g.left();
+        bodyRight = g.right();
+        break;
     }
     // 快捷区在首条正文行上方：59px 区域 + 1px 分隔 + 4px 间距 = 64px 预留
-    // （由 QSS padding-top 提供）。5 格按正文行宽等分，余数补给前几格，
-    // 从而横向铺满、不再留右侧空白；窄菜单由 sizeHint 的最小宽兜底。
+    // （由顶部占位动作提供，见 QuickSpacerWidget）。5 格按正文行宽等分，
+    // 余数补给前几格，从而横向铺满、不再留右侧空白；窄菜单由 sizeHint 的最小宽兜底。
     const int areaTop = bodyTop - kQuickReserve;
     const int y = areaTop + kQuickTopPad;
     const int contentLeft = bodyLeft + kQuickInsetX;
@@ -394,7 +468,7 @@ void CtxMenu::keyPressEvent(QKeyEvent *event)
         case Qt::Key_Down: {
             m_quickFocus = -1;
             for (QAction *a : actions()) {
-                if (!a->isSeparator() && a->isEnabled()) {
+                if (!isQuickSpacer(a) && !a->isSeparator() && a->isEnabled()) {
                     setActiveAction(a);
                     break;
                 }
@@ -422,7 +496,7 @@ void CtxMenu::keyPressEvent(QKeyEvent *event)
     if (event->key() == Qt::Key_Up && !m_quick.isEmpty()) {
         QAction *firstBody = nullptr;
         for (QAction *a : actions()) {
-            if (!a->isSeparator() && a->isEnabled()) {
+            if (!isQuickSpacer(a) && !a->isSeparator() && a->isEnabled()) {
                 firstBody = a;
                 break;
             }
@@ -511,7 +585,7 @@ void CtxMenu::showEvent(QShowEvent *event)
     const bool shortcutCol = hasShortcutColumn(acts);
     const bool arrowCol = anySubmenu(acts);
     for (QAction *a : acts) {
-        if (a->isSeparator()) {
+        if (a->isSeparator() || isQuickSpacer(a)) {
             continue;
         }
         const QRect row = actionGeometry(a);
@@ -531,7 +605,7 @@ QSize CtxMenu::sizeHint() const
     const bool arrowCol = anySubmenu(acts);
     int content = 0;
     for (const QAction *a : acts) {
-        if (a->isSeparator()) {
+        if (a->isSeparator() || isQuickSpacer(a)) {
             continue;
         }
         int w = kIconPadX + kIconSize + kIconTextGap + fmL.horizontalAdvance(displayLabel(a));
@@ -556,30 +630,32 @@ QSize CtxMenu::sizeHint() const
                                     + (int(m_quick.size()) - 1) * kQuickGap + 8 + 2;
 
     // 宽度直接按内容定：正文最宽行 / m_minWidth / 快捷区一行宽，三者取大。
-    // 不再用 QMenu::sizeHint() 的宽度 —— 带 QSS padding-top 且只剩 1 个快捷格时
-    // Qt 会把宽度算成两倍（实测 1 格 508px vs 正文 256px），高度仍用 Qt 的。
+    // 不再用 QMenu::sizeHint() 的宽度 —— 带 QSS 单侧 padding 且只剩 1 个快捷格时
+    // Qt 会把宽度算成两倍（实测 1 格 508px vs 正文 256px）。高度则**必须**用
+    // Qt 自己的口径，见下。
     QSize sh = QMenu::sizeHint();
     sh.setWidth(qMax(qMax(m_minWidth, content), quickRowW));
 
-    // Qt 的菜单尺寸会重复计入不对称的顶部内边距。以实际行布局为准，
-    // 在最后一行之后只保留底部内边距和描边。
+    // #92 治本：顶部空间改由占位 QWidgetAction 提供后，Qt 不再重复计高，
+    // QMenu::sizeHint().height() 与「末行下沿 + 底部内边距」几乎精确重合
+    // （实测差 4px = 全局 QSS padding 底部 4px），底部不会再冒出 60px+ 空黑底。
     //
-    // #85：高度**绝不能**压到 QMenu::sizeHint() 以下。Qt 的鼠标命中测试
+    // #85 底线：高度**绝不能**压到 QMenu::sizeHint() 以下。Qt 的鼠标命中测试
     // （QMenuPrivate::actionAt 走 d->items 的 rect）是在**自身**尺寸口径下做的：
-    // 窗口高度一旦小于 Qt 自己算出的高度，超出部分的动作行就再也命中不到。
-    // 实测：窗口 530px、quit 行 bottom=525 明明仍在窗口内，但 Qt 从 y=452 起
-    // 全部返回 NULL（close_window / quit 两行失效）；把高度换成 Qt 自己的 593px
-    // 后，同样的真实鼠标点击立刻命中。键盘回车走 setActiveAction 不经过命中
-    // 测试，所以此前只有「鼠标点最后两行」无反应——正是用户报的现象。
-    // 宽度照旧自定义（宽不影响命中），高度取两者较大值。
+    // 窗口高度一旦小于 Qt 自己算出的高度，超出部分的动作行就再也命中不到
+    // （历史实测：窗口 530px、quit 行 bottom=525 仍在窗口内，但 Qt 从 y=452
+    // 起全部返回 NULL）。因此取 Qt 高度与 rowsBottom+3 的较大值，两者正常时相等。
     int rowsBottom = 0;
     for (QAction *action : acts) {
+        if (isQuickSpacer(action)) {
+            continue;
+        }
         const QRect row = actionGeometry(action);
         if (row.isValid())
             rowsBottom = qMax(rowsBottom, row.bottom() + 1);
     }
     const int qtHeight = QMenu::sizeHint().height();
-    sh.setHeight(rowsBottom > 0 ? qMax(rowsBottom + 5, qtHeight) : qtHeight);
+    sh.setHeight(rowsBottom > 0 ? qMax(qtHeight, rowsBottom + 3) : qtHeight);
     return sh;
 }
 
@@ -693,6 +769,9 @@ void CtxMenu::paintEvent(QPaintEvent *event)
     }
 
     for (QAction *a : acts) {
+        if (isQuickSpacer(a)) {
+            continue;   // 顶部占位不参与自绘（快捷区在下一段单独画）
+        }
         const QRect row = actionGeometry(a);
         if (a->isSeparator()) {
             // 分隔线 1px，左右缩进 7px，上下各留 4px（QSS 已给条目高度，这里只画线）。
