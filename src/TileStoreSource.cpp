@@ -142,27 +142,115 @@ QImage TileStoreSource::cachedTile(int level, int tx, int ty)
     if (m_stopDiskReads) {
         return QImage();
     }
-    QString err;
-    const QImage tile = TileStore::readTile(m_manifest, level, tx, ty, &err);
-    if (tile.isNull()) {
-        const int n = ++m_failCounts[key];
-        if (n == 3) {
-            emitFailedOnGui(level, tx, ty);
+    // #92：已落盘层的未命中一律转后台并发队列（读文件 + qUncompress + CRC32），
+    // GUI 线程立即返回空图，由 TiledImageItem 用 overview 垫底；
+    // 结果 queued 回投后写 LRU 并 emit tileReady 触发重绘。
+    enqueueDiskTile(level, tx, ty);
+    return QImage();
+}
+
+void TileStoreSource::enqueueDiskTile(int level, int tx, int ty)
+{
+    if (!m_enabled.load(std::memory_order_acquire) || m_stopDiskReads) {
+        return;
+    }
+    // 旧层不再排队：与 PyramidEngine::requestTile 同语义，避免拖动时堆积过期块。
+    if (m_activeLevel >= 0 && level != m_activeLevel) {
+        return;
+    }
+    const quint64 key = tileKey(level, tx, ty);
+    // 严格去重：已缓存 / 已在飞 / 已排队三种都绝不重复入队。
+    if (m_cache.contains(key) || m_diskInflight.contains(key) || m_diskQueued.contains(key)) {
+        return;
+    }
+    // 待读栈按最新视口优先：新请求前插，满时丢最旧（队尾）。
+    while (m_diskPending.size() >= kMaxDiskQueue && !m_diskPending.isEmpty()) {
+        const DiskTileReq old = m_diskPending.takeLast();
+        m_diskQueued.remove(tileKey(old.level, old.tx, old.ty));
+    }
+    DiskTileReq req;
+    req.level = level;
+    req.tx = tx;
+    req.ty = ty;
+    m_diskPending.prepend(req);
+    m_diskQueued.insert(key);
+    pumpDiskQueue();
+}
+
+void TileStoreSource::pumpDiskQueue()
+{
+    if (!m_enabled.load(std::memory_order_acquire) || m_stopDiskReads) {
+        return;
+    }
+    // worker 只捕获 shared_ptr：本源在任何时候被释放都不会让回投悬空访问 this。
+    auto self = weak_from_this().lock();
+    if (!self) {
+        return;
+    }
+    // 并发上限与按需层同口径（物理核一半，1..4）：读盘是 IO+解压混合，
+    // 再多只抢带宽与内存预算。
+    const int maxInflight = qMax(1, maxOnDemandInflight());
+    while (m_diskInflight.size() < maxInflight && !m_diskPending.isEmpty()) {
+        const DiskTileReq req = m_diskPending.takeFirst();
+        const quint64 key = tileKey(req.level, req.tx, req.ty);
+        m_diskQueued.remove(key);
+        m_diskInflight.insert(key);
+        const quint64 generation = m_generation.load(std::memory_order_acquire);
+        // manifest 在建源后不再变；按值捕获，worker 线程不读 GUI 侧成员。
+        const TileStore::Manifest manifest = m_manifest;
+
+        DecodeService::instance().submit(DecodeService::Lane::Heavy,
+            [self, req, generation, manifest]() {
+            QString err;
+            const QImage tile = TileStore::readTile(manifest, req.level, req.tx, req.ty, &err);
+            QMetaObject::invokeMethod(self.get(),
+                [self, generation, req, tile]() {
+                self->applyDiskTileResult(generation, req, tile);
+            }, Qt::QueuedConnection);
+        });
+    }
+}
+
+void TileStoreSource::applyDiskTileResult(quint64 generation, const DiskTileReq &req,
+                                          const QImage &tile)
+{
+    const quint64 key = tileKey(req.level, req.tx, req.ty);
+    m_diskInflight.remove(key);   // 按块键精确摘除，不误删别的在飞块
+    // 过期结果（换层 / 停用 / 失效后 generation 自增）静默丢弃，绝不污染缓存。
+    const bool current = generation == m_generation.load(std::memory_order_acquire)
+                         && m_enabled.load(std::memory_order_acquire)
+                         && (m_activeLevel < 0 || req.level == m_activeLevel);
+    if (current) {
+        if (tile.isNull()) {
+            // 坏块语义与同步读盘时代 100% 一致：累加同块失败计数（第 3 次提示），
+            // 并保留 A10② 连续坏块触发整代失效的路径。
+            const int n = ++m_failCounts[key];
+            if (n == 3) {
+                emitFailedOnGui(req.level, req.tx, req.ty);
+            }
+            noteBadTile(req.level, req.tx, req.ty);
+        } else {
+            noteGoodTile();
+            m_failCounts.remove(key);
+            m_cache.insert(key, tile, m_cacheLimitBytes);
+            syncLedgerBytes();
+            if (m_perfSeq != 0) {
+                PerfProbe::mark(m_perfSeq, "tile-read",
+                                QStringLiteral("L%1 %2x%3").arg(req.level).arg(req.tx)
+                                    .arg(req.ty).toUtf8().constData());
+            }
+            emitReadyOnGui(req.level, req.tx, req.ty);
         }
-        noteBadTile(level, tx, ty);
-        return QImage();
     }
-    noteGoodTile();
-    m_failCounts.remove(key);
-    m_cache.insert(key, tile, m_cacheLimitBytes);
-    syncLedgerBytes();
-    if (m_perfSeq != 0) {
-        PerfProbe::mark(m_perfSeq, "tile-read",
-                        QStringLiteral("L%1 %2x%3").arg(level).arg(tx).arg(ty)
-                            .toUtf8().constData());
-    }
-    emitReadyOnGui(level, tx, ty);
-    return tile;
+    pumpDiskQueue();   // 空出的并发名额立刻给队里最新视口的块
+}
+
+void TileStoreSource::confirmGenerationInvalidated()
+{
+    m_stopDiskReads = true;
+    m_diskPending.clear();
+    m_diskQueued.clear();
+    ++m_generation;   // 作废已在飞的读盘回投（它们回来时静默丢弃）
 }
 
 void TileStoreSource::setActiveLevel(int level)
@@ -179,6 +267,9 @@ void TileStoreSource::setActiveLevel(int level)
     // 换层作废按需队列（旧层条带已无用）与在飞回投。
     m_onDemandPending.clear();
     m_onDemandInflight.clear();
+    // #92：已落盘层的待读块同样属于旧层，清空；在飞块靠 generation 自增作废。
+    m_diskPending.clear();
+    m_diskQueued.clear();
     ++m_generation;
     closeOnDemandPumpIfIdle();
 }
@@ -192,7 +283,10 @@ void TileStoreSource::setTileRequestsEnabled(bool enabled)
     if (!enabled) {
         m_onDemandPending.clear();
         m_onDemandInflight.clear();
-        ++m_generation;   // 作废已排队/在飞的 warm / 按需结果
+        // #92：停用即清空待读队列，并作废待读/在飞的 disk 结果。
+        m_diskPending.clear();
+        m_diskQueued.clear();
+        ++m_generation;   // 作废已排队/在飞的 warm / 按需 / 读盘结果
         closeOnDemandPumpIfIdle();
     }
 }

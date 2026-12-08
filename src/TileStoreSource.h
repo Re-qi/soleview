@@ -13,6 +13,7 @@
 #include <QHash>
 #include <QImage>
 #include <QMutex>
+#include <QSet>
 #include <QVector>
 
 #include <atomic>
@@ -33,8 +34,9 @@ public:
     // 只读元数据：由 manifest.levels 映射，tileW/tileH 恒为 256。
     const PyramidInfo &info() const override { return m_info; }
 
-    // GUI 线程。命中内存 LRU 直接返回；未命中同步读盘一次并回填。
-    // 同块失败计数 ≤2，第 3 次发 tileFailed（GUI 线程）。
+    // GUI 线程。命中内存 LRU 直接返回；已落盘层未命中只入后台队列，
+    // 立即返回空图（overview 垫底），绝不在此同步读盘（#92）。
+    // 同块失败计数 ≤2，第 3 次发 tileFailed（GUI 线程，异步回投时判定）。
     QImage cachedTile(int level, int tx, int ty) override;
 
     // GUI 线程。换层重置失败计数并作废在飞 warm 结果。
@@ -54,6 +56,27 @@ public:
     // 测试辅助（GUI 线程）：指定块的连续失败次数；成功即清零。
     int failureCount(int level, int tx, int ty) const;
 
+    // #92 测试/诊断辅助（GUI 线程）：已落盘层的待读队列深度与在飞读块数。
+    int pendingDiskReads() const { return m_diskPending.size(); }
+    int inflightDiskReads() const { return m_diskInflight.size(); }
+    // #92 测试辅助：该块是否还在待读队列（不含在飞），用于断言 LIFO 有界丢最旧。
+    bool diskTileQueued(int level, int tx, int ty) const
+    {
+        return m_diskQueued.contains(tileKey(level, tx, ty));
+    }
+    // #92 测试辅助：待读队列队头（下一个派发的块，即最新视口）；空队列返回 false。
+    bool diskQueueHead(int *level, int *tx, int *ty) const
+    {
+        if (m_diskPending.isEmpty()) {
+            return false;
+        }
+        const DiskTileReq &head = m_diskPending.first();
+        if (level) *level = head.level;
+        if (tx) *tx = head.tx;
+        if (ty) *ty = head.ty;
+        return true;
+    }
+
     // A10② 测试辅助：连续坏块计数 / 是否已请求失效这一代缓存。
     int consecutiveBadBlocks() const { return m_consecutiveBadBlocks; }
     bool invalidationRequested() const { return m_invalidationRequested; }
@@ -72,7 +95,8 @@ public:
     }
 
     // A10②：接收方确认这一代已持久化失效后调用；此后本源只读内存 LRU，不再碰磁盘。
-    void confirmGenerationInvalidated() { m_stopDiskReads = true; }
+    // #92：同时清空待读队列并自增 generation，作废已在飞的读盘回投。
+    void confirmGenerationInvalidated();
 
 signals:
     // A10②：连续坏块（不同的块）达到 kConsecutiveBadThreshold 时在 GUI 线程发一次。
@@ -93,6 +117,20 @@ private:
                          const QVector<QPair<int, int>> &badCoords);
     void emitReadyOnGui(int level, int tx, int ty);
     void emitFailedOnGui(int level, int tx, int ty);
+
+    // —— 已落盘层的后台并发读盘队列（#92）——
+    // GUI 线程只负责入队/回投落地；worker 独占 readTile（读文件 + qUncompress
+    // + CRC32），结果 queued 回投。待读按最新视口优先（前插），满时丢最旧；
+    // 已缓存 / 已排队 / 已在飞三种键严格去重，杜绝同一块重复读盘。
+    struct DiskTileReq
+    {
+        int level = 0;
+        int tx = 0;
+        int ty = 0;
+    };
+    void enqueueDiskTile(int level, int tx, int ty);
+    void pumpDiskQueue();
+    void applyDiskTileResult(quint64 generation, const DiskTileReq &req, const QImage &tile);
 
     // —— 按需层（level < manifest.minDiskLevel）的 GUI 线程队列 ——
     // 一次只跑一条带作业（Heavy 车道串行），视图滚动时按 LIFO 抢最新视口。
@@ -133,6 +171,11 @@ private:
     qint64 m_accountedBytes = 0;    // 已记入账本的瓦片字节（delta 基准）
     qint64 m_cacheLimitBytes = 64LL << 20;   // 内存 LRU 上限 64 MiB
 
+    // —— 已落盘层读盘队列（仅 GUI 线程访问）——
+    QVector<DiskTileReq> m_diskPending;   // 队头 = 最新视口（LIFO）
+    QSet<quint64> m_diskQueued;           // 待读去重
+    QSet<quint64> m_diskInflight;         // 在飞去重（回投时按块键精确摘除）
+
     // —— 按需层状态（除 m_pumpMutex 保护的泵池外，其余仅 GUI 线程访问）——
     // 多 band 并发（用户反馈「拖拽/缩放时按需层单飞阻塞」）：
     // 之前 m_onDemandRunning 是 bool，一次只跑 1 个 band；现在最多
@@ -154,6 +197,9 @@ private:
 
     static constexpr int kConsecutiveBadThreshold = 2;   // 交接单 §4 A10②
     static constexpr int kMaxOnDemandBands = 16;         // 待读条带上限（最旧即弃）
+    // #92 待读块上限：与 PyramidEngine 待读栈同口径（256）。单屏最多 160 块，
+    // 快速平移只会让旧视口的块排队后被丢弃，不堆积。
+    static constexpr int kMaxDiskQueue = 256;
     // 在飞 band 上限：物理核一半，最多 4，最少 1。按需解码是 IO+解压混合，
     // 再多只抢带宽与内存预算（每 band 一把句柄 + 一段行带缓冲）。
     int maxOnDemandInflight() const;
