@@ -612,6 +612,29 @@ private:
     bool m_corner = true;
 };
 
+// ==================== 冷开进度条 ====================
+// #96 实测需求：超大图冷开 16–18 s 期间画布无图、无任何进度反馈。这里给一条
+// 克制的胶囊进度：细轨道 + 百分比 + 一句状态文案，浮在画布下方居中。
+// 只画不说：不抢焦点、不挡鼠标；切图 / 完成 / 失败 / 取消由调用方立刻 end()。
+class ProgressPill : public QWidget
+{
+    Q_OBJECT
+public:
+    explicit ProgressPill(QWidget *parent = nullptr);
+    void begin(const QString &text);   // 0% 出现
+    void setProgress(int percent);     // 0..100（单调；只重绘不重排）
+    void end();                        // 立刻隐藏（不淡出、不留残影）
+    int progress() const { return m_percent; }
+    QString text() const { return m_text; }
+
+protected:
+    void paintEvent(QPaintEvent *event) override;
+
+private:
+    QString m_text;
+    int m_percent = 0;
+};
+
 // ==================== 左下角缩放浮标 ====================
 class ZoomBadge : public QWidget
 {

@@ -8,6 +8,7 @@
 #include "TileBuilder.h"
 #include "TileStore.h"
 #include "TileStoreSource.h"
+#include "WholeImageGuard.h"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -113,10 +114,22 @@ struct HookReset
     ~HookReset() { TileBuilder::setTestHook({}); }
 };
 
-// 首遍失败注入复位 RAII：空串即恢复默认（零影响）。
-struct FirstPassReset
+// 解码失败注入复位 RAII：空串即恢复默认（零影响）。
+struct DecodeErrorReset
 {
-    ~FirstPassReset() { TileBuilder::setTestFirstPassError(QString()); }
+    ~DecodeErrorReset() { TileBuilder::setTestDecodeError(QString()); }
+};
+
+// 写盘失败注入复位 RAII。
+struct SinkWriteErrorReset
+{
+    ~SinkWriteErrorReset() { TileBuilder::setTestSinkWriteError(QString()); }
+};
+
+// 整图分配失败注入复位 RAII。
+struct WholeAllocFailReset
+{
+    ~WholeAllocFailReset() { RegionProvider::setTestWholeImageAllocFail(false); }
 };
 
 } // namespace
@@ -244,8 +257,10 @@ int main(int argc, char **argv)
         CHECK(failedSignals == 1);   // 第 4 次不再发
     }
 
-    // K3 T2-b / §12.3：onOverview 恰好回调 1 次，且早于任何 writeTile、
-    // 早于 complete=1 落盘。
+    // K3 T2-b / §12.3：onOverview 恰好回调 1 次，且早于 complete=1 落盘。
+    // #90 单遍 + 异步队列后，「早于任何 writeTile」不再是设计目标：inflate 一结束
+    // 就回投首帧，此时后台可能已经落了一部分块（这正是解耦的目的）。仍然必须成立
+    // 的是「回投早于 complete manifest」——首帧不能等整座金字塔提交完。
     {
         QTemporaryDir ovHookDir;
         CHECK(ovHookDir.isValid());
@@ -257,7 +272,6 @@ int main(int argc, char **argv)
             int calls = 0;
             bool overviewValid = false;
             bool manifestCompleteAtCallback = false;
-            bool tileWrittenAtCallback = false;
             QString cbErr;
             const bool ok = TileBuilder::build(src, nullptr, &cbErr,
                 [&](const QImage &ov) {
@@ -266,19 +280,179 @@ int main(int argc, char **argv)
                     TileStore::Manifest during;
                     manifestCompleteAtCallback =
                         TileStore::load(k, &during) && during.complete;
-                    // L0 目录由 writeBand 在首块写盘前 mkpath；存在即说明回投已晚。
-                    tileWrittenAtCallback =
-                        QDir(TileStore::storeDir(k) + QStringLiteral("/L0")).exists();
                 });
             CHECK(ok);
             CHECK(calls == 1);
             CHECK(overviewValid);
-            CHECK(!tileWrittenAtCallback);        // 回投早于任何 writeTile
             CHECK(!manifestCompleteAtCallback);   // 回投早于 complete manifest 落盘
             QString againErr;
             CHECK(TileBuilder::build(src, nullptr, &againErr,
                 [&](const QImage &) { ++calls; }));
             CHECK(calls == 1);   // 二次命中不再回调
+        }
+        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/v1"));
+    }
+
+    // #96 轨道一：预算内整图直出（1:1），超预算 / 不给预算时一律回落单遍流式。
+    // 同时覆盖账本交接：整图交出去之后额度必须继续在账（令牌持有），直到接管方
+    // 显式 release()；任何出口（回调未保留令牌 / 取消 / 失败）都恰好释放一次。
+    {
+        QTemporaryDir wholeDir;
+        CHECK(wholeDir.isValid());
+        TileStore::setRootOverride(wholeDir.path() + QStringLiteral("/tiles/whole"));
+        const QString src = makeSourcePng(wholeDir.path(), QStringLiteral("whole.png"));
+        CHECK(!src.isEmpty());
+        if (!src.isEmpty()) {
+            MemoryBudgetLedger &ledger = DecodeService::instance().ledger();
+            const qint64 baseInFlight = ledger.inFlightBytes();
+            const qint64 baseUnderflow = ledger.underflowCount();
+            const qint64 wholeEst = qint64(1200) * 900 * 4;
+
+            // 1200×900 × 4 B/px ≈ 4.3 MB：8 MB 预算足够。
+            int wholeCalls = 0;
+            QSize wholeSize;
+            QColor wholePixel;
+            qint64 inFlightInCallback = 0;
+            std::shared_ptr<TileBuilder::WholeImageReserve> held;
+            QString err;
+            CHECK(TileBuilder::build(src, nullptr, &err, {}, true, QSize(),
+                [&](const QImage &w,
+                    const std::shared_ptr<TileBuilder::WholeImageReserve> &reserve) {
+                    ++wholeCalls;
+                    wholeSize = w.size();
+                    wholePixel = w.pixelColor(900, 450);   // 右半区
+                    inFlightInCallback = ledger.inFlightBytes();
+                    held = reserve;   // 模拟 queued 接管方：令牌先攥在手里
+                },
+                8LL * 1024 * 1024));
+            CHECK(err.isEmpty());
+            CHECK(wholeCalls == 1);
+            CHECK(wholeSize == QSize(1200, 900));          // 原始分辨率，不是 2048 全览
+            CHECK(wholePixel == QColor(20, 60, 220));
+            CHECK(held);
+            // 回调里额度必须在账（整图已分配、尚未被任何缓存口径接管）。
+            CHECK(inFlightInCallback >= baseInFlight + wholeEst);
+            // build() 已返回、接管方还没 release：额度仍然在账——无账窗口已消除。
+            CHECK(ledger.inFlightBytes() >= baseInFlight + wholeEst);
+            CHECK(held->bytes() == wholeEst);
+            // 接管完成，显式释放一次。
+            held->release();
+            CHECK(held->bytes() == 0);
+            CHECK(ledger.inFlightBytes() == baseInFlight);
+            // 重复 release 幂等：不得二次释放（underflowCount 不能动）。
+            held->release();
+            held.reset();
+            CHECK(ledger.inFlightBytes() == baseInFlight);
+            CHECK(ledger.underflowCount() == baseUnderflow);
+
+            // 回调不保留令牌：删除器兜底释放，同样恰好一次。
+            const QString srcDrop =
+                makeSourcePng(wholeDir.path(), QStringLiteral("whole-drop.png"));
+            CHECK(!srcDrop.isEmpty());
+            if (!srcDrop.isEmpty()) {
+                int dropCalls = 0;
+                QString dropErr;
+                CHECK(TileBuilder::build(srcDrop, nullptr, &dropErr, {}, true, QSize(),
+                    [&](const QImage &,
+                        const std::shared_ptr<TileBuilder::WholeImageReserve> &) {
+                        ++dropCalls;   // 故意不保留令牌
+                    },
+                    8LL * 1024 * 1024));
+                CHECK(dropErr.isEmpty());
+                CHECK(dropCalls == 1);
+                CHECK(ledger.inFlightBytes() == baseInFlight);
+                CHECK(ledger.underflowCount() == baseUnderflow);
+            }
+
+            // 预算为 0：不得回调整图，瓦片照样建成（单遍流式路径不受影响）。
+            const QString src2 = makeSourcePng(wholeDir.path(), QStringLiteral("whole0.png"));
+            CHECK(!src2.isEmpty());
+            if (!src2.isEmpty()) {
+                int zeroCalls = 0;
+                QString err2;
+                CHECK(TileBuilder::build(src2, nullptr, &err2, {}, true, QSize(),
+                    [&](const QImage &,
+                        const std::shared_ptr<TileBuilder::WholeImageReserve> &) {
+                        ++zeroCalls;
+                    }, 0));
+                CHECK(err2.isEmpty());
+                CHECK(zeroCalls == 0);
+                TileStore::Manifest m2;
+                CHECK(TileStore::load(keyFor(src2), &m2));
+                CHECK(m2.complete);
+                CHECK(ledger.inFlightBytes() == baseInFlight);
+                CHECK(ledger.underflowCount() == baseUnderflow);
+            }
+
+            // 取消出口：整图预留已成立、回调永不发生，令牌必须由作用域析构释放一次。
+            {
+                HookReset hookReset;
+                const QString srcCancel =
+                    makeSourcePng(wholeDir.path(), QStringLiteral("whole-cancel.png"));
+                CHECK(!srcCancel.isEmpty());
+                if (!srcCancel.isEmpty()) {
+                    std::atomic<bool> cancel{false};
+                    TileBuilder::setTestHook([&]() { cancel.store(true); });
+                    int cancelCalls = 0;
+                    QString cancelErr;
+                    CHECK(!TileBuilder::build(srcCancel, &cancel, &cancelErr, {}, true,
+                        QSize(),
+                        [&](const QImage &,
+                            const std::shared_ptr<TileBuilder::WholeImageReserve> &) {
+                            ++cancelCalls;
+                        },
+                        8LL * 1024 * 1024));
+                    CHECK(cancelErr == QLatin1String("cancelled"));
+                    CHECK(cancelCalls == 0);
+                    CHECK(ledger.inFlightBytes() == baseInFlight);
+                    CHECK(ledger.underflowCount() == baseUnderflow);
+                    TileBuilder::setTestHook({});
+                }
+            }
+        }
+        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/v1"));
+    }
+
+    // #90：单遍 + 有界异步队列后的取消路径。inflate 主循环与后台切块线程解耦后，
+    // 取消必须能停下主循环、让后台线程退出并 join、且不留半成品目录。
+    {
+        HookReset hookReset;
+        QTemporaryDir cancelDir;
+        CHECK(cancelDir.isValid());
+        TileStore::setRootOverride(cancelDir.path() + QStringLiteral("/tiles/cancel"));
+        const QString src = makeSourcePng(cancelDir.path(), QStringLiteral("cancel.png"));
+        CHECK(!src.isEmpty());
+        if (!src.isEmpty()) {
+            const TileStore::Key key = keyFor(src);
+            std::atomic<bool> cancel{false};
+            // 钩子在「已取锁 + 双重检查未命中」之后、解码之前跑一次：在这里置位
+            // 取消，首个 256 行带交出去后主循环就会看到，路径完全确定。
+            TileBuilder::setTestHook([&]() { cancel.store(true); });
+
+            QString err;
+            const bool ok = TileBuilder::build(src, &cancel, &err);
+            CHECK(!ok);
+            CHECK(err == QLatin1String("cancelled"));
+            TileStore::Manifest notBuilt;
+            CHECK(!TileStore::load(key, &notBuilt) || !notBuilt.complete);
+            CHECK(!QDir(TileStore::storeDir(key)).exists());   // 半成品已清
+
+            // 取消后跨进程锁必须已释放，否则同一张图再也建不了。
+            CHECK(QDir().mkpath(TileStore::locksDir()));
+            QLockFile lock(TileStore::locksDir() + QLatin1Char('/')
+                           + QFileInfo(TileStore::storeDir(key)).fileName()
+                           + QStringLiteral(".lock"));
+            CHECK(lock.tryLock());
+            lock.unlock();
+
+            // 撤掉钩子与取消后，同一张图可以正常建成（队列/线程没有残留状态）。
+            TileBuilder::setTestHook({});
+            cancel.store(false);
+            QString okErr;
+            CHECK(TileBuilder::build(src, nullptr, &okErr));
+            TileStore::Manifest built;
+            CHECK(TileStore::load(key, &built));
+            CHECK(built.complete);
         }
         TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/v1"));
     }
@@ -766,10 +940,10 @@ int main(int argc, char **argv)
         TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/v1"));
     }
 
-    // P2-3/P2-4：RGBA 首遍非取消失败必须安全回落（不 strip alpha 落不透明瓦片），
-    // 且 BuildGuard 持锁删除后锁已释放，同一 key 可立即重新取锁。
+    // P2-3/P2-4：解码失败必须安全回落（不留半成品目录），且 BuildGuard 持锁删除后
+    // 锁已释放，同一 key 可立即重新取锁。
     {
-        FirstPassReset firstPassReset;
+        DecodeErrorReset decodeErrorReset;
         QTemporaryDir gapDir;
         CHECK(gapDir.isValid());
         TileStore::setRootOverride(gapDir.path() + QStringLiteral("/tiles/firstpass"));
@@ -783,10 +957,10 @@ int main(int argc, char **argv)
             const TileStore::Key k = keyFor(src);
             const QString store = TileStore::storeDir(k);
 
-            TileBuilder::setTestFirstPassError(QStringLiteral("alloc failed"));
+            TileBuilder::setTestDecodeError(QStringLiteral("alloc failed"));
             QString gapErr;
             CHECK(!TileBuilder::build(src, nullptr, &gapErr));
-            CHECK(gapErr.startsWith(QStringLiteral("overview-first-pass-failed")));
+            CHECK(gapErr.startsWith(QStringLiteral("png-decode-failed")));
             TileStore::Manifest notBuilt;
             CHECK(!TileStore::load(k, &notBuilt) || !notBuilt.complete);
             CHECK(!QDir(store).exists());   // 半成品已清，绝不留下不透明瓦片
@@ -798,8 +972,8 @@ int main(int argc, char **argv)
             CHECK(lock.tryLock());
             lock.unlock();
 
-            // 撤掉注入后正常建成，alphaChecked 必须为 true（首遍确实验过 alpha）。
-            TileBuilder::setTestFirstPassError(QString());
+            // 撤掉注入后正常建成，alphaChecked 必须为 true（通道口径由头部决定，可信）。
+            TileBuilder::setTestDecodeError(QString());
             QString okErr;
             CHECK(TileBuilder::build(src, nullptr, &okErr));
             TileStore::Manifest built;
@@ -849,10 +1023,10 @@ int main(int argc, char **argv)
             CHECK(t01.pixelColor(0, 0) == QColor(30, 120, 200, 255));
             CHECK(t01.pixelColor(0, 44).alpha() == 0);
 
-            // 不透明区像素准确（右上）。
+            // 不透明区像素准确（右上）：#96 补充条款 3 起按块自适应 → 不透明块落 3ch。
             const QImage t20 = TileStore::readTile(m, 0, 2, 0, &err);
             CHECK(!t20.isNull());
-            CHECK(t20.format() == QImage::Format_RGBA8888);
+            CHECK(t20.format() == QImage::Format_RGB888);
             CHECK(t20.pixelColor(100, 100) == QColor(30, 120, 200, 255));
 
             // L1（450×300）：透明区 alpha=0，不透明区 alpha=255。
@@ -861,11 +1035,36 @@ int main(int argc, char **argv)
             CHECK(l1.format() == QImage::Format_RGBA8888);
             CHECK(l1.pixelColor(0, 0).alpha() == 255);
             CHECK(l1.pixelColor(0, 200).alpha() == 0);
+
+            // 逐像素回读一致：不透明块（3ch）与透明块（4ch）都与源图同值。
+            const QImage source = QImage(src);
+            bool roundTripOk = !source.isNull();
+            for (int ty = 0; ty < 3 && roundTripOk; ++ty) {
+                for (int tx = 0; tx < 4 && roundTripOk; ++tx) {
+                    const QImage t = TileStore::readTile(m, 0, tx, ty, &err);
+                    if (t.isNull()) {
+                        roundTripOk = false;
+                        break;
+                    }
+                    for (int y = 0; y < t.height() && roundTripOk; y += 11) {
+                        for (int x = 0; x < t.width() && roundTripOk; x += 13) {
+                            if (t.pixelColor(x, y) != source.pixelColor(tx * 256 + x,
+                                                                        ty * 256 + y)) {
+                                roundTripOk = false;
+                            }
+                        }
+                    }
+                }
+            }
+            CHECK(roundTripOk);
         }
         TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/v1"));
     }
 
-    // M1-B：同尺寸 alpha 全 255 的 RGBA PNG → 仍 3 B/px（channels=3，不膨胀）。
+    // M1-B（#96 补充条款 3 修订）：同尺寸 alpha 全 255 的 colorType 6 PNG →
+    // 逐块扫 alpha 后全部落 3ch，manifest.channels 精确写 3。这样不透明 RGBA 源
+    // 不再为「全 255 的 alpha」付 4 B/px 的磁盘/带宽成本，且仍能正常命中缓存
+    // （PNG 的命中判据是动态的：alphaChecked && channels ∈ {3,4}）。
     {
         QTemporaryDir opaqueDir;
         CHECK(opaqueDir.isValid());
@@ -884,11 +1083,41 @@ int main(int argc, char **argv)
             CHECK(TileStore::load(k, &m));
             CHECK(m.complete);
             CHECK(m.alphaChecked);
-            CHECK(m.channels == 3);
+            CHECK(m.channels == 3);   // 全不透明：manifest 精确写 3
+            int tileCount = 0;
+            bool allRgb = true;
+            bool allEqual = true;
+            for (int l = 0; l < m.levels.size(); ++l) {
+                const TileStore::LevelDesc ld = m.levels.at(l);
+                for (int ty = 0; ty < ld.rows; ++ty) {
+                    for (int tx = 0; tx < ld.cols; ++tx) {
+                        const QImage t = TileStore::readTile(m, l, tx, ty, &err);
+                        if (t.isNull()) {
+                            allRgb = false;
+                            continue;
+                        }
+                        ++tileCount;
+                        if (t.format() != QImage::Format_RGB888) {
+                            allRgb = false;
+                        }
+                        // 逐像素与源色一致（alpha 全 255 → RGB 与源相同）。
+                        if (t.pixelColor(0, 0) != QColor(180, 40, 30, 255)) {
+                            allEqual = false;
+                        }
+                    }
+                }
+            }
+            CHECK(tileCount > 0);
+            CHECK(allRgb);    // 所有块均 3ch
+            CHECK(allEqual);
             const QImage t00 = TileStore::readTile(m, 0, 0, 0, &err);
             CHECK(!t00.isNull());
             CHECK(t00.format() == QImage::Format_RGB888);
-            CHECK(t00.pixelColor(10, 10) == QColor(180, 40, 30));
+            // overview.png 同步去 alpha（QImageReader 读回验证无 alpha 通道）。
+            QImageReader ovReader(TileStore::storeDir(k) + QStringLiteral("/overview.png"));
+            const QImage ovImg = ovReader.read();
+            CHECK(!ovImg.isNull());
+            CHECK(!ovImg.hasAlphaChannel());
         }
         TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/v1"));
     }
@@ -928,9 +1157,290 @@ int main(int argc, char **argv)
         TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/v1"));
     }
 
+    // —— 终审 R1：切图出口必须「先丢弃残留整图，再归还额度」 ——
+    // 旧写法（openTiledStore 一进来就 release）会让旧图 ~2.3 GB 在账本上「消失」
+    // 到新图首帧为止；这里用真实账本 + 真令牌验证顺序固定且账目归零、零下溢。
+    {
+        auto &ledger = DecodeService::instance().ledger();
+        const qint64 underflowBefore = ledger.underflowCount();
+        const qint64 inFlightBefore = ledger.inFlightBytes();
+        const qint64 bytes = qint64(64) << 20;
+        CHECK(ledger.reserveInFlight(bytes));
+        auto reserve = TileBuilder::makeWholeImageReserve(bytes);   // 接管：令牌持额度
+        CHECK(reserve->bytes() == bytes);
+        QImage residual(512, 256, QImage::Format_ARGB32);           // 屏上 1:1 整图
+        residual.fill(Qt::red);
+
+        bool discarded = false;
+        bool accountedDuringDiscard = false;
+        WholeImageGuard::discardThenRelease(
+            [&]() {
+                // discard 期间额度必须仍在账（否则就是无账窗口）。
+                accountedDuringDiscard = reserve->bytes() == bytes;
+                residual = QImage();   // 释放像素（等价于 MainWindow 的降采样换下）
+                discarded = true;
+            },
+            reserve);
+
+        CHECK(discarded);
+        CHECK(accountedDuringDiscard);
+        CHECK(residual.isNull());                     // 像素真的没了
+        CHECK(reserve->bytes() == 0);                 // 之后才还额度
+        CHECK(ledger.inFlightBytes() == inFlightBefore);   // 账本回到起点
+        CHECK(ledger.underflowCount() == underflowBefore); // 恰好一次释放，零下溢
+
+        // 幂等：重复 release 不会二次扣账、不会下溢。
+        reserve->release();
+        CHECK(ledger.inFlightBytes() == inFlightBefore);
+        CHECK(ledger.underflowCount() == underflowBefore);
+    }
+
+    // —— #96 补充条款 2：编辑态拦截（纯逻辑） ——
+    {
+        WholeImageGuard::EditState state;   // 默认：无编辑
+        state.sourceSize = QSize(32000, 9038);
+        state.wholeSize = QSize(32000, 9038);
+        CHECK(!WholeImageGuard::hasPixelEdits(state));
+
+        state.netRotation = 90;
+        CHECK(WholeImageGuard::hasPixelEdits(state));
+        state.netRotation = 360;            // 转满一圈视为归位（rotateImage 会取模）
+        CHECK(!WholeImageGuard::hasPixelEdits(state));
+
+        state = WholeImageGuard::EditState();
+        state.flipH = true;
+        CHECK(WholeImageGuard::hasPixelEdits(state));
+        state = WholeImageGuard::EditState();
+        state.flipV = true;
+        CHECK(WholeImageGuard::hasPixelEdits(state));
+        state = WholeImageGuard::EditState();
+        state.negative = true;
+        CHECK(WholeImageGuard::hasPixelEdits(state));
+        state = WholeImageGuard::EditState();
+        state.gamma = 1.6;
+        CHECK(WholeImageGuard::hasPixelEdits(state));
+        state.gamma = 1.0;
+        CHECK(!WholeImageGuard::hasPixelEdits(state));
+        state.effect = 2;
+        CHECK(WholeImageGuard::hasPixelEdits(state));
+
+        // 裁剪 / 调整大小：m_sourceImage 尺寸与接管时记下的整图尺寸不同。
+        state = WholeImageGuard::EditState();
+        state.sourceSize = QSize(16000, 9038);
+        state.wholeSize = QSize(32000, 9038);
+        CHECK(WholeImageGuard::hasPixelEdits(state));
+    }
+
+    // —— #96 实测需求：冷开进度回调单调递增、收尾到 100 ——
+    {
+        QTemporaryDir progressDir;
+        CHECK(progressDir.isValid());
+        TileStore::setRootOverride(progressDir.path() + QStringLiteral("/tiles/progress"));
+        const QString src = makeSplitPng(progressDir.path(), QStringLiteral("progress.png"),
+                                         1200, 1600, 800);
+        CHECK(!src.isEmpty());
+        if (!src.isEmpty()) {
+            QVector<int> percents;
+            QString err;
+            const bool ok = TileBuilder::build(src, nullptr, &err, {}, true, QSize(), {}, 0,
+                [&percents](int p) { percents.append(p); });
+            CHECK(ok);
+            CHECK(err.isEmpty());
+            CHECK(percents.size() >= 2);   // 至少「起点 + 100%」
+            bool monotonic = true;
+            for (int i = 1; i < percents.size(); ++i) {
+                if (percents.at(i) < percents.at(i - 1)) {
+                    monotonic = false;
+                }
+            }
+            CHECK(monotonic);
+            CHECK(percents.first() >= 0);
+            CHECK(percents.first() <= 100);
+            CHECK(percents.last() == 100);
+        }
+        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/v1"));
+    }
+
+    // —— #96：取消即停（取消后不再有任何进度回投） ——
+    {
+        QTemporaryDir cancelDir;
+        CHECK(cancelDir.isValid());
+        TileStore::setRootOverride(cancelDir.path() + QStringLiteral("/tiles/cancel"));
+        const QString src = makeSplitPng(cancelDir.path(), QStringLiteral("cancel.png"),
+                                         1200, 1600, 800);
+        CHECK(!src.isEmpty());
+        if (!src.isEmpty()) {
+            std::atomic<bool> cancel{false};
+            QVector<int> percents;
+            int sizeAtCancel = -1;
+            QString err;
+            const bool ok = TileBuilder::build(src, &cancel, &err, {}, true, QSize(), {}, 0,
+                [&](int p) {
+                    percents.append(p);
+                    // 第一次进度就取消：验证「取消后不再回调」而不是「回调后再判」。
+                    cancel.store(true);
+                    sizeAtCancel = percents.size();
+                });
+            CHECK(!ok);
+            CHECK(err == QLatin1String("cancelled"));
+            CHECK(sizeAtCancel >= 1);
+            CHECK(percents.size() == sizeAtCancel);   // 取消之后没有新增进度
+        }
+        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/v1"));
+    }
+
     TileStore::setRootOverride(QString());
 
-    // 探针模式（不进 ctest 常规路径）：SOLEVIEW_TILEBUILD_PROBE=<png> 时对真实大图
+    // —— P1-1：写盘失败绝不能被伪装成「用户取消」 ——
+    // 旧实现把内层 Sink 的 m_innerFailed 折进 isCancelled()，导致写盘失败时 build()
+    // 返回 "cancelled"：MainWindow 静默不回落、删掉缓存目录，还把 m_tilePreviewPath
+    // 永久锁在像素动作上（旋转/导出再也点不动）。这里钉死「返回真实写盘错误」。
+    {
+        SinkWriteErrorReset reset;
+        QTemporaryDir wfDir;
+        CHECK(wfDir.isValid());
+        TileStore::setRootOverride(wfDir.path() + QStringLiteral("/tiles/wf"));
+        const QString src = makeSourcePng(wfDir.path(), QStringLiteral("wf.png"));
+        CHECK(!src.isEmpty());
+        if (!src.isEmpty()) {
+            const TileStore::Key key = keyFor(src);
+            TileBuilder::setTestSinkWriteError(QStringLiteral("simulated-write-failure"));
+            QString err;
+            const bool ok = TileBuilder::build(src, nullptr, &err);
+            TileBuilder::setTestSinkWriteError(QString());
+            CHECK(!ok);
+            CHECK(err != QLatin1String("cancelled"));   // 关键：不能伪装成取消
+            CHECK(err.contains(QStringLiteral("simulated-write-failure")));
+            // 失败必须留下干净现场：无半成品、锁已释放。
+            TileStore::Manifest notBuilt;
+            CHECK(!TileStore::load(key, &notBuilt) || !notBuilt.complete);
+            CHECK(!QDir(TileStore::storeDir(key)).exists());
+            CHECK(QDir().mkpath(TileStore::locksDir()));
+            QLockFile lock(TileStore::locksDir() + QLatin1Char('/')
+                           + QFileInfo(TileStore::storeDir(key)).fileName()
+                           + QStringLiteral(".lock"));
+            CHECK(lock.tryLock());
+            lock.unlock();
+            // 撤掉注入后同一张图可以正常建成（队列/线程没有残留失败态）。
+            QString okErr;
+            CHECK(TileBuilder::build(src, nullptr, &okErr));
+            TileStore::Manifest built;
+            CHECK(TileStore::load(key, &built));
+            CHECK(built.complete);
+        }
+        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/v1"));
+    }
+
+    // —— P1-2：整图直出的分配失败绝不能连累单遍流式建层 ——
+    // 整图只是首帧 1:1 的「锦上添花」；它分不出来时，瓦片 + 2048 全览必须照旧建成。
+    {
+        WholeAllocFailReset reset;
+        QTemporaryDir waDir;
+        CHECK(waDir.isValid());
+        TileStore::setRootOverride(waDir.path() + QStringLiteral("/tiles/wholefail"));
+        const QString src = makeSourcePng(waDir.path(), QStringLiteral("wholefail.png"));
+        CHECK(!src.isEmpty());
+        if (!src.isEmpty()) {
+            RegionProvider::setTestWholeImageAllocFail(true);
+            int wholeCalls = 0;
+            int overviewCalls = 0;
+            QString err;
+            const bool ok = TileBuilder::build(src, nullptr, &err,
+                [&](const QImage &ov) {
+                    ++overviewCalls;
+                    CHECK(!ov.isNull());
+                },
+                true, QSize(),
+                [&](const QImage &,
+                    const std::shared_ptr<TileBuilder::WholeImageReserve> &) {
+                    ++wholeCalls;
+                },
+                8LL * 1024 * 1024);
+            RegionProvider::setTestWholeImageAllocFail(false);
+            CHECK(ok);                          // 单遍流式照旧成功
+            CHECK(err.isEmpty());
+            CHECK(wholeCalls == 0);             // 整图分不出来 → 不回调整图
+            CHECK(overviewCalls == 1);          // 回落到 2048 全览首帧
+            TileStore::Manifest m;
+            CHECK(TileStore::load(keyFor(src), &m));
+            CHECK(m.complete);
+        }
+        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/v1"));
+    }
+
+    // —— P1-3：整图直出的「失败出口」账本必须回到零（underflow 不变、在飞归零） ——
+    // 整图预留成立后解码失败：回调永不发生，令牌由作用域析构兜底释放一次。
+    {
+        DecodeErrorReset decodeReset;
+        QTemporaryDir wfDir;
+        CHECK(wfDir.isValid());
+        TileStore::setRootOverride(wfDir.path() + QStringLiteral("/tiles/wholefail2"));
+        const QString src = makeSourcePng(wfDir.path(), QStringLiteral("wholefail2.png"));
+        CHECK(!src.isEmpty());
+        if (!src.isEmpty()) {
+            MemoryBudgetLedger &ledger = DecodeService::instance().ledger();
+            const qint64 baseInFlight = ledger.inFlightBytes();
+            const qint64 baseUnderflow = ledger.underflowCount();
+            TileBuilder::setTestDecodeError(QStringLiteral("simulated-decode-failure"));
+            int wholeCalls = 0;
+            QString err;
+            const bool ok = TileBuilder::build(src, nullptr, &err, {}, true, QSize(),
+                [&](const QImage &,
+                    const std::shared_ptr<TileBuilder::WholeImageReserve> &) {
+                    ++wholeCalls;
+                },
+                8LL * 1024 * 1024);
+            TileBuilder::setTestDecodeError(QString());
+            CHECK(!ok);
+            CHECK(err.startsWith(QStringLiteral("png-decode-failed")));
+            CHECK(wholeCalls == 0);
+            CHECK(ledger.inFlightBytes() == baseInFlight);
+            CHECK(ledger.underflowCount() == baseUnderflow);
+        }
+        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/v1"));
+    }
+
+    // —— P1-3：4ch RGBA（colorType 6）整图直出：像素与 alpha 必须原样 ——
+    {
+        QTemporaryDir rgbaDir;
+        CHECK(rgbaDir.isValid());
+        TileStore::setRootOverride(rgbaDir.path() + QStringLiteral("/tiles/whoorgba"));
+        const QString src = makeTransparentRgbaPng(rgbaDir.path(),
+                                                   QStringLiteral("whole-rgba.png"),
+                                                   1200, 900, 450, 600);
+        CHECK(!src.isEmpty());
+        if (!src.isEmpty()) {
+            MemoryBudgetLedger &ledger = DecodeService::instance().ledger();
+            const qint64 baseInFlight = ledger.inFlightBytes();
+            const qint64 baseUnderflow = ledger.underflowCount();
+            QImage got;
+            std::shared_ptr<TileBuilder::WholeImageReserve> held;
+            QString err;
+            const bool ok = TileBuilder::build(src, nullptr, &err, {}, true, QSize(),
+                [&](const QImage &w,
+                    const std::shared_ptr<TileBuilder::WholeImageReserve> &reserve) {
+                    got = w;
+                    held = reserve;
+                },
+                8LL * 1024 * 1024);
+            CHECK(ok);
+            CHECK(err.isEmpty());
+            CHECK(!got.isNull());
+            CHECK(got.size() == QSize(1200, 900));
+            // 左下 1/4 全透明：保留 alpha；右上不透明区颜色原样。
+            CHECK(got.pixelColor(10, 800).alpha() == 0);
+            CHECK(got.pixelColor(1000, 100) == QColor(30, 120, 200, 255));
+            if (held) {
+                held->release();
+            }
+            CHECK(ledger.inFlightBytes() == baseInFlight);
+            CHECK(ledger.underflowCount() == baseUnderflow);
+        }
+        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/v1"));
+    }
+
+    TileStore::setRootOverride(QString());
+
     // 跑一遍建层，打印耗时/层数/落盘字节/首块可读性，用于 K2b 实测。
     if (const QByteArray probe = qgetenv("SOLEVIEW_TILEBUILD_PROBE"); !probe.isEmpty()) {
         const QString root = qEnvironmentVariable("SOLEVIEW_TILE_ROOT",

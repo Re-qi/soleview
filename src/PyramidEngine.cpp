@@ -9,6 +9,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QPainter>
+#include <QScopeGuard>
 #include <QThread>
 #include <QtGlobal>
 
@@ -397,6 +398,10 @@ bool PyramidEngine::acquireReadHandle(ReadHandle *out)
     if (m_path.isEmpty()) {
         return false;
     }
+    // 整个借还过程持池锁：多个 Heavy worker 会并发进来，遍历 + inUse 判定 +
+    // push_back 扩容必须是一个原子步骤，否则两个 worker 会拿到同一把 TIFF*。
+    // 开新句柄（QFile + TIFFClientOpen）也放在锁内，保证不会突破 maxReadHandles() 上限。
+    QMutexLocker lock(&m_readPoolMutex);
     // 先借池里已打开且空闲的句柄；没有就在上限内新开一把。
     for (PooledHandle &h : m_readPool) {
         if (!h.inUse && h.tif) {
@@ -437,6 +442,7 @@ void PyramidEngine::releaseReadHandle(const ReadHandle &h)
     if (!h.pooled) {
         return;
     }
+    QMutexLocker lock(&m_readPoolMutex);
     // 归还时把目录缓存写回，保留「上次读到哪一层」的状态供下次复用。
     for (PooledHandle &p : m_readPool) {
         if (p.tif == h.tif) {
@@ -449,6 +455,7 @@ void PyramidEngine::releaseReadHandle(const ReadHandle &h)
 
 void PyramidEngine::closeReadHandles()
 {
+    QMutexLocker lock(&m_readPoolMutex);
     for (PooledHandle &h : m_readPool) {
         if (h.tif) {
             TIFFClose(h.tif);
@@ -646,9 +653,16 @@ void PyramidEngine::pumpTileQueue()
                 // （仍正确，只是那一块串行）。绝不跨线程共用同一把 TIFF*。
                 PyramidEngine::ReadHandle h;
                 QImage image;
-                if (self->acquireReadHandle(&h)) {
+                const bool pooled = self->acquireReadHandle(&h);
+                // readTileWith 分配 raster 缓冲可能抛 std::bad_alloc：漏掉归还会让
+                // 这把句柄永久停在 inUse，池很快被占满并永久退化成串行主句柄路径。
+                const auto returnHandle = qScopeGuard([self, &h, pooled]() {
+                    if (pooled) {
+                        self->releaseReadHandle(h);
+                    }
+                });
+                if (pooled) {
                     image = self->readTileWith(h.tif, &h.dir, req.level, req.tx, req.ty);
-                    self->releaseReadHandle(h);
                 } else {
                     image = self->readTile(req.level, req.tx, req.ty);
                 }

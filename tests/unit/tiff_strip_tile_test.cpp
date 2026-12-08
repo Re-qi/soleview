@@ -29,6 +29,8 @@
 #include <QGuiApplication>
 #include <QImage>
 #include <QImageReader>
+#include <QMutex>
+#include <QSet>
 #include <QTemporaryDir>
 #include <QThread>
 
@@ -37,6 +39,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <thread>
 #include <vector>
 
 extern "C" {
@@ -44,6 +47,66 @@ extern "C" {
 }
 
 static int g_failures = 0;
+
+// #95 测试接缝：把私有的借还接口搬出来空转锤（见 PyramidEngine.h 的 friend 声明）。
+struct PyramidEnginePoolAccess
+{
+    struct Stats
+    {
+        int acquired = 0;
+        int refused = 0;
+        int duplicates = 0;
+    };
+
+    static int cap(const PyramidEngine *e) { return e->maxReadHandles(); }
+
+    static Stats hammer(PyramidEngine *engine, int threads, int rounds)
+    {
+        QMutex heldMutex;
+        QSet<TIFF *> held;
+        std::atomic<int> acquired{0};
+        std::atomic<int> refused{0};
+        std::atomic<int> duplicates{0};
+
+        std::vector<std::thread> workers;
+        workers.reserve(size_t(threads));
+        for (int i = 0; i < threads; ++i) {
+            workers.emplace_back([&]() {
+                for (int r = 0; r < rounds; ++r) {
+                    PyramidEngine::ReadHandle h;
+                    if (!engine->acquireReadHandle(&h)) {
+                        ++refused;
+                        QThread::yieldCurrentThread();
+                        continue;
+                    }
+                    {
+                        QMutexLocker lock(&heldMutex);
+                        if (held.contains(h.tif)) {
+                            ++duplicates;
+                        }
+                        held.insert(h.tif);
+                    }
+                    QThread::yieldCurrentThread();   // 拉长持有窗口，让重复发放必然重叠
+                    {
+                        QMutexLocker lock(&heldMutex);
+                        held.remove(h.tif);
+                    }
+                    engine->releaseReadHandle(h);
+                    ++acquired;
+                }
+            });
+        }
+        for (std::thread &t : workers) {
+            t.join();
+        }
+
+        Stats s;
+        s.acquired = acquired.load();
+        s.refused = refused.load();
+        s.duplicates = duplicates.load();
+        return s;
+    }
+};
 
 #define CHECK(cond) \
     do { \
@@ -1428,6 +1491,106 @@ int main(int argc, char **argv)
             CHECK(tilesMatch(l1c, expL1c));
             CHECK(src2->consecutiveBadBlocks() == 0);
             CHECK(!src2->invalidationRequested());
+        }
+    }
+
+    // ---------- 12. #95：多核并发读块端到端（requestTile → pumpTileQueue → worker）----------
+    {
+        // 16×16 = 256 块、无压缩：全网格请求把池内句柄按 4 路并发借还一整轮，
+        // 断言每块像素与 writeTiledTiff 的确定性图案一致。
+        // 注意：这一节**抓不住** #95 的无锁竞争（借还窗口只有微秒级，夹在真实读块
+        // 之间压不出来，实测无锁版照样 PASS）；竞争本身由第 13 节空转锤负责。
+        // 这里的价值是端到端：并发读块不得错像素、不得丢块。
+        const QString path = writeTiledTiff(tmp.path(), QStringLiteral("poolstress.tif"),
+                                            4096, 4096, 256, 256, 1);
+        CHECK(!path.isEmpty());
+        if (!path.isEmpty()) {
+            auto engine = PyramidEngine::create(path);
+            CHECK(engine != nullptr);
+            if (engine) {
+                const PyramidLevel &lv = engine->info().levels.first();
+                const int across = (lv.width + lv.tileW - 1) / lv.tileW;
+                const int down = (lv.height + lv.tileH - 1) / lv.tileH;
+                CHECK(across == 16 && down == 16);
+                engine->setTileRequestsEnabled(true);
+                int missing = 0;
+                int badPixels = 0;
+                for (int round = 0; round < 3; ++round) {
+                    engine->clearCache();
+                    for (int ty = 0; ty < down; ++ty) {
+                        for (int tx = 0; tx < across; ++tx) {
+                            engine->requestTile(0, tx, ty);
+                        }
+                    }
+                    QElapsedTimer clock;
+                    clock.start();
+                    while (clock.elapsed() < 30000) {
+                        app.processEvents();
+                        bool all = true;
+                        for (int ty = 0; ty < down && all; ++ty) {
+                            for (int tx = 0; tx < across; ++tx) {
+                                if (engine->cachedTile(0, tx, ty).isNull()) {
+                                    all = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (all) {
+                            break;
+                        }
+                        QThread::msleep(1);
+                    }
+                    for (int ty = 0; ty < down; ++ty) {
+                        for (int tx = 0; tx < across; ++tx) {
+                            const QImage tile = engine->cachedTile(0, tx, ty);
+                            if (tile.isNull()) {
+                                ++missing;
+                                continue;
+                            }
+                            // 与 writeTiledTiff 的确定性图案同口径（readTileWith 已抵消
+                            // libtiff raster 的上下颠倒，输出行号即写入行号）。
+                            const QPoint probes[] = { QPoint(0, 0), QPoint(5, 7),
+                                                      QPoint(128, 200), QPoint(255, 255) };
+                            for (const QPoint &p : probes) {
+                                const QColor exp(int((tx * 13 + p.x() * 7) & 0xFF),
+                                                 int((ty * 11 + p.y() * 5) & 0xFF),
+                                                 int((p.x() * 3 + p.y() * 17) & 0xFF));
+                                if (tile.pixelColor(p) != exp) {
+                                    ++badPixels;
+                                }
+                            }
+                        }
+                    }
+                }
+                std::printf("poolstress missing=%d badPixels=%d\n", missing, badPixels);
+                CHECK(missing == 0);
+                CHECK(badPixels == 0);
+            }
+        }
+    }
+
+    // ---------- 13. #95：句柄池空转借还（放大微秒级竞争窗口）----------
+    {
+        // 借还本身只有微秒级窗口，夹在真实读块之间压不出来（上一节跑在无锁版本
+        // 上也照样通过）。这里脱离 requestTile 队列，直接多线程空转借还，并把
+        // 「同一把 TIFF* 是否被两个线程同时持有」变成可断言的不变量。
+        const QString path = writeTiledTiff(tmp.path(), QStringLiteral("poolhammer.tif"),
+                                            1024, 1024, 256, 256, 1);
+        CHECK(!path.isEmpty());
+        if (!path.isEmpty()) {
+            auto engine = PyramidEngine::create(path);
+            CHECK(engine != nullptr);
+            if (engine) {
+                const int cap = PyramidEnginePoolAccess::cap(engine.get());
+                const int threads = qMax(4, cap * 2);   // 故意超额抢，让 acquire 满负荷碰撞
+                const PyramidEnginePoolAccess::Stats s =
+                    PyramidEnginePoolAccess::hammer(engine.get(), threads, 4000);
+
+                std::printf("poolhammer cap=%d threads=%d acquired=%d refused=%d duplicates=%d\n",
+                            cap, threads, s.acquired, s.refused, s.duplicates);
+                CHECK(s.acquired > 0);
+                CHECK(s.duplicates == 0);
+            }
         }
     }
 

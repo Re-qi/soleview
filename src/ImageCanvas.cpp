@@ -1104,6 +1104,7 @@ bool ImageCanvas::syncGpuCanvas()
     const QColor backgroundB = checker ? UiStyle::canvas::checkerB(light) : backgroundA;
     m_rhiCanvas->setGeometry(viewport()->rect());
     if (m_tiledItem) {
+        m_gpuTextureLimitWarned = false;
         // 暴露区域（场景=原图像素）由视口矩形反变换得到；与 QPainter 路径共用
         // TiledImageItem::collectVisibleTiles 这一个真源（选层/请求上限/命中顺序）。
         const QRectF exposedScene = vt.inverted().mapRect(QRectF(viewport()->rect()));
@@ -1131,6 +1132,26 @@ bool ImageCanvas::syncGpuCanvas()
                                    UiStyle::canvas::GridCell, m_interp == InterpBilinear);
     } else {
         const QPixmap pixmap = m_item->pixmap();
+        // #96 补充条款 1：1:1 整图直出（如 32000×9038）单边可能超过显卡纹理上限
+        // （D3D11 为 16384）。此时必须本帧临时软绘，绝不把超限纹理交给 RhiCanvas：
+        // render() 里的 prepareImageTexture 会失败并 emit renderFailed，而 renderFailed
+        // 的处理是「永久销毁 m_rhiCanvas」，切回瓦片源或下一张普通图都回不到 GPU。
+        if (RhiCanvas::exceedsTextureLimit(pixmap.size(), m_rhiCanvas->maxTextureSize())) {
+            if (!m_gpuTextureLimitWarned) {
+                m_gpuTextureLimitWarned = true;
+                const QByteArray detail = QByteArray::number(pixmap.width()) + "x"
+                                          + QByteArray::number(pixmap.height())
+                                          + " limit=" + QByteArray::number(m_rhiCanvas->maxTextureSize());
+                PerfProbe::mark(PerfProbe::currentSeq(), "rhi-texture-limit-soft",
+                                detail.constData());
+            }
+            m_rhiCanvas->clearTiledState();
+            if (!m_rhiCanvas->isHidden()) {
+                m_rhiCanvas->hide();
+            }
+            return false;
+        }
+        m_gpuTextureLimitWarned = false;
         const QRectF destination = vt.mapRect(m_item->sceneBoundingRect());
         const bool indicator = !checker && m_showTransparency && pixmap.hasAlphaChannel();
         m_rhiCanvas->setFrame(pixmap, destination, backgroundA, backgroundB,

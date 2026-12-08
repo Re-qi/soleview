@@ -2084,6 +2084,14 @@
             <source>重新测速</source>
             <translation>重新測速</translation>
         </message>
+        <message>
+            <source>正在解析大图…</source>
+            <translation>正在解析大圖…</translation>
+        </message>
+        <message>
+            <source>已保留当前编辑，瓦片缓存将在下次打开时生效</source>
+            <translation>已保留目前編輯，瓦片快取將於下次開啟時生效</translation>
+        </message>
 </context>
         <context>
         <name>MetadataPanel</name>

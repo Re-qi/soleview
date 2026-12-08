@@ -4,6 +4,7 @@
 #include <QImage>
 #include <QPixmap>
 #include <QRectF>
+#include <QSize>
 #include <QSizeF>
 #include <QRhiWidget>
 #include <QVector>
@@ -51,6 +52,8 @@ public:
                   const QColor &backgroundA, const QColor &backgroundB,
                   const QColor &indicatorA, const QColor &indicatorB,
                   int checkerSize, bool nearest);
+    // 丢掉当前单图源（只放引用，不释放 GPU 纹理，纹理留给下一帧复用）。
+    void clearFrame();
     bool setTiledFrame(quint64 sourceToken, const QPixmap &overview, const QRectF &destination,
                        const QSizeF &viewportSize, const QVector<RhiTileQuad> &tiles,
                        const QColor &backgroundA, const QColor &backgroundB,
@@ -131,6 +134,16 @@ public:
     explicit RhiCanvas(QWidget *parent);
     ~RhiCanvas() override;
 
+    // #96 补充条款 1：显卡单边纹理尺寸上限。QRhi 尚未初始化时按 D3D11 的保守
+    // 保底值 16384（真实上限只会更大），初始化后取 QRhi::TextureSizeMax 的实际值。
+    static constexpr int kFallbackTextureSizeMax = 16384;
+    int maxTextureSize() const;
+    // 纯函数（单测用）：任一单边超过 limit 即视为超限（limit<=0 视为未知，不超限）。
+    static bool exceedsTextureLimit(const QSize &size, int limit);
+    // 最近一次 setFrame 是否因超限被临时抑制：这是「本帧软绘」，不是失败，
+    // 绝不发 renderFailed，也不销毁本画布。
+    bool frameSuppressedByTextureLimit() const { return m_frameSuppressed; }
+
     void setFrame(const QPixmap &pixmap, const QRectF &destination,
                   const QColor &backgroundA, const QColor &backgroundB,
                   const QColor &indicatorA, const QColor &indicatorB,
@@ -157,6 +170,7 @@ private:
     RhiTileRenderer m_renderer;
     QRhi *m_rhi = nullptr;
     bool m_frameReady = false;
+    bool m_frameSuppressed = false;
     QString m_failureReason;
     quint64 m_perfTiledToken = 0;
 };

@@ -142,6 +142,9 @@ public:
     // SOLEVIEW_TILE_STORE=0 仍可整条关闭瓦片路径。
     bool tileRetireLegacy() const;
     int cacheSizeMb() const;           // 原图缓存上限 MB（默认 300，clamp 64..4096）
+    // #96：性能预算档位。持久键 config/imageproc/perf_budget，默认 -1 = 自动
+    // （按本机物理内存落档）；0/1/2/3 = 低/中/高/无限制。
+    int perfBudgetTier() const;
     bool alignTopWhenLarge() const;    // 图片大于窗口时显示图片顶部（默认开）
     // 图片旋转保存方式（#6，键 config/rotate_save_mode）：
     //   0 = 仅预览（默认，新装与未开过自动保存的旧版）；

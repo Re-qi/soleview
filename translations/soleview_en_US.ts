@@ -2084,6 +2084,14 @@
             <source>重新测速</source>
             <translation>Re-measure</translation>
         </message>
+        <message>
+            <source>正在解析大图…</source>
+            <translation>Decoding large image…</translation>
+        </message>
+        <message>
+            <source>已保留当前编辑，瓦片缓存将在下次打开时生效</source>
+            <translation>Kept your current edits; the tile cache will apply next time.</translation>
+        </message>
 </context>
         <context>
         <name>MetadataPanel</name>

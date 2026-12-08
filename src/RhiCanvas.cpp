@@ -257,6 +257,12 @@ bool RhiTileRenderer::setFrame(const QPixmap &pixmap, const QRectF &destination,
     return true;
 }
 
+void RhiTileRenderer::clearFrame()
+{
+    m_source = QPixmap();
+    m_uploadedKey = 0;
+}
+
 bool RhiTileRenderer::setTiledFrame(quint64 sourceToken, const QPixmap &overview,
                                     const QRectF &destination, const QSizeF &viewportSize,
                                     const QVector<RhiTileQuad> &tiles,
@@ -518,11 +524,43 @@ RhiCanvas::~RhiCanvas()
     releaseResources();
 }
 
+int RhiCanvas::maxTextureSize() const
+{
+    if (m_rhi) {
+        const int limit = m_rhi->resourceLimit(QRhi::TextureSizeMax);
+        if (limit > 0) {
+            return limit;
+        }
+    }
+    // 未初始化（首帧前）按 D3D11 的保守保底值处理：宁可让超大图先软绘一帧，
+    // 也不要把「未知」当成「无上限」交给 prepareImageTexture 去撞 renderFailed。
+    return kFallbackTextureSizeMax;
+}
+
+bool RhiCanvas::exceedsTextureLimit(const QSize &size, int limit)
+{
+    if (size.isEmpty() || limit <= 0) {
+        return false;
+    }
+    return size.width() > limit || size.height() > limit;
+}
+
 void RhiCanvas::setFrame(const QPixmap &pixmap, const QRectF &destination,
                          const QColor &backgroundA, const QColor &backgroundB,
                          const QColor &indicatorA, const QColor &indicatorB,
                          int checkerSize, bool nearest)
 {
+    m_frameSuppressed = false;
+    // #96 补充条款 1：整单边超显卡纹理上限时本帧临时软绘。
+    // 关键：绝不走到 render() 的 prepareImageTexture 失败分支——那会 emit
+    // renderFailed，ImageCanvas 收到后永久销毁本画布，切回瓦片源或下一张普通图
+    // 都回不到 GPU 加速。
+    if (!pixmap.isNull() && exceedsTextureLimit(pixmap.size(), maxTextureSize())) {
+        m_frameSuppressed = true;
+        m_renderer.clearFrame();
+        hide();
+        return;
+    }
     if (!m_renderer.setFrame(pixmap, destination, QSizeF(width(), height()),
                              backgroundA, backgroundB, indicatorA, indicatorB,
                              checkerSize, nearest)) {
@@ -537,6 +575,7 @@ void RhiCanvas::setTiledFrame(quint64 sourceToken, const QPixmap &overview,
                               const QColor &indicatorA, const QColor &indicatorB,
                               int checkerSize, bool nearest)
 {
+    m_frameSuppressed = false;
     if (!m_renderer.setTiledFrame(sourceToken, overview, destination, QSizeF(width(), height()),
                                   tiles, backgroundA, backgroundB, indicatorA, indicatorB,
                                   checkerSize, nearest)) {
@@ -601,5 +640,6 @@ void RhiCanvas::releaseResources()
     m_renderer.releaseResources();
     m_rhi = nullptr;
     m_frameReady = false;
+    m_frameSuppressed = false;
     m_perfTiledToken = 0;
 }
