@@ -77,6 +77,26 @@ void MemoryBudgetLedger::setThreadTaskTag(quint64 tag)
     t_decodeTaskTag = tag;
 }
 
+qint64 MemoryBudgetLedger::availPhysBytes()
+{
+    // 验收探针与 configure() 同口径：SOLEVIEW_PHYS_MB 强制按指定值，
+    // 这样「整图直出是否被可用内存兜底拦住」在单台机器上也能复现。
+    if (const char *p = std::getenv("SOLEVIEW_PHYS_MB")) {
+        const long long mb = std::strtoll(p, nullptr, 10);
+        if (mb > 0) {
+            return qint64(mb) * kMiB;
+        }
+    }
+#ifdef _WIN32
+    MEMORYSTATUSEX st;
+    st.dwLength = sizeof(st);
+    if (GlobalMemoryStatusEx(&st)) {
+        return qint64(st.ullAvailPhys);
+    }
+#endif
+    return 0;
+}
+
 MemoryBudgetLedger::Limits MemoryBudgetLedger::limitsFor(qint64 totalPhysBytes)
 {
     Limits l;

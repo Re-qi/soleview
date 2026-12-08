@@ -284,6 +284,9 @@ private:
     bool syncGpuCanvas();
     RhiCanvas *m_rhiCanvas = nullptr;
     bool m_gpuAnimationFrame = false;
+    // #96 补充条款 1：单边超显卡纹理上限的 1:1 整图只软绘，不打 renderFailed。
+    // 该标志只用于「每张图只记一条探针」，不参与渲染决策。
+    bool m_gpuTextureLimitWarned = false;
 #endif
     // 把场景点重新对回指定的视口点（用于边距/缩放变化后还原缩放锚点）
     void keepScenePointAt(const QPointF &scenePt, const QPoint &viewportPt);

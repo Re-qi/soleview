@@ -10,6 +10,7 @@
 #include "LanguageRuntime.h"
 #include "PanoExtension.h"
 #include "LivePhotoExtension.h"
+#include "PerfBudget.h"
 #include "TileStore.h"
 
 #include "sole_config_keys.h"
@@ -4514,6 +4515,32 @@ void SettingsDialog::buildImageProcPage(QWidget *page)
                   { "2", tr("自动保存") } });
 
     sec = beginSection(page, tr("缓存与载入"));
+    // #96：四档性能预算。首次默认「自动」——按本机物理内存落档（<7 / 7~28 / ≥28 GiB）。
+    // 切档会同步刷新下方「缓存大小」的建议上限；用户之后手改数值框则以手改值为准。
+    {
+        const qint64 phys = DecodeService::instance().ledger().totalPhysBytes();
+        const double gib = double(phys) / (1024.0 * 1024.0 * 1024.0);
+        const PerfBudget::Tier autoTier = PerfBudget::autoTierFor(phys);
+        const auto tierName = [](PerfBudget::Tier t) {
+            switch (t) {
+            case PerfBudget::Tier::Low:       return tr("低档");
+            case PerfBudget::Tier::Medium:    return tr("中档");
+            case PerfBudget::Tier::High:      return tr("高档");
+            case PerfBudget::Tier::Unlimited: return tr("无限制");
+            }
+            return tr("中档");
+        };
+        m_perfBudget = addComboRow(sec, tr("性能预算"),
+            tr("本机物理内存 %1 GiB，自动档推荐「%2」。决定缓存上限建议值，以及大图冷开"
+               "是否整图 1:1 直出（超限一律回落单遍流式，不会报错拒开）")
+                .arg(gib, 0, 'f', 1).arg(tierName(autoTier)),
+            "imageproc/perf_budget", QStringLiteral("-1"),
+            { { QStringLiteral("-1"), tr("自动（推荐）") },
+              { QStringLiteral("0"), tr("低档") },
+              { QStringLiteral("1"), tr("中档") },
+              { QStringLiteral("2"), tr("高档") },
+              { QStringLiteral("3"), tr("无限制") } });
+    }
     // 批次04 #21：缓存下一张改为即时项——打开即当场预读前后相邻图，关闭即停止发新预读。
     auto *cacheNext = addSwitchRow(sec, tr("缓存下一张图片"), QString(),
                                    "imageproc/cache_image", false, true);
@@ -8621,6 +8648,22 @@ void SettingsDialog::connectPageWidgets(QWidget *page)
             applyCacheSizeLive(v);
         });
     }
+    if (owns(m_perfBudget)) {
+        // #96：切档只更新「建议上限」——数值框被 setValue 触发 valueChanged 后
+        // 仍走 applyCacheSizeLive，与手改同一条下发路径。之后用户再手改则覆盖本建议。
+        // m_loading 守卫：回填（开窗 / 导入 / 重置）期间切档信号不能改数值框，
+        // 否则「重启后手改值被建议值覆盖」——手改值必须活过任何非用户操作。
+        connect(m_perfBudget, &QComboBox::currentIndexChanged, this, [this]() {
+            if (m_loading || !m_cacheSize) {
+                return;
+            }
+            const int stored = m_perfBudget->currentData().toInt();
+            const PerfBudget::Tier tier = stored < 0
+                ? PerfBudget::autoTierFor(DecodeService::instance().ledger().totalPhysBytes())
+                : PerfBudget::Tier(qBound(0, stored, int(PerfBudget::Tier::Unlimited)));
+            m_cacheSize->setValue(PerfBudget::profileFor(tier).suggestedCacheMb);
+        });
+    }
     if (owns(m_maxBookmarks)) {
         connect(m_maxBookmarks, &QComboBox::currentIndexChanged, this, [this]() {
             applyInstantValue(QStringLiteral("bookmark/max_bookmarks"),
@@ -9423,6 +9466,9 @@ void SettingsDialog::captureImageProcLiveBaseline()
     m_imageProcLiveBaseline.insert(QStringLiteral("imageproc/cache_size_mb"), cfg.cacheSizeMb());
     m_imageProcLiveBaseline.insert(QStringLiteral("imageproc/align_top_when_large"),
                                    cfg.alignTopWhenLarge());
+    // #96：性能预算档位也是即时项（切档立即写盘）。不进基线的话，「切档 → 取消」
+    // 会留下「档位保留、缓存值回滚」的半状态——档位建议值和数值框必须同进同退。
+    m_imageProcLiveBaseline.insert(QStringLiteral("imageproc/perf_budget"), cfg.perfBudgetTier());
     m_cacheSizeApplied = cfg.cacheSizeMb();
 }
 
@@ -9441,6 +9487,8 @@ void SettingsDialog::rollbackImageProcLiveBaseline()
             return cfg.cacheSizeMb();
         if (key == QLatin1String("imageproc/align_top_when_large"))
             return cfg.alignTopWhenLarge();
+        if (key == QLatin1String("imageproc/perf_budget"))
+            return cfg.perfBudgetTier();
         return QVariant();
     };
     QList<QPair<QString, QVariant>> revert;
@@ -9461,6 +9509,18 @@ void SettingsDialog::rollbackImageProcLiveBaseline()
             if (m_cacheSize) {
                 const QSignalBlocker b(m_cacheSize);
                 m_cacheSize->setValue(base.toInt());
+            }
+            continue;
+        }
+        if (key == QLatin1String("imageproc/perf_budget")) {
+            // 档位回滚必须挡掉 currentIndexChanged：否则联动会把数值框再改成建议值，
+            // 把刚回滚的缓存大小覆盖掉，半状态依旧。
+            if (m_perfBudget) {
+                const int idx = m_perfBudget->findData(base.toString());
+                if (idx >= 0) {
+                    const QSignalBlocker b(m_perfBudget);
+                    m_perfBudget->setCurrentIndex(idx);
+                }
             }
             continue;
         }
@@ -11266,6 +11326,124 @@ void SettingsDialog::probeImgProcDump(const QString &tag)
         ts << "note[" << (n && n->isVisible() ? "shown" : "hidden") << "]=\""
            << (n ? n->text() : QString()) << "\"\n";
     ts << "dialogVisible=" << (isVisible() ? 1 : 0) << "\n";
+}
+
+// #96：四档「性能预算」+ 缓存大小联动的自动化取证探针。
+// 每步一行，字段口径：
+//   step=<原样 step>  tier=<下拉当前 data>  cache=<数值框当前值>
+//   ini_tier / ini_cache = QSettings 原始值（present=0 表示从未落盘）
+//   cfg_tier / cfg_cache = Config getter（cfg_tier=-1 即「自动」）
+//   ledger_main_mb / ledger_inflight_mb = 账本当前档位（按本机物理内存自动选档）
+//   runtime_cache = 主窗口运行态真实值（ImageCache 淘汰水位）
+void SettingsDialog::probePerfBudget(const QString &spec)
+{
+    // 下发失败会弹模态 warning：挂一个自动点掉它的定时器，否则后续 dump 出不来。
+    // 「取消关闭」若撞上「保存更改？」确认框（意外出现草稿），点「不保存」继续，
+    // 否则 box.exec() 会把整个用例挂到超时。
+    auto *autoOk = new QTimer(this);
+    autoOk->setInterval(120);
+    connect(autoOk, &QTimer::timeout, this, []() {
+        if (auto *mb = qobject_cast<QMessageBox *>(QApplication::activeModalWidget())) {
+            if (auto *ok = mb->button(QMessageBox::Ok)) {
+                ok->click();
+                return;
+            }
+            const auto buttons = mb->buttons();
+            for (QAbstractButton *b : buttons) {
+                if (mb->buttonRole(b) == QMessageBox::DestructiveRole) {
+                    b->click();
+                    return;
+                }
+            }
+        }
+    });
+    autoOk->start();
+    // 关窗（取消）后还要 dump 回滚结果：对象留到进程退出。
+    setAttribute(Qt::WA_DeleteOnClose, false);
+
+    QTimer::singleShot(400, this, [this, spec]() {
+        ensureAllPagesBuilt();
+        int pageIdx = -1;
+        for (int i = 0; i < m_pageTitles.size(); ++i) {
+            if (m_pageTitles.at(i).contains(tr("图像处理"))) {
+                pageIdx = i;
+                break;
+            }
+        }
+        if (pageIdx >= 0)
+            selectPage(pageIdx);
+        QTimer::singleShot(500, this, [this, spec]() {
+            QString outPath = qEnvironmentVariable("SOLEVIEW_PROBE_OUT");
+            if (outPath.isEmpty())
+                outPath = qEnvironmentVariable("QUIKVIEW_PROBE_OUT",
+                                               QStringLiteral("Temp/perfbudget-probe.txt"));
+            QFile::remove(outPath);
+            const auto dump = [this, outPath](const QString &step) {
+                MainWindow *host = qobject_cast<MainWindow *>(parentWidget());
+                const QSettings &s = Config::instance().settings();
+                const MemoryBudgetLedger::Limits lim =
+                    DecodeService::instance().ledger().limits();
+                QFile f(outPath);
+                if (!f.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text))
+                    return;
+                QTextStream ts(&f);
+                const QString tierKey = QStringLiteral("config/imageproc/perf_budget");
+                const QString cacheKey = QStringLiteral("config/imageproc/cache_size_mb");
+                ts << "step=" << step
+                   << " tier=" << (m_perfBudget ? m_perfBudget->currentData().toString()
+                                                : QStringLiteral("(unbuilt)"))
+                   << " cache=" << (m_cacheSize ? QString::number(m_cacheSize->value())
+                                                : QStringLiteral("(unbuilt)"))
+                   << " ini_tier=\"" << s.value(tierKey).toString() << "\""
+                   << " ini_tier_present=" << (s.contains(tierKey) ? 1 : 0)
+                   << " ini_cache=\"" << s.value(cacheKey).toString() << "\""
+                   << " ini_cache_present=" << (s.contains(cacheKey) ? 1 : 0)
+                   << " cfg_tier=" << Config::instance().perfBudgetTier()
+                   << " cfg_cache=" << Config::instance().cacheSizeMb()
+                   << " ledger_main_mb=" << (lim.mainCacheBytes / (1024 * 1024))
+                   << " ledger_inflight_mb=" << (lim.inFlightBytes / (1024 * 1024));
+                if (host)
+                    ts << " runtime_cache="
+                       << host->liveSettingValue(QStringLiteral("imageproc/cache_size_mb"))
+                              .toString()
+                       << " runtime_tier="
+                       << host->liveSettingValue(QStringLiteral("imageproc/perf_budget"))
+                              .toString();
+                ts << "\n";
+            };
+            dump(QStringLiteral("initial"));
+            for (const QString &raw : spec.split(u'+', Qt::SkipEmptyParts)) {
+                const QString item = raw.trimmed();
+                const int eq = item.indexOf(u'=');
+                const QString op = eq < 0 ? item : item.left(eq).trimmed();
+                const QString arg = eq < 0 ? QString() : item.mid(eq + 1).trimmed();
+                if (op == QLatin1String("tier") && m_perfBudget) {
+                    const int idx = m_perfBudget->findData(arg);
+                    if (idx >= 0)
+                        m_perfBudget->setCurrentIndex(idx);   // 真实链路：currentIndexChanged
+                } else if (op == QLatin1String("cache") && m_cacheSize) {
+                    bool ok = false;
+                    const int mb = arg.toInt(&ok);
+                    if (ok)
+                        m_cacheSize->setValue(mb);   // 真实链路：valueChanged → applyCacheSizeLive
+                } else if (op == QLatin1String("save")) {
+                    // 走「保存设置」真实链路（accept）。必须放在最后一步：accept 会关窗并
+                    // 因 WA_DeleteOnClose 销毁本对象，之后不能再 dump。
+                    if (m_btnOk)
+                        m_btnOk->click();
+                    return;
+                } else if (op == QLatin1String("close")) {
+                    // 走「取消」真实链路（reject）：挡位与缓存大小必须一起回到进入设置时
+                    // 的基线，不能留「档位保留、缓存回滚」的半状态。切档/改缓存都是
+                    // 即时项，无待保存草稿时 reject 不弹确认框；关窗后仍然 dump。
+                    reject();
+                    dump(QStringLiteral("after-close"));
+                    return;
+                }
+                dump(item);
+            }
+        });
+    });
 }
 
 void SettingsDialog::probeImgProcApply(const QString &spec)

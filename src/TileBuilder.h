@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <functional>
+#include <memory>
 
 namespace TileBuilder {
 
@@ -33,9 +34,56 @@ using OverviewHandler = std::function<void(const QImage &)>;
 // previewSize：调用时视口尺寸（可选）。条带 TIFF 冷 miss 的首帧预览按它限制长边，
 // 空则按默认 1024；只影响早帧预览，不影响随后同一遍全量建层与缓存格式。
 
+// #96 轨道一：整图直出回传 seam。与 OverviewHandler 同样的线程契约——在 worker
+// 线程被调用，只允许用 QImage 做 queued 回投，禁止触碰 QWidget。默认空，零开销。
+//
+// 第二个入参是这块整图的「在飞预留令牌」：build() 在把整图交出去之后**不能**就地
+// 释放额度（内存此时只被 queued lambda 持有，账本上还没有任何一笔接管的账），
+// 必须由接管方在完成接管（显示/缓存入账）之后显式 release()，或者由最后一个持有者
+// 析构时兜底释放。release() 用原子交换保证恰好一次，切图取消 / 解码失败 / 窗口关闭
+// 等所有出口都不会重复释放（underflowCount() 恒 0）。
+class WholeImageReserve
+{
+public:
+    explicit WholeImageReserve(qint64 bytes) : m_bytes(bytes > 0 ? bytes : 0) {}
+    WholeImageReserve(const WholeImageReserve &) = delete;
+    WholeImageReserve &operator=(const WholeImageReserve &) = delete;
+
+    // 显式交接：接管方入账完成后调用。幂等，重复调用只生效一次。
+    void release();
+
+    // 仅供 build() 内部使用：令牌先于预留构造（bytes=0），预留成功后再把额度记上去。
+    // 这样「预留成功 → 令牌持额度」之间没有任何可能抛异常的分配，额度不会漏还。
+    void adopt(qint64 bytes)
+    {
+        if (bytes > 0) {
+            m_bytes.store(bytes, std::memory_order_release);
+        }
+    }
+
+    qint64 bytes() const { return m_bytes.load(std::memory_order_acquire); }
+
+private:
+    std::atomic<qint64> m_bytes;
+};
+
+// 令牌只能经由本工厂创建：shared_ptr 的删除器负责「最后一个持有者析构时释放一次」，
+// 这样 build() 返回、queued lambda 尚未执行时额度仍然在账，交接链上不会出现无账窗口。
+std::shared_ptr<WholeImageReserve> makeWholeImageReserve(qint64 bytes);
+
+using WholeImageHandler = std::function<void(const QImage &,
+                                             const std::shared_ptr<WholeImageReserve> &)>;
+
+// #96 实测需求：冷开进度回传（0..100）。与上面两个 seam 同样的线程契约——在
+// worker/Heavy 车道被调用，只允许把整数用 queued 回投，禁止触碰 QWidget。
+// 内部已做节流（默认 ≥50 ms 且只增不减），调用方不需要再防抖。
+using ProgressHandler = std::function<void(int percent)>;
+
 bool build(const QString &path, const std::atomic<bool> *cancel = nullptr,
            QString *err = nullptr, OverviewHandler onOverview = {},
-           bool useIcc = true, const QSize &previewSize = QSize());
+           bool useIcc = true, const QSize &previewSize = QSize(),
+           WholeImageHandler onWholeImage = {}, qint64 wholeImageBudgetBytes = 0,
+           ProgressHandler onProgress = {});
 
 // 纯函数：按源尺寸算层数（最小边缩到 ~350px 即停，至少 1 层）。
 int levelCountFor(const QSize &source);
@@ -59,9 +107,13 @@ qint64 perImageCapBytes(qint64 sourceBytes, const QSize &sourceSize);
 // 仅供测试：把单图上限强制压到指定值（0 = 恢复按源文件计算）。不进 UI/配置。
 void setTestPerImageCapBytes(qint64 capBytes);
 
-// 仅供测试：让首遍 overview 解码确定性失败（空串恢复默认）。用于验证
-// 「首遍非取消失败的 RGBA 必须安全回落整图，绝不按未验通道落盘」。不进 UI/配置。
-void setTestFirstPassError(const QString &error);
+// 仅供测试：让 PNG 解码确定性失败（空串恢复默认）。用于验证「解码失败必须安全
+// 回落整图，绝不留下半成品目录，且跨进程锁已释放」。不进 UI/配置。
+void setTestDecodeError(const QString &error);
+
+// 仅供测试：让瓦片写盘确定性失败（空串恢复默认）。用于钉死「写盘失败绝不能被
+// 伪装成用户取消」这条回归：build() 必须回报真实写盘错误，上层才会回落整图。
+void setTestSinkWriteError(const QString &error);
 
 // 超限截断：按数值顺序从末尾丢 L0 行目录，更新 manifest 的 l0Complete / rowsDoneL0 / bytes。
 // build() 内部调用；单测用合成目录直接覆盖 >100 行的字典序陷阱。

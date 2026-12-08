@@ -37,6 +37,7 @@ class PyramidEngine;
 class ITileSource;
 namespace TileRowPump { struct SourceInfo; }
 namespace TileStore { struct Key; struct Manifest; }
+namespace TileBuilder { class WholeImageReserve; }
 class DirectoryLoader;
 class UncDirectoryWatcher;
 class SettingsDialog;
@@ -68,6 +69,7 @@ class Toast;
 class ZoomBadge;
 class StatusOverlay;
 class EmptyState;
+class ProgressPill;
 }
 
 // 主窗口：对照 Honeyview 5.53 的可观察布局（尺寸/间距参数）。
@@ -321,6 +323,13 @@ private:
     void showLoadStatus(const QString &text, bool error);
     void hideLoadStatus();
     void positionLoadStatus();
+    // —— #96 冷开进度条 ——
+    // 只有「真在解析大图」的冷开才有进度（热开命中 / 普通图解码不显示）；
+    // 250 ms 延迟出现、完成/失败/取消/切图立刻清零隐藏。
+    void beginColdOpenProgress(const QString &path);
+    void updateColdOpenProgress(int percent);
+    void endColdOpenProgress();
+    void positionColdOpenProgress();
 
 private:
     // 动作系统：所有 QAction 只创建一次，右键菜单 / 工具栏下拉菜单共用
@@ -425,6 +434,13 @@ private:
     bool previewPixelsPending() const;
     bool guardPreviewPixels(const QString &action);
     void clearTilePreviewState();
+    // #96 轨道一：整图直出的额度交接。releaseWholeImageReserve() 还额度（幂等，
+    // 令牌删除器保证恰好一次）；discardResidualWholeImage() 在建层失败时把仍在屏上
+    // 的 1:1 整图显式降采样丢弃，否则「保留降采样视图」是假的、整图还会无账驻留。
+    // dropResidualWholeImagePixels() 只换像素、不碰账本（供切图出口与上面的丢弃共用）。
+    void releaseWholeImageReserve();
+    void discardResidualWholeImage(const QString &path);
+    void dropResidualWholeImagePixels(const QString &path, const QSize &wholeSize);
     // 「顶端菜单隐藏时显示文件名 (Shift+TAB)」：画布顶部居中浮层，3s 后淡出。
     void showNameOverlay();
     // 批次03 #10：设置页把开关刚打开时运行态要先于写盘生效（此路径不再回读
@@ -881,6 +897,12 @@ private:
     // 都不是全分辨率；此路径非空时像素动作必须走 guardPreviewPixels()。
     QString m_tilePreviewPath;
     QSize m_previewSourceSize;   // 早帧显示态的真实源尺寸（状态栏/缩放标尺用）
+    // #96 轨道一：整图直出期间的在飞预留令牌。整图从解码预留 → 上屏 → 被瓦片源
+    // 替换（或失败丢弃）全程必须在账，绝不能出现「已还额度但整图仍驻留」的无账窗口。
+    // 令牌由 shared_ptr 删除器兜底释放，窗口关闭 / 切图时同样恰好一次。
+    std::shared_ptr<TileBuilder::WholeImageReserve> m_wholeImageReserve;
+    QString m_wholeImageReservePath;
+    QSize m_wholeImageSize;   // 接管时那张整图的原始尺寸（裁剪/调整大小判定用）
     bool m_zoomActualPending = false;   // 瓦片预览期间点了100%，装源后兑现一次
     QSize m_lastPreviewSize;   // 最近一次 loadAsync 的视口目标尺寸（升清时复用）
     QElapsedTimer m_seqNavClock;   // 关闭 S1.5 时的连续翻页节奏统计（高频连按转抢占）
@@ -902,6 +924,11 @@ private:
     QTimer *m_tilePruneTimer = nullptr;
     QTimer *m_tilePeriodicPruneTimer = nullptr;
     QLabel *m_loadStatus = nullptr;      // 浮动状态标签（页码旁 / 空状态共用文案）
+    // #96 冷开进度：真实百分比（解码行数）+ 250 ms 延迟出现，避免小图闪一下。
+    Chrome::ProgressPill *m_coldProgress = nullptr;
+    QTimer *m_coldProgressDelay = nullptr;
+    int m_coldProgressPercent = 0;
+    QString m_coldProgressPath;
     QImage m_sourceImage;      // 文件原始像素，不做任何旋转/翻转/效果（「不旋转」的基准）
     QImage m_currentImage;
     class HdrPanel *m_hdrPanel = nullptr;

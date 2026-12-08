@@ -13,6 +13,8 @@
 #include <QSize>
 #include <QString>
 
+#include <functional>
+
 namespace RegionProvider {
 
 // 该文件是否有廉价降采样路径。当前只有 PNG（libpng 逐行读）。
@@ -39,11 +41,19 @@ public:
     // bandChannels() 字节：3=RGB888，4=RGBA8888（R,G,B,A 内存序）。
     virtual void onBandReady(int level, int bandRows, const uchar *argb, int width) = 0;
     // 每交完一带查一次；true 表示立即停止解码并清理。
+    // 只反映「用户取消 / 调用方主动中止」，绝不能把下游写盘失败折进来——
+    // 否则上层会把写盘失败当成取消静默不回落。
     virtual bool isCancelled() const = 0;
+    // 下游（建层/落盘）已经失败：解码侧应当尽早停手，但原因要单独回报。
+    virtual bool failed() const { return false; }
     // 建层需要 4ch alpha 行带（源图首遍实测出现过 alpha<255）。默认 false：
     // 不透明图仍走 3ch，零额外拷贝。
     virtual bool wantsAlpha() const { return false; }
 };
+
+// 仅供测试：让整图直出的那一次分配确定性失败（验证「整图分配失败绝不能连累
+// 单遍流式建层」）。默认 false，生产零影响。
+void setTestWholeImageAllocFail(bool fail);
 
 // 按 maxSize 约束读出一张全览。失败返回空图，调用方静默回退全量解码。
 // 峰值内存：一条扫描线 + 目标图。不读整图，不分配整图。
@@ -51,9 +61,16 @@ public:
 // （只多一块 width×256×channels 的缓冲），用于流式建瓦片；全览输出行为不变。
 // 取消返回空图且 errOut="cancelled"。
 // hasAlphaOut 非空时回报源 PNG 是否真的出现过 alpha<255（RGBA 头不等于有透明像素）。
+// wholeOut 非空时（#96 轨道一），同一遍 inflate 里额外把每个源行按原始分辨率写进
+// 这张整图，调用方负责按 PerfBudget 判定是否有资格要它；解不完时 wholeOut 保持空图。
+// 整图是可选增强：分配失败只让 wholeOut 保持空图，单遍流式（瓦片 + 全览）照旧完成。
+//
+// onProgress（#96 冷开进度条）：解到一定行数时回调 0..100（按源行计，单调不减）。
+// 回调在解码线程执行，只允许做 queued 回投；为空时零开销。
 QImage readOverview(const QString &path, const QSize &maxSize,
                     QString *errOut = nullptr, TileSink *sink = nullptr,
-                    bool *hasAlphaOut = nullptr);
+                    bool *hasAlphaOut = nullptr, QImage *wholeOut = nullptr,
+                    std::function<void(int)> onProgress = {});
 
 // —— #25 阶段二（第一刀 PNG）专用 ——
 

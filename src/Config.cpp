@@ -815,6 +815,14 @@ int Config::cacheSizeMb() const
     return qBound(64, m_settings.value(QStringLiteral("config/imageproc/cache_size_mb"), 300).toInt(), 4096);
 }
 
+int Config::perfBudgetTier() const
+{
+    // #96：-1 = 自动；0..3 = 低/中/高/无限制。越界值按自动处理，不夹到某个档位上，
+    // 免得手改配置写错一个数字就把用户锁在最激进或最保守的档。
+    const int v = m_settings.value(QStringLiteral("config/imageproc/perf_budget"), -1).toInt();
+    return (v < 0 || v > 3) ? -1 : v;
+}
+
 // 滚轮支持档（翻页批次 2）：无操作 / 放大 / 缩小 / 翻下一张 / 翻上一张。
 // 翻页走与点击动作同一个派发器（MainWindow::onMouseAction），连滚即连翻。
 static bool wheelActionSupported(const QString &v)

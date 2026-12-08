@@ -11,6 +11,9 @@
 
 namespace {
 
+// 仅供测试：让整图直出的那一次分配确定性失败。
+bool g_testWholeImageAllocFail = false;
+
 // 阈值：长边 8000 或总像素 5000 万以上才值得走全览。
 // 8192×8192（6700 万）刚好进；6000×4000（2400 万）不进，照旧全量解。
 constexpr int kOverviewMinDim = 8000;
@@ -44,7 +47,8 @@ QSize clampTarget(const QSize &src, const QSize &maxSize)
 
 QImage readPngOverview(const QString &path, const QSize &maxSize,
                        QString *errOut, RegionProvider::TileSink *sink,
-                       bool *hasAlphaOut)
+                       bool *hasAlphaOut, QImage *wholeOut,
+                       std::function<void(int)> onProgress = {})
 {
     if (hasAlphaOut) {
         *hasAlphaOut = false;
@@ -62,11 +66,27 @@ QImage readPngOverview(const QString &path, const QSize &maxSize,
     const int height = src.height();
     const int channels = pump.channels();
     const QSize target = clampTarget(src, maxSize);
-    const bool keepAlphaOutput = !sink && channels == 4;
+    // 带 sink 的这一遍现在就是唯一一遍（#90 单遍化）：它产出的全览同时是首帧与
+    // overview.png，所以只要行源带 alpha 就必须保留，否则透明 PNG 首帧会丢 alpha。
+    const bool keepAlphaOutput = (channels == 4);
     QImage out(target, keepAlphaOutput ? QImage::Format_ARGB32 : QImage::Format_RGB32);
     if (out.isNull()) {
         if (errOut) *errOut = QStringLiteral("alloc failed");
         return QImage();
+    }
+    // #96 轨道一：同一遍 inflate 里额外把整图按原始分辨率写出来，供首帧 1:1 直出。
+    // 调用方必须先按 PerfBudget 判定有资格要它（超限就传 nullptr，走单遍流式）。
+    // 整图只是可选增强：分配失败只让 wholeOut 保持空图，绝不能因此把单遍流式
+    // （瓦片 + 2048 全览）一起拖死——那等于「整图直出失败 → 整张图打不开」。
+    QImage whole;
+    if (wholeOut) {
+        whole = g_testWholeImageAllocFail
+                    ? QImage()
+                    : QImage(width, height, keepAlphaOutput ? QImage::Format_ARGB32
+                                                            : QImage::Format_RGB32);
+        if (whole.isNull()) {
+            *wholeOut = QImage();
+        }
     }
 
     std::vector<uchar> row(size_t(width) * size_t(channels));
@@ -76,12 +96,22 @@ QImage readPngOverview(const QString &path, const QSize &maxSize,
     if (sink) {
         band.resize(size_t(width) * size_t(TileRowPump::kBandRows) * size_t(channels));
     }
+    // 返回 false = 主循环必须停手。停手原因写进 errOut：写盘失败与用户取消必须
+    // 分开回报，否则上层会把「建层写不进去」当成「用户取消」而静默不回落。
     auto flushBand = [&](int rows) -> bool {
         if (!sink || rows <= 0) {
             return true;
         }
         sink->onBandReady(0, rows, band.data(), width);
-        return !sink->isCancelled();
+        if (sink->failed()) {
+            if (errOut) *errOut = QStringLiteral("sink-failed");
+            return false;
+        }
+        if (sink->isCancelled()) {
+            if (errOut) *errOut = QStringLiteral("cancelled");
+            return false;
+        }
+        return true;
     };
     const qint64 srcH = qint64(height);
     const int outH = target.height();
@@ -94,14 +124,32 @@ QImage readPngOverview(const QString &path, const QSize &maxSize,
             }
             return QImage();
         }
+        // #96 冷开进度：每 64 源行回报一次 0..100（按已解行数，单调不减）。
+        // 真正的 50 ms 节流在 TileBuilder 的 ProgressThrottle 里，这里只管事实。
+        if (onProgress && (y % 64) == 0) {
+            onProgress(int(qint64(y) * 100 / qMax(1, height)));
+        }
+        if (!whole.isNull()) {
+            QRgb *wline = reinterpret_cast<QRgb *>(whole.scanLine(y));
+            if (keepAlphaOutput && channels == 4) {
+                for (int x = 0; x < width; ++x) {
+                    const uchar *p = row.data() + size_t(x) * size_t(channels);
+                    wline[x] = qRgba(p[0], p[1], p[2], p[3]);
+                }
+            } else {
+                for (int x = 0; x < width; ++x) {
+                    const uchar *p = row.data() + size_t(x) * size_t(channels);
+                    wline[x] = qRgb(p[0], p[1], p[2]);
+                }
+            }
+        }
         if (sink) {
             // 展开态直接进带缓冲：3ch 不透明图零额外拷贝，4ch RGBA 原样保留 alpha。
             std::memcpy(band.data() + size_t(bandRows) * size_t(width) * size_t(channels),
                         row.data(), size_t(width) * size_t(channels));
             if (++bandRows == TileRowPump::kBandRows) {
                 if (!flushBand(bandRows)) {
-                    if (errOut) *errOut = QStringLiteral("cancelled");
-                    return QImage();
+                    return QImage();   // 原因已由 flushBand 写进 errOut
                 }
                 bandRows = 0;
             }
@@ -124,8 +172,7 @@ QImage readPngOverview(const QString &path, const QSize &maxSize,
     }
     if (sink && bandRows > 0) {
         if (!flushBand(bandRows)) {
-            if (errOut) *errOut = QStringLiteral("cancelled");
-            return QImage();
+            return QImage();   // 原因已由 flushBand 写进 errOut
         }
     }
 
@@ -140,6 +187,13 @@ QImage readPngOverview(const QString &path, const QSize &maxSize,
     out.setText(QStringLiteral("soleview/sourceWidth"), QString::number(width));
     out.setText(QStringLiteral("soleview/sourceHeight"), QString::number(height));
     if (hasAlphaOut) *hasAlphaOut = pump.alphaSeen();
+    if (wholeOut && !whole.isNull()) {
+        // 只有整遍解完才交整图：中途失败/取消时 wholeOut 保持空图，调用方不得拿到半张。
+        // 整图分配失败时 wholeOut 同样是空图（前面已清），单遍流式照旧交全览。
+        whole.setText(QStringLiteral("soleview/sourceWidth"), QString::number(width));
+        whole.setText(QStringLiteral("soleview/sourceHeight"), QString::number(height));
+        *wholeOut = whole;
+    }
     return out;
 }
 
@@ -153,6 +207,11 @@ bool isPngPath(const QString &path)
 }   // namespace
 
 namespace RegionProvider {
+
+void setTestWholeImageAllocFail(bool fail)
+{
+    g_testWholeImageAllocFail = fail;
+}
 
 bool supportsOverview(const QString &path)
 {
@@ -299,7 +358,8 @@ bool wantsOverview(const QSize &src, const QSize &viewport)
 }
 
 QImage readOverview(const QString &path, const QSize &maxSize,
-                    QString *errOut, TileSink *sink, bool *hasAlphaOut)
+                    QString *errOut, TileSink *sink, bool *hasAlphaOut, QImage *wholeOut,
+                    std::function<void(int)> onProgress)
 {
     if (errOut) {
         errOut->clear();
@@ -307,16 +367,21 @@ QImage readOverview(const QString &path, const QSize &maxSize,
     if (hasAlphaOut) {
         *hasAlphaOut = false;
     }
+    if (wholeOut) {
+        *wholeOut = QImage();   // 解不完时调用方看到的必须是空图，不能是半张
+    }
 #ifdef HAS_LIBPNG
     if (!isPngPath(path)) {
         if (errOut) *errOut = QStringLiteral("not png");
         return QImage();
     }
-    return readPngOverview(path, maxSize, errOut, sink, hasAlphaOut);
+    return readPngOverview(path, maxSize, errOut, sink, hasAlphaOut, wholeOut,
+                           std::move(onProgress));
 #else
     Q_UNUSED(path);
     Q_UNUSED(maxSize);
     Q_UNUSED(sink);
+    Q_UNUSED(wholeOut);
     if (errOut) *errOut = QStringLiteral("libpng not compiled in");
     return QImage();
 #endif

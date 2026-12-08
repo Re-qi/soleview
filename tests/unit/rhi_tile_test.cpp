@@ -10,7 +10,7 @@
 #include "RhiTileMath.h"
 #include "TiledImageItem.h"
 
-#include <QGuiApplication>
+#include <QApplication>
 #include <QImage>
 #include <QPixmap>
 #include <QVector>
@@ -19,6 +19,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 
 namespace {
@@ -258,6 +259,56 @@ bool sameColor(const QImage &img, int x, int y, const QColor &c)
     return qRed(p) == c.red() && qGreen(p) == c.green() && qBlue(p) == c.blue();
 }
 
+// #96 补充条款 1：GPU 纹理超限防误杀。
+//   纯函数：单边 > limit 才算超限（等于上限仍合法）；
+//   行为：超限帧只「本帧软绘」，不销毁画布、不置失败原因（renderFailed 的代理信号）。
+void testTextureLimit()
+{
+    const int limit = RhiCanvas::kFallbackTextureSizeMax;
+    check("texturelimit/equal-ok", !RhiCanvas::exceedsTextureLimit(QSize(limit, limit), limit));
+    check("texturelimit/one-pixel-over",
+          RhiCanvas::exceedsTextureLimit(QSize(limit + 1, 8), limit));
+    check("texturelimit/tall-over",
+          RhiCanvas::exceedsTextureLimit(QSize(8, 32000), limit));
+    check("texturelimit/empty-not-over", !RhiCanvas::exceedsTextureLimit(QSize(), limit));
+    check("texturelimit/unknown-limit-not-over",
+          !RhiCanvas::exceedsTextureLimit(QSize(40000, 9038), 0));
+    // D3D11 的单边纹理上限（保守保底值）：32000×9038 这类 1:1 整图必须被判定超限。
+    check("texturelimit/d3d11-limit-constant", RhiCanvas::kFallbackTextureSizeMax == 16384);
+    check("texturelimit/300mp-over-limit",
+          RhiCanvas::exceedsTextureLimit(QSize(32000, 9038),
+                                         RhiCanvas::kFallbackTextureSizeMax));
+
+    // 控件级验证只在真实窗口平台跑：offscreen 平台没有 D3D11，QRhiWidget 构造即
+    // 不可用（ctest 的 offscreen 入口见 rhitile.texturelimit 的说明）。
+    if (QGuiApplication::platformName() == QLatin1String("offscreen")) {
+        std::printf("SKIP texturelimit/widget-offscreen\n");
+        return;
+    }
+
+    // 未初始化（没有 QRhi）时按 D3D11 保守保底值 16384 处理。
+    QWidget host;
+    RhiCanvas canvas(&host);
+    check("texturelimit/uninitialized-fallback", canvas.maxTextureSize() == limit);
+
+    const QColor bgA(20, 20, 20), bgB(30, 30, 30);
+    // 32000×9038 这类 1:1 整图按真实尺寸造不动（1.1 GB），用超限尺寸验证判定路径。
+    QPixmap tooWide(limit + 16, 32);
+    tooWide.fill(Qt::blue);
+    canvas.setFrame(tooWide, QRectF(0, 0, 100, 100), bgA, bgB, bgA, bgB, 8, false);
+    check("texturelimit/frame-suppressed", canvas.frameSuppressedByTextureLimit());
+    // renderFailed 一旦发出，failureReason 必然非空且画布会被上层销毁；这里必须为空。
+    check("texturelimit/no-render-failed", canvas.failureReason().isEmpty());
+    check("texturelimit/canvas-hidden", canvas.isHidden());
+
+    // 下一张普通图：抑制状态自动解除（GPU 加速可恢复）。
+    QPixmap normal(64, 64);
+    normal.fill(Qt::red);
+    canvas.setFrame(normal, QRectF(0, 0, 100, 100), bgA, bgB, bgA, bgB, 8, false);
+    check("texturelimit/recovered", !canvas.frameSuppressedByTextureLimit());
+    check("texturelimit/no-failure-after-recover", canvas.failureReason().isEmpty());
+}
+
 bool testD3d11()
 {
     QRhiD3D11InitParams params;
@@ -415,9 +466,25 @@ bool testD3d11()
 
 int main(int argc, char **argv)
 {
-    QGuiApplication app(argc, argv);
+    std::setvbuf(stdout, nullptr, _IONBF, 0);   // 崩溃时也不丢诊断输出
+    bool textureOnly = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--texture-limit") == 0) {
+            textureOnly = true;
+        }
+    }
+    // 必须用 QApplication：RhiCanvas 是 QWidget 子类，QGuiApplication 下构造即 abort。
+    QApplication app(argc, argv);
+    if (textureOnly) {
+        // 独立入口：不带 offscreen（见 CMake 的 rhitile.texturelimit），
+        // 才能真的构造 QRhiWidget 验证「超限只软绘、不销毁」。
+        testTextureLimit();
+        std::printf(g_failed == 0 ? "ALL PASS\n" : "%d FAILED\n", g_failed);
+        return g_failed == 0 ? 0 : 1;
+    }
     testRhiTileMath();
     testCollectVisibleTiles();
+    testTextureLimit();
     check("d3d11/offscreen-executed", testD3d11());
     std::printf(g_failed == 0 ? "ALL PASS\n" : "%d FAILED\n", g_failed);
     return g_failed == 0 ? 0 : 1;

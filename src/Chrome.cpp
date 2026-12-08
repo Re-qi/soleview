@@ -3738,6 +3738,70 @@ void Toast::paintEvent(QPaintEvent *)
 // ZoomBadge
 // ===========================================================================
 
+ProgressPill::ProgressPill(QWidget *parent)
+    : QWidget(parent)
+{
+    setAttribute(Qt::WA_TransparentForMouseEvents);
+    setAttribute(Qt::WA_NoSystemBackground);
+    setFocusPolicy(Qt::NoFocus);
+    setFixedSize(268, 34);
+    hide();
+}
+
+void ProgressPill::begin(const QString &text)
+{
+    m_text = text;
+    m_percent = 0;
+    show();
+    raise();
+    update();
+}
+
+void ProgressPill::setProgress(int percent)
+{
+    const int next = qBound(0, percent, 100);
+    if (next == m_percent) {
+        return;
+    }
+    m_percent = next;
+    if (isVisible()) {
+        update();
+    }
+}
+
+void ProgressPill::end()
+{
+    m_percent = 0;
+    if (isVisible()) {
+        hide();
+    }
+}
+
+void ProgressPill::paintEvent(QPaintEvent *)
+{
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    const QRectF r = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(QString::fromLatin1(UiStyle::tipBg())));
+    p.drawRoundedRect(r, 7, 7);
+    // 细轨道：与文案同宽，3px 高，进度用 accent 填充（只靠形状与颜色，不加阴影）。
+    const QRectF track(r.left() + 12, r.bottom() - 9, r.width() - 24, 3);
+    p.setBrush(QColor(QString::fromLatin1(UiStyle::menuLine())));
+    p.drawRoundedRect(track, 1.5, 1.5);
+    const qreal fillW = track.width() * qBound(0, m_percent, 100) / 100.0;
+    if (fillW > 0.5) {
+        p.setBrush(UiStyle::accent());
+        p.drawRoundedRect(QRectF(track.left(), track.top(), fillW, track.height()), 1.5, 1.5);
+    }
+    p.setFont(uiFont(11));
+    p.setPen(QColor(QString::fromLatin1(UiStyle::tipText())));
+    const QRectF textRect(r.left() + 12, r.top() + 5, r.width() - 24 - 52, 14);
+    p.drawText(textRect, Qt::AlignLeft | Qt::AlignVCenter, m_text);
+    p.drawText(QRectF(r.right() - 60, r.top() + 5, 48, 14), Qt::AlignRight | Qt::AlignVCenter,
+               QStringLiteral("%1%").arg(m_percent));
+}
+
 ZoomBadge::ZoomBadge(QWidget *parent)
     : QWidget(parent)
 {

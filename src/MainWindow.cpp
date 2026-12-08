@@ -107,6 +107,8 @@
 
 #include <functional>
 #include "Config.h"
+#include "MemoryBudgetLedger.h"
+#include "PerfBudget.h"
 #include "DirectoryLoader.h"
 #include "PathNormalize.h"
 #include "FrameNavigator.h"
@@ -121,6 +123,7 @@
 #include "TileRowPump.h"
 #include "TileStore.h"
 #include "TileStoreSource.h"
+#include "WholeImageGuard.h"
 #include "MenuCatalog.h"
 #include "PsdLoader.h"
 #include "SvgLoader.h"
@@ -935,6 +938,21 @@ MainWindow::MainWindow(QWidget *parent, bool gpuCanvas)
     m_loadStatus->setAttribute(Qt::WA_TransparentForMouseEvents);
     m_loadStatus->setFocusPolicy(Qt::NoFocus);
     m_loadStatus->hide();
+
+    // #96 冷开进度：真实百分比 + 250 ms 延迟出现（小图建层一闪而过时不显示）。
+    m_coldProgress = new Chrome::ProgressPill(this);
+    m_coldProgressDelay = new QTimer(this);
+    m_coldProgressDelay->setSingleShot(true);
+    m_coldProgressDelay->setInterval(250);
+    connect(m_coldProgressDelay, &QTimer::timeout, this, [this]() {
+        if (!m_coldProgress || m_coldProgressPath.isEmpty() || !m_pngBuilding) {
+            return;
+        }
+        // 还没出第一帧就该出现了：此时至少有一个「正在解析」的事实，不是空壳。
+        positionColdOpenProgress();
+        m_coldProgress->begin(tr("正在解析大图…"));
+        m_coldProgress->setProgress(m_coldProgressPercent);
+    });
 
     PerfProbe::mark(PerfProbe::StartupSequence, "startup-widgets-ready", "");
     createActions();
@@ -2029,6 +2047,9 @@ void MainWindow::resizeEvent(QResizeEvent *event)
     QMainWindow::resizeEvent(event);
     applyChromeLayout();
     placeNameOverlay();   // 浮层按视口顶部居中，窗口尺寸一变就重新摆
+    if (m_coldProgress && m_coldProgress->isVisible()) {
+        positionColdOpenProgress();
+    }
 }
 
 void MainWindow::showEvent(QShowEvent *event)
@@ -5157,6 +5178,8 @@ void MainWindow::loadAsync(const QString &path, bool preempt)
         m_pngCancel.reset();
     }
     m_pngBuilding = false;
+    // #96：换图即清冷开进度（旧图的建层已被取消，进度条不能残留到新图）。
+    endColdOpenProgress();
     // S1.5：顺序翻页（preempt=false）先只出视口档预览，不排全量；停手 260ms
     // 或切 100%/放大后由 showImage/zoomChanged 再请求全分辨率。显式跳转仍全量。
     const bool deferFull = !preempt && Config::instance().decodeViewportScaled();
@@ -5404,6 +5427,11 @@ void MainWindow::fallbackFromTile(const QString &path, const QSize &sourceSize, 
 {
     m_pngL0Complete = false;
     m_tileOnDemandL0 = false;
+    // 建层没成：进度条立刻清零隐藏（失败/取消都不留半格）。
+    endColdOpenProgress();
+    // 建层没成：屏上若还挂着 1:1 整图，必须先显式丢弃并还额度，再决定怎么回落。
+    // 两条分支都要还——限内图马上会重新整图解码，巨图只留降采样视图。
+    discardResidualWholeImage(path);
     if (!DecodeLimits::exceeds(sourceSize)) {
         PerfProbe::mark(seq, "tile-fallback", reason.toUtf8().constData());
         m_pyramid.reset();
@@ -5428,6 +5456,78 @@ void MainWindow::fallbackFromTile(const QString &path, const QSize &sourceSize, 
     }
 }
 
+// #96 轨道一：整图直出的额度交接口。
+// 整图从「解码预留」到「被瓦片源替换 / 失败丢弃 / 窗口关闭」全程必须在账：
+// 提前还额度会留下一段「整图仍在内存里、账本却以为没有」的窗口，
+// 而那段窗口正好是整套建层里内存最重的时刻。
+void MainWindow::releaseWholeImageReserve()
+{
+    m_wholeImageReserve.reset();   // 删除器幂等释放；未持有时什么都不做
+    m_wholeImageReservePath.clear();
+    m_wholeImageSize = QSize();
+}
+
+// 只动像素、不碰账本：把屏上那张 1:1 整图换成长边 2048 的降采样视图，
+// m_sourceImage / m_currentImage / m_originalImage 与画布 QPixmap 的旧整图引用
+// 在这一步一起释放。额度由调用方在它之后归还（见 WholeImageGuard::discardThenRelease）。
+void MainWindow::dropResidualWholeImagePixels(const QString &path, const QSize &wholeSize)
+{
+    Q_UNUSED(path);
+    int sw = wholeSize.isValid() ? wholeSize.width() : 0;
+    if (sw <= 0) {
+        sw = m_sourceImage.text(QStringLiteral("soleview/sourceWidth")).toInt();
+    }
+    if (!m_sourceImage.isNull() && sw > 0 && m_sourceImage.width() >= sw) {
+        // 屏上就是那张 1:1 整图：换成长边 2048 的降采样视图再放回去。
+        QImage small = m_sourceImage.scaled(QSize(2048, 2048), Qt::KeepAspectRatio,
+                                            Qt::SmoothTransformation);
+        if (!small.isNull()) {
+            small.setText(QStringLiteral("soleview/sourceWidth"), QString::number(sw));
+            small.setText(QStringLiteral("soleview/sourceHeight"),
+                          m_sourceImage.text(QStringLiteral("soleview/sourceHeight")));
+            m_sourceImage = small;
+            m_currentImage = small;
+            m_originalImage = small;
+            m_canvas->setPixmap(QPixmap::fromImage(small), /*fitAfter=*/false);
+        }
+    }
+}
+
+// 建层失败/取消时屏上可能还挂着 1:1 整图。fallbackFromTile 的「保留降采样视图」
+// 分支必须真的只留降采样视图：显式把整图降采样换下并还额度，否则那句话是假的，
+// 而且额度释放之后整图就成了永久无账驻留。
+void MainWindow::discardResidualWholeImage(const QString &path)
+{
+    if (m_wholeImageReservePath.isEmpty() || m_wholeImageReservePath != path) {
+        releaseWholeImageReserve();
+        return;
+    }
+    // 顺序：先换下整图（释放像素），再还额度——R1 的无账窗口在这里被彻底堵死。
+    const QSize wholeSize = m_wholeImageSize;
+    auto reserve = m_wholeImageReserve;
+    m_wholeImageReserve.reset();
+    m_wholeImageReservePath.clear();
+    m_wholeImageSize = QSize();
+    WholeImageGuard::discardThenRelease(
+        [this, path, wholeSize]() { dropResidualWholeImagePixels(path, wholeSize); },
+        reserve);
+}
+
+// #96：把「性能预算档位 + 当前可用物理内存」折成整图直出的字节预算。
+// 返回 0 = 本次不直出，一律走单遍流式（不会报错拒开）。
+static qint64 wholeImageBudgetFor(const QSize &src)
+{
+    const int stored = Config::instance().perfBudgetTier();
+    const PerfBudget::Tier tier = stored < 0
+        ? PerfBudget::autoTierFor(DecodeService::instance().ledger().totalPhysBytes())
+        : PerfBudget::Tier(stored);
+    const PerfBudget::Profile profile = PerfBudget::profileFor(tier);
+    if (!PerfBudget::wholeImageAllowed(profile, src, MemoryBudgetLedger::availPhysBytes())) {
+        return 0;
+    }
+    return PerfBudget::wholeImageBytes(src);
+}
+
 // K3 T4：大图瓦片分派统一入口（§6.2 双状态机）；M1 起同时服务透明 PNG 的
 // 4 B/px RGBA 瓦片，M2 起 JPEG/BMP 只换行源，装源/命中/回退路径完全共用。
 // token 与 path 双重校验：切图后所有迟到的 onOverview / finished 一律丢弃。
@@ -5438,6 +5538,24 @@ void MainWindow::openTiledStore(const QString &path, const QSize &previewSize,
 {
     Q_UNUSED(preempt);
     Q_UNUSED(deferFull);
+    // R1（终审）：上一张的整图直出额度必须等上一张的 1:1 整图真正被换下之后再还。
+    // 以前这里一进来就 release，旧图 ~2.3 GB 会在账本上「消失」到新图首帧为止
+    //（300 MP 冷开最长十几秒），期间新图自己的 1103 MB 预留照样能被批准，
+    // 实际峰值会比账本高出一整张整图。现在顺序由 discardThenRelease 固定：
+    // 先把屏上整图降采样换下（释放 m_sourceImage / 画布 QPixmap 引用），再还额度。
+    {
+        const QString residualPath = m_wholeImageReservePath;
+        const QSize wholeSize = m_wholeImageSize;
+        auto reserve = m_wholeImageReserve;
+        m_wholeImageReserve.reset();
+        m_wholeImageReservePath.clear();
+        m_wholeImageSize = QSize();
+        WholeImageGuard::discardThenRelease(
+            [this, residualPath, wholeSize]() {
+                dropResidualWholeImagePixels(residualPath, wholeSize);
+            },
+            reserve);
+    }
     // 瓦片页绕过 requestFull：必须先作废旧图在飞预览/全量，否则旧图解码晚到会盖回。
     m_cache->cancelPending();
     m_pendingSpreadFirst.clear();
@@ -5522,6 +5640,8 @@ void MainWindow::openTiledStore(const QString &path, const QSize &previewSize,
     auto cancel = std::make_shared<std::atomic<bool>>(false);
     m_pngCancel = cancel;
     m_pngBuilding = true;
+    // #96：冷开进度条从这个事实起点开始计时（250 ms 后仍没完成才出现）。
+    beginColdOpenProgress(path);
     auto errPtr = std::make_shared<QString>();
     // 在 GUI 线程创建回投桥，保证 invokeMethod 投到 GUI 事件循环而不是 Heavy 线程。
     PngBuildBridge *bridge = pngBuildBridge();
@@ -5535,6 +5655,8 @@ void MainWindow::openTiledStore(const QString &path, const QSize &previewSize,
         }
         m_pngBuilding = false;
         m_pngCancel.reset();
+        // 建层结束（成功/失败/取消/忙）：进度条立刻清零隐藏，绝不残留到下一次打开。
+        endColdOpenProgress();
         if (!watcher->result()) {
             if (*errPtr == QLatin1String("cancelled")) {
                 return;   // 切图作废：不发错误页
@@ -5593,10 +5715,13 @@ void MainWindow::openTiledStore(const QString &path, const QSize &previewSize,
                             .toUtf8().constData());
         installPngTile(path, key, built, seq, /*warm=*/true);
     });
+    // #96 轨道一：预算内直接 1:1 整图上屏；超预算时 build 不回调它，行为与原来
+    // 完全一致（仍是 2048 全览首帧）。预算只读配置与内存读数，在 GUI 线程算即可。
+    const qint64 wholeBudget = wholeImageBudgetFor(info.size());
     watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::Heavy,
-        [bridge, path, token, cancel, errPtr, useIcc, previewSize, seq,
+        [bridge, path, token, cancel, errPtr, useIcc, previewSize, seq, wholeBudget,
          guard = QPointer<MainWindow>(this)]() -> bool {
-            // onOverview 运行在 Heavy 车道：只做 queued 回投，禁止触碰 QWidget。
+            // onOverview / onWholeImage 运行在 Heavy 车道：只做 queued 回投，禁止触碰 QWidget。
             return TileBuilder::build(path, cancel.get(), errPtr.get(),
                 [bridge, guard, path, token, seq](const QImage &overview) {
             QMetaObject::invokeMethod(bridge, [guard, path, token, seq, overview]() {
@@ -5628,7 +5753,52 @@ void MainWindow::openTiledStore(const QString &path, const QSize &previewSize,
                     guard->showImage(overview, path, /*preview=*/false);
                 }
             }, Qt::QueuedConnection);
-        }, useIcc, previewSize);
+        }, useIcc, previewSize,
+                [bridge, guard, path, token, seq](
+                    const QImage &whole,
+                    const std::shared_ptr<TileBuilder::WholeImageReserve> &reserve) {
+            // 令牌随整图一起进 queued lambda：build() 返回后额度仍挂在账本上，直到
+            // 这里完成接管（showImage 把整图交给显示/主帧口径）才显式释放。
+            // 提前 return（窗口已关 / 已切图）与 lambda 根本没被投递的出口，都由令牌
+            // 删除器兜底释放，原子交换保证恰好一次。
+            QMetaObject::invokeMethod(bridge, [guard, path, token, seq, whole, reserve]() {
+                if (guard.isNull() || guard->m_closing) {
+                    return;
+                }
+                if (token != guard->m_pyramidProbeToken || path != guard->m_currentPath) {
+                    return;   // 首屏在飞期间已切图
+                }
+                PerfProbe::mark(seq, "tile-whole-image",
+                                QStringLiteral("%1x%2 mib=%3")
+                                    .arg(whole.width()).arg(whole.height())
+                                    .arg(qint64(whole.sizeInBytes()) / (1024 * 1024))
+                                    .toUtf8().constData());
+                // 1:1 整图首帧：像素动作仍被 m_tilePreviewPath 拦住，直到 installPngTile
+                // 装好瓦片源后释放整图。
+                guard->m_canvas->setTileRequestsEnabled(false);
+                guard->m_cache->setTileManaged(path, false);
+                // 接管：令牌交给窗口持有，整图在屏期间额度一直在账。installPngTile
+                // 换上瓦片源、fallbackFromTile 丢弃整图、切图、关窗这四个出口各自
+                // 还一次（删除器幂等，绝不二次释放）。
+                guard->releaseWholeImageReserve();
+                guard->m_wholeImageReserve = reserve;
+                guard->m_wholeImageReservePath = path;
+                guard->m_wholeImageSize = whole.size();
+                guard->showImage(whole, path, /*preview=*/false);
+            }, Qt::QueuedConnection);
+        }, wholeBudget,
+                // #96 冷开进度：worker 线程里只把整数 queued 回投，GUI 线程再更新胶囊。
+                [bridge, guard, path, token](int percent) {
+            QMetaObject::invokeMethod(bridge, [guard, path, token, percent]() {
+                if (guard.isNull() || guard->m_closing) {
+                    return;
+                }
+                if (token != guard->m_pyramidProbeToken || path != guard->m_currentPath) {
+                    return;   // 已切图：迟到进度一律丢弃
+                }
+                guard->updateColdOpenProgress(percent);
+            }, Qt::QueuedConnection);
+        });
     }));
 }
 
@@ -5688,6 +5858,38 @@ void MainWindow::installPngTile(const QString &path, const TileStore::Key &key,
                                 const TileStore::Manifest &manifest, int seq, bool warm,
                                 qint64 storeLoadMs, qint64 overviewMs)
 {
+    // #96 补充条款 2（编辑态守卫）：后台建盘期间，屏上的 1:1 整图已经可以被编辑
+    //（整图一上屏就清了预览态，旋转/翻转/反相/Gamma 都不再被拦）。这时后台虽然
+    // 把原图瓦片落好了盘，也绝不能强切回原图瓦片——那会把用户正在看的编辑结果
+    // 冲掉。缓存静默留给下次热开，整图与它的额度原样保留（不泄漏、不下溢）。
+    if (m_wholeImageReservePath == path && m_wholeImageReserve) {
+        WholeImageGuard::EditState state;
+        state.netRotation = m_netRotation;
+        state.flipH = m_flipH;
+        state.flipV = m_flipV;
+        state.negative = m_negative;
+        state.gamma = m_gamma;
+        state.effect = m_effect;
+        state.sourceSize = m_sourceImage.size();
+        state.wholeSize = m_wholeImageSize;
+        if (WholeImageGuard::hasPixelEdits(state)) {
+            PerfProbe::mark(seq, "tile-install-skip-edited",
+                            QStringLiteral("whole=%1x%2 edited=1")
+                                .arg(m_wholeImageSize.width())
+                                .arg(m_wholeImageSize.height())
+                                .toUtf8().constData());
+            if (m_loadWaitTimer) {
+                m_loadWaitTimer->stop();
+            }
+            hideLoadStatus();
+            endColdOpenProgress();
+            if (m_toast) {
+                m_toast->showMessage(tr("已保留当前编辑，瓦片缓存将在下次打开时生效"),
+                                     Chrome::Toast::Tone::Info);
+            }
+            return;
+        }
+    }
     QImage overview;
     QImageReader reader(TileStore::storeDir(key) + QStringLiteral("/overview.png"));
     if (reader.canRead()) {
@@ -5809,6 +6011,9 @@ void MainWindow::installPngTile(const QString &path, const TileStore::Key &key,
         }
         m_canvas->setPendingTiled(src, sourceSize);
         showImage(overview, path, /*preview=*/false, /*fitAfter=*/!adjusted);
+        // 瓦片源已装好，画布上换成 overview + 瓦片：整图直出那份 1:1 位图此刻被
+        // 替换掉，额度才能还。早还（build 返回时）会留下无账窗口，晚还会多占一份。
+        releaseWholeImageReserve();
         // 早帧期间用户按过 100%：瓦片源已装好，现在把 100% 意图兑现到源图，
         // 而不是让 installTiled 的 fit/restore 把意图吃掉。
         if (m_zoomActualPending && path == m_currentPath && m_displayedPyramid) {
@@ -6768,6 +6973,57 @@ void MainWindow::positionLoadStatus()
         m_loadStatus->move((width() - m_loadStatus->width()) / 2,
                            height() - m_loadStatus->height() - 64);
     }
+}
+
+// —— #96 冷开进度条 ——
+// 数据源是 TileBuilder 的真实解码行数（不是假动画），只在冷开建层时出现。
+// 出现的 250 ms 延迟是为了让普通图（建层 <0.2 s）不闪一下进度条。
+void MainWindow::beginColdOpenProgress(const QString &path)
+{
+    if (!m_coldProgress) {
+        return;
+    }
+    m_coldProgressPath = path;
+    m_coldProgressPercent = 0;
+    m_coldProgress->end();
+    if (m_coldProgressDelay) {
+        m_coldProgressDelay->start();
+    }
+}
+
+void MainWindow::updateColdOpenProgress(int percent)
+{
+    if (!m_coldProgress || m_coldProgressPath.isEmpty()) {
+        return;
+    }
+    m_coldProgressPercent = qBound(0, percent, 100);
+    if (!m_coldProgress->isVisible()) {
+        return;   // 延迟闸门未开：只记数值，由定时器统一决定是否出现
+    }
+    m_coldProgress->setProgress(m_coldProgressPercent);
+}
+
+void MainWindow::endColdOpenProgress()
+{
+    if (m_coldProgressDelay) {
+        m_coldProgressDelay->stop();
+    }
+    m_coldProgressPath.clear();
+    m_coldProgressPercent = 0;
+    if (m_coldProgress) {
+        m_coldProgress->end();
+    }
+}
+
+void MainWindow::positionColdOpenProgress()
+{
+    if (!m_coldProgress) {
+        return;
+    }
+    // 与等待提示同一锚点：画布底部居中。画布可能还没布局（冷启动），此时退到窗口底部。
+    const QRect area = m_canvas ? m_canvas->geometry() : rect();
+    m_coldProgress->move(area.center().x() - m_coldProgress->width() / 2,
+                         area.bottom() - m_coldProgress->height() - 40);
 }
 
 // 瓦片冷开早帧：明确「仅显示」语义。不能走 showImage 的完整装图分支，否则
@@ -9161,6 +9417,14 @@ void MainWindow::runSmokeCommand(const QString &cmd)
     else if (c.startsWith(QLatin1String("ipstep:"))) {
         if (auto *dlg = qobject_cast<SettingsDialog *>(m_settingsDlg.data()))
             dlg->probeImgProcApply(c.mid(7));
+    }
+    // perfbudget:<step>+<step>… —— #96 四档性能预算与缓存大小联动取证：
+    // 实例化设置页，按 step 真实驱动下拉 / 数值框，逐行落盘到 SOLEVIEW_PROBE_OUT。
+    else if (c.startsWith(QLatin1String("perfbudget:"))) {
+        auto *dlg = new SettingsDialog(this);
+        dlg->setAttribute(Qt::WA_DeleteOnClose);
+        dlg->show();
+        dlg->probePerfBudget(c.mid(11).trimmed());
     }
     // ipdump[:<out>] —— 运行态 + ini 一次落盘（翻页前后各打一次，比较 lastfx）
     else if (c.startsWith(QLatin1String("ipdump"))) {
@@ -15322,6 +15586,12 @@ bool MainWindow::applyLiveSetting(const QString &key, const QVariant &value, QSt
         return true;
     }
 
+    if (key == QLatin1String("imageproc/perf_budget")) {
+        // #96：运行态就是配置本身——消费点（wholeImageBudgetFor）在下次打开大图时
+        // 现读 Config，没有需要下发的镜像状态。返回 true 让设置页按即时项流程写盘。
+        return true;
+    }
+
     if (error)
         *error = tr("未知的即时设置项：%1").arg(key);
     return false;
@@ -15409,6 +15679,8 @@ QVariant MainWindow::liveSettingValue(const QString &key) const
         return Config::instance().cacheNextImage();
     if (key == QLatin1String("imageproc/cache_size_mb"))
         return m_cache ? m_cache->fullCacheLimitMb() : Config::instance().cacheSizeMb();
+    if (key == QLatin1String("imageproc/perf_budget"))
+        return Config::instance().perfBudgetTier();
     if (key == QLatin1String("imageproc/align_top_when_large"))
         return m_canvas ? m_canvas->alignTopWhenLarge() : Config::instance().alignTopWhenLarge();
     // 批次05：五项优先返回会话内覆盖，没有覆盖时回落配置。

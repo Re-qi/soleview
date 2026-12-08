@@ -41,6 +41,11 @@ public:
     // 按物理内存字节数选档（纯函数，便于单测）。
     static Limits limitsFor(qint64 totalPhysBytes);
 
+    // 当前可用物理内存（字节）。取不到读数时返回 0，调用方必须按「不因此拒绝」
+    // 处理（PerfBudget::wholeImageAllowed 已按此约定实现）。
+    // 验收探针 SOLEVIEW_PHYS_MB=<MiB> 同样覆盖本读数，保证单机可复现。
+    static qint64 availPhysBytes();
+
     MemoryBudgetLedger();
 
     // 读本机物理内存并选档。totalPhysBytes > 0 时直接按给定值选档（测试注入）。

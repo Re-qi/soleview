@@ -102,6 +102,12 @@ public:
     // 追加一步（--smoke ipstep:<k=v+…>）：不关窗，按配置键真实切档并 dump 一步。
     void probeImgProcApply(const QString &spec);
     void probeImgProcDump(const QString &tag);
+    // #96 验收探针（--smoke perfbudget:<step>+<step>…）：实例化设置页并切到「图像处理」，
+    // 按 step 真实驱动控件（tier=<n> 走 currentIndexChanged、cache=<mb> 走 valueChanged、
+    // save 走「保存设置」、dump 只取证），每步把「档位下拉 / 缓存数值框 / ini 原始值 /
+    // Config getter / 账本档位」追加到 SOLEVIEW_PROBE_OUT（默认 Temp/perfbudget-probe.txt）。
+    // 供 CTest 断言「四档联动缓存大小」「手改值不被覆盖」「持久化与账本阈值一致」。
+    void probePerfBudget(const QString &spec);
     // 验收探针（--smoke switchprobe:<cfgKey>=on|off）：按 cfgKey 定位任意开关并真实点击，
     // dump 前后控件态 / Config getter（由调用方给）/ QSettings 原始值，验「改开关即时写盘」。
     void probeOneSwitch(const QString &key, bool want,
@@ -606,6 +612,7 @@ private:
 
     // —— 专项控件 ——
     QSpinBox *m_cacheSize = nullptr;      // 图像处理：缓存大小 MB
+    QComboBox *m_perfBudget = nullptr;    // #96 图像处理：性能预算四档（含自动）
     QComboBox *m_gifBgCombo = nullptr;    // 图像处理：GIF 透明背景档（批次 2）
     QPushButton *m_gifColorBtn = nullptr; // 图像处理：GIF 自定义铺底色样按钮
     void syncGifColorRow();               // 色样取 Config 现值；仅「自定义」档可点

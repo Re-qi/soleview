@@ -64,14 +64,30 @@ bool buildLockHeld(const QString &dir)
     return true;
 }
 
+// CRC-32（IEEE 802.3，与 zlib crc32 同口径）。逐位版每字节 8 次迭代，在 300 MP
+// 金字塔的落盘/校验上要跑掉整秒级；这里用编译期生成的 256 项查表，每字节一次
+// 查表，结果逐位等价。
+struct Crc32Table
+{
+    quint32 v[256];
+    constexpr Crc32Table() : v()
+    {
+        for (quint32 i = 0; i < 256; ++i) {
+            quint32 c = i;
+            for (int k = 0; k < 8; ++k) {
+                c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+            }
+            v[i] = c;
+        }
+    }
+};
+
 quint32 crc32Of(const uchar *data, int n)
 {
+    static constexpr Crc32Table table{};
     quint32 c = 0xFFFFFFFFu;
     for (int i = 0; i < n; ++i) {
-        c ^= data[i];
-        for (int k = 0; k < 8; ++k) {
-            c = (c >> 1) ^ (0xEDB88320u & quint32(0) - (c & 1u));
-        }
+        c = table.v[(c ^ data[i]) & 0xFFu] ^ (c >> 8);
     }
     return ~c;
 }

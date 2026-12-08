@@ -10,6 +10,7 @@
 #include <QDateTime>
 #include <QDir>
 #include <QDirIterator>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QImage>
@@ -18,12 +19,18 @@
 #include <QSet>
 #include <QThread>
 #include <QVector>
+#include <QWaitCondition>
 #include <QtConcurrent>
 #include <QMutex>
 
+#include <atomic>
+#include <deque>
+#include <exception>
 #include <functional>
 #include <cstring>
 #include <memory>
+#include <new>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -37,7 +44,42 @@ QMutex g_stateMutex;
 QSet<QString> g_inflightKeys;
 std::function<void()> g_testHook;
 qint64 g_testCapBytes = 0;
-QString g_testFirstPassError;
+QString g_testDecodeError;
+QString g_testSinkWriteError;
+
+// #96 冷开进度节流：只增不减 + 至少间隔 50 ms 才回投一次（100% 永远放行）。
+// 调用方（GUI）因此可以无条件把每个值都转成 queued 调用，不会打爆事件循环。
+class ProgressThrottle
+{
+public:
+    explicit ProgressThrottle(std::function<void(int)> fn) : m_fn(std::move(fn)) {}
+
+    void report(int percent)
+    {
+        if (!m_fn) {
+            return;
+        }
+        percent = qBound(0, percent, 100);
+        if (percent <= m_last) {
+            return;   // 单调：取消/回退绝不把进度拉回去
+        }
+        if (percent < 100 && m_clock.isValid() && m_clock.elapsed() < 50) {
+            return;
+        }
+        m_last = percent;
+        if (m_clock.isValid()) {
+            m_clock.restart();
+        } else {
+            m_clock.start();
+        }
+        m_fn(percent);
+    }
+
+private:
+    std::function<void(int)> m_fn;
+    int m_last = -1;
+    QElapsedTimer m_clock;
+};
 
 qint64 dirBytesOf(const QString &path)
 {
@@ -150,7 +192,8 @@ private:
 };
 
 QImage bandToTile(const uchar *band, int bandWidth, int rowsInBand, int tx, int ty,
-                  int rowOffset, int levelW, int levelH, int channels)
+                  int rowOffset, int levelW, int levelH, int channels,
+                  bool adaptAlpha = false, std::atomic<bool> *anyAlpha = nullptr)
 {
     const int x0 = tx * kTile;
     const int y0 = ty * kTile;
@@ -169,17 +212,55 @@ QImage bandToTile(const uchar *band, int bandWidth, int rowsInBand, int tx, int 
     if (hh <= 0) {
         return QImage();
     }
-    QImage img(w, hh, channels == 4 ? QImage::Format_RGBA8888 : QImage::Format_RGB888);
+    const int srcStride = bandWidth * channels;
+    // #96 补充条款 3（方案 B）：按块自适应 3ch / 4ch。
+    // 4ch 源（PNG colorType 6 / 4 通道 TIFF）在这里顺手扫一遍本块 alpha：
+    //   * 全 255 → 落 3ch RGB888（不透明块零膨胀，deflate 不再为全 255 的 alpha 付钱）；
+    //   * 出现 <255 → 落 4ch RGBA8888，并原子标记 anyAlphaSeen（决定 manifest/overview）。
+    // 逐块判定，同一张图允许混装；TileStore::readTile 按每块头里的 channels 独立读回。
+    int outCh = channels;
+    if (channels == 4 && adaptAlpha) {
+        bool opaque = true;
+        for (int y = 0; y < hh && opaque; ++y) {
+            const uchar *src = band + size_t(localStart + y) * size_t(srcStride)
+                             + size_t(x0) * 4;
+            for (int x = 0; x < w; ++x) {
+                if (src[size_t(x) * 4 + 3] != 255) {
+                    opaque = false;
+                    break;
+                }
+            }
+        }
+        if (opaque) {
+            outCh = 3;
+        } else if (anyAlpha) {
+            anyAlpha->store(true, std::memory_order_relaxed);
+        }
+    }
+    QImage img(w, hh, outCh == 4 ? QImage::Format_RGBA8888 : QImage::Format_RGB888);
     if (img.isNull()) {
         return QImage();
     }
-    // 带内像素本来就是紧密的 3ch/4ch，整行 memcpy（与逐像素写逐字节一致）。
-    const int srcStride = bandWidth * channels;
-    const int dstBytes = w * channels;
+    if (outCh == channels) {
+        // 同通道：带内像素本来就是紧密的 3ch/4ch，整行 memcpy（与逐像素写逐字节一致）。
+        const int dstBytes = w * channels;
+        for (int y = 0; y < hh; ++y) {
+            const uchar *src = band + size_t(localStart + y) * size_t(srcStride)
+                             + size_t(x0) * size_t(channels);
+            std::memcpy(img.scanLine(y), src, size_t(dstBytes));
+        }
+        return img;
+    }
+    // 4ch 源 → 3ch 落盘：alpha 已确认全 255，直接丢弃第 4 字节（R,G,B 顺序不变）。
     for (int y = 0; y < hh; ++y) {
         const uchar *src = band + size_t(localStart + y) * size_t(srcStride)
-                         + size_t(x0) * size_t(channels);
-        std::memcpy(img.scanLine(y), src, size_t(dstBytes));
+                         + size_t(x0) * 4;
+        uchar *dst = img.scanLine(y);
+        for (int x = 0; x < w; ++x) {
+            dst[size_t(x) * 3 + 0] = src[size_t(x) * 4 + 0];
+            dst[size_t(x) * 3 + 1] = src[size_t(x) * 4 + 1];
+            dst[size_t(x) * 3 + 2] = src[size_t(x) * 4 + 2];
+        }
     }
     return img;
 }
@@ -191,11 +272,17 @@ public:
     // 只有 >= max(1, minDiskLevel) 的层建瓦片；那些不落盘的层由 TileStoreSource
     // 在需要时从源条带 TIFF 流式解码。0 = 全层落盘（与改造前逐字节一致）。
     Sink(const TileStore::Key &key, const QSize &src, int levels,
-         const std::atomic<bool> *cancel, int channels, int minDiskLevel = 0)
+         const std::atomic<bool> *cancel, int channels, int minDiskLevel = 0,
+         bool adaptAlpha = false)
         : m_key(key), m_src(src), m_levels(levels), m_cancel(cancel)
         , m_channels(channels == 4 ? 4 : 3)
+        , m_adaptAlpha(adaptAlpha && channels == 4)
         , m_minDiskLevel(qBound(0, minDiskLevel, qMax(0, levels - 1)))
     {
+        {
+            QMutexLocker lock(&g_stateMutex);
+            m_testWriteError = g_testSinkWriteError;
+        }
         m_sizes.resize(m_levels);
         m_bands.resize(m_levels);
         m_rows.resize(m_levels, 0);
@@ -215,6 +302,17 @@ public:
     // 首遍实测到 alpha<255 → 建 4ch RGBA 瓦片；否则 3ch（不透明图零膨胀）。
     bool wantsAlpha() const override { return m_channels == 4; }
     int channels() const { return m_channels; }
+
+    // #96 补充条款 3：按块自适应后的落盘口径（3 或 4）。
+    // 非自适应源（JPEG/BMP/TIFF 静态通道）永远等于 bands 的通道数，命中判据不变。
+    bool anyAlphaSeen() const { return m_anyAlpha.load(std::memory_order_acquire); }
+    int manifestChannels() const
+    {
+        if (!m_adaptAlpha) {
+            return m_channels;
+        }
+        return anyAlphaSeen() ? 4 : 3;
+    }
 
     void onBandReady(int level, int bandRows, const uchar *band, int width) override
     {
@@ -248,7 +346,7 @@ public:
         }
     }
 
-    bool failed() const { return m_failed; }
+    bool failed() const override { return m_failed; }
     QString error() const { return m_err; }
     int writtenRowsL0() const { return m_written.empty() ? 0 : m_written[0]; }
     // 每层写出的行数必须等于该层高度；否则 manifest 不能标记 complete。
@@ -278,6 +376,13 @@ private:
     void writeBand(int level, const uchar *band, int bandWidth, int rowsInBand,
                    int rowOffset)
     {
+        // 仅供 QA 注入写盘失败的确定性钩子（默认空，生产零影响）。用来钉死
+        // 「写盘失败绝不能伪装成用户取消」这条回归。构造时快照，避免 worker 线程
+        // 与测试线程并发读写全局钩子。
+        if (!m_testWriteError.isEmpty()) {
+            fail(m_testWriteError);
+            return;
+        }
         const int levelH = m_sizes[level].height();
         const int ty = rowOffset / kTile;
         if ((rowOffset % kTile) != 0) {
@@ -303,7 +408,7 @@ private:
             }
             const QImage tile = bandToTile(band, bandWidth, rowsInBand, tx, ty,
                                            rowOffset, m_sizes[level].width(), levelH,
-                                           m_channels);
+                                           m_channels, m_adaptAlpha, &m_anyAlpha);
             if (tile.isNull()) {
                 return;
             }
@@ -400,8 +505,208 @@ private:
     QVector<int> m_rows;      // 当前层已攒的未写行数
     QVector<int> m_written;   // 当前层已写出的行数
     int m_minDiskLevel = 0;   // < 该层不落盘（按需流式解码）
+    // #96 补充条款 3：按块自适应 3ch/4ch（仅 PNG colorType 6 这类动态通道源开启）。
+    bool m_adaptAlpha = false;
+    std::atomic<bool> m_anyAlpha{false};
+    QString m_testWriteError;
     bool m_failed = false;
     QString m_err;
+};
+
+// #90 / #96 轨道二：把「inflate 主循环」和「切块 + 编码 + 落盘」解耦。
+//
+// 单遍化之后，readPngOverview 的主循环既要 inflate 又要同步抽 2048 全览，而
+// Sink::writeBand 里的编码落盘是阻塞的 —— 不解耦的话，单遍的总时长 = inflate +
+// 落盘，首帧反而比原来「首遍只 inflate」更慢。有界队列让主循环全速 inflate、
+// 后台线程按序喂 Sink，主循环只在队列满时背压。
+//
+// 队列必须有界：一个行带是 width×256×channels 字节，32000 宽 RGBA 单带就 32.8 MB，
+// 深度 2 + 在飞 1 + 读侧 1 ≈ 4 带，峰值与源图总像素无关。
+//
+// 只用一个 worker：Sink 的降采样层靠 m_rows/m_written 顺序累积，多 worker 会让
+// 行带乱序到达并踩坏各层带缓冲。单线程已足够解耦（切块内部仍按列并行）。
+class AsyncBandSink : public RegionProvider::TileSink
+{
+public:
+    AsyncBandSink(Sink *inner, int depth)
+        : m_inner(inner), m_depth(qMax(1, depth))
+    {
+        m_worker = std::thread([this]() { run(); });
+    }
+
+    ~AsyncBandSink() override
+    {
+        // 析构必须先让 worker 退出并 join：否则后台线程会继续访问已释放的 inner。
+        abort();
+    }
+
+    AsyncBandSink(const AsyncBandSink &) = delete;
+    AsyncBandSink &operator=(const AsyncBandSink &) = delete;
+
+    bool wantsAlpha() const override { return m_inner->wantsAlpha(); }
+
+    void onBandReady(int level, int bandRows, const uchar *argb, int width) override
+    {
+        if (level != 0 || bandRows <= 0 || m_abort.load(std::memory_order_acquire)) {
+            return;
+        }
+        const size_t bytes = size_t(width) * size_t(bandRows) * size_t(m_inner->channels());
+        Band band;
+        band.level = level;
+        band.rows = bandRows;
+        band.width = width;
+        try {
+            band.data.resize(bytes);
+        } catch (const std::bad_alloc &) {
+            // 生产侧同样不能让异常逃进解码线程：发布失败，主循环按写盘失败停手。
+            publishFailure(QStringLiteral("band-out-of-memory"));
+            return;
+        }
+        std::memcpy(band.data.data(), argb, bytes);
+        {
+            QMutexLocker lock(&m_mutex);
+            // 背压：队列满就等 worker 腾位置，绝不让 inflate 无界跑在前面。
+            // worker 因异常退出后队列再也不会被消费，这里必须一并放行，否则
+            // 解码线程会永久卡在背压上（死锁）。
+            while (m_queue.size() >= size_t(m_depth) && !m_abort.load(std::memory_order_acquire)
+                   && !m_innerFailed.load(std::memory_order_acquire)) {
+                m_notFull.wait(&m_mutex);
+            }
+            if (m_abort.load(std::memory_order_acquire)
+                || m_innerFailed.load(std::memory_order_acquire)) {
+                return;
+            }
+            m_queue.push_back(std::move(band));
+        }
+        m_notEmpty.wakeOne();
+    }
+
+    bool isCancelled() const override
+    {
+        // 只反映「用户取消 / 调用方主动中止」。内层写盘失败绝不能折进来：
+        // 那会让 build() 返回 "cancelled"，上层静默不回落、删掉缓存目录，
+        // 还把 m_tilePreviewPath 永久锁在像素动作上。写盘失败走 failed()。
+        return m_abort.load(std::memory_order_acquire) || m_inner->isCancelled();
+    }
+
+    // 下游建层已失败：解码主循环据此尽早停手，原因由 build() 单独回报。
+    bool failed() const override
+    {
+        return m_innerFailed.load(std::memory_order_acquire);
+    }
+
+    // worker 抛异常时的原因（join 之后读）。内层 Sink 自己失败时为空。
+    QString workerError() const { return m_workerError; }
+
+    // 正常收尾：等队列排空，保证每个行带都喂进了 Sink。
+    void drain()
+    {
+        {
+            QMutexLocker lock(&m_mutex);
+            m_finishing = true;
+        }
+        m_notEmpty.wakeAll();
+        joinWorker();
+    }
+
+    // 异常收尾：丢弃未处理的行带尽快释放内存，不再喂 Sink。
+    void abort()
+    {
+        {
+            QMutexLocker lock(&m_mutex);
+            m_abort.store(true, std::memory_order_release);
+            m_queue.clear();
+        }
+        m_notFull.wakeAll();
+        m_notEmpty.wakeAll();
+        joinWorker();
+    }
+
+private:
+    // 生产侧（解码线程）与消费侧（worker）都可能发布失败，统一在锁内写，
+    // 只在 join 之后读。
+    void publishFailure(const QString &why)
+    {
+        QMutexLocker lock(&m_mutex);
+        if (m_workerError.isEmpty()) {
+            m_workerError = why;
+        }
+        m_innerFailed.store(true, std::memory_order_release);
+        // 生产侧可能正卡在背压上等 worker 腾位置：worker 已经不消费了，必须叫醒它。
+        m_notFull.wakeAll();
+    }
+
+    struct Band
+    {
+        int level = 0;
+        int rows = 0;
+        int width = 0;
+        std::vector<uchar> data;
+    };
+
+    void joinWorker()
+    {
+        if (m_worker.joinable()) {
+            m_worker.join();
+        }
+    }
+
+    void run()
+    {
+        for (;;) {
+            Band band;
+            {
+                QMutexLocker lock(&m_mutex);
+                while (m_queue.empty() && !m_finishing
+                       && !m_abort.load(std::memory_order_acquire)
+                       && !m_innerFailed.load(std::memory_order_acquire)) {
+                    m_notEmpty.wait(&m_mutex);
+                }
+                if (m_abort.load(std::memory_order_acquire)
+                    || m_innerFailed.load(std::memory_order_acquire)) {
+                    return;   // 已中止或已失败：不再消费剩余行带
+                }
+                if (m_queue.empty()) {
+                    return;   // m_finishing 且队列已空
+                }
+                band = std::move(m_queue.front());
+                m_queue.pop_front();
+            }
+            m_notFull.wakeOne();
+            // 后台线程里任何异常都不能逃出去：std::thread 的入口一旦抛，运行时直接
+            // std::terminate，整进程崩在「建层失败」这种可恢复的场景上。捕获后把失败
+            // 状态发布出去，主循环与 build() 走既有的「写盘失败」分支安全回落。
+            try {
+                m_inner->onBandReady(band.level, band.rows, band.data.data(), band.width);
+            } catch (const std::bad_alloc &) {
+                publishFailure(QStringLiteral("sink-out-of-memory"));
+                return;
+            } catch (const std::exception &e) {
+                publishFailure(QString::fromLatin1(e.what()));
+                return;
+            } catch (...) {
+                publishFailure(QStringLiteral("sink-unknown-exception"));
+                return;
+            }
+            // m_failed 只在 worker 与 join 之后的主线程读，这里由 worker 原子发布给
+            // inflate 主循环做提前停止，避免跨线程读非原子标志。
+            if (m_inner->failed()) {
+                m_innerFailed.store(true, std::memory_order_release);
+            }
+        }
+    }
+
+    Sink *m_inner = nullptr;
+    int m_depth = 2;
+    mutable QMutex m_mutex;
+    QWaitCondition m_notEmpty;
+    QWaitCondition m_notFull;
+    std::deque<Band> m_queue;
+    std::atomic<bool> m_abort{false};
+    std::atomic<bool> m_innerFailed{false};
+    QString m_workerError;   // 只在 join 之后读
+    bool m_finishing = false;
+    std::thread m_worker;
 };
 
 // 全览目标尺寸：与 RegionProvider::clampTarget 同口径（2048 框、等比、不放大）。
@@ -423,7 +728,7 @@ QSize overviewTarget(const QSize &src, const QSize &maxSize)
 // 调用方负责失败时持锁清理（guard.removeOnExit）。sink 内部的 finish() 也在这里做，
 // PNG/JPEG/BMP 三条路径共用同一提交口径。
 bool commitBuild(const TileStore::Key &key, const QSize &src, int levels, Sink *sink,
-                 const QImage &overview, int channels, qint64 imageCap, QString *err,
+                 const QImage &overview, qint64 imageCap, QString *err,
                  int minDiskLevel = 0)
 {
     if (sink->failed()) {
@@ -459,8 +764,11 @@ bool commitBuild(const TileStore::Key &key, const QSize &src, int levels, Sink *
     }
     m.complete = true;
     m.l0Complete = (minDiskLevel == 0);
-    m.alphaChecked = true;   // 首遍已实测 alpha / JPEG·BMP 静态无 alpha，都可信
-    m.channels = channels;
+    m.alphaChecked = true;   // 通道口径由头部事实决定（PNG colorType / JPEG·BMP 静态），可信
+    // #96 补充条款 3：manifest 的 channels 以「实际落盘结果」为准（PNG colorType 6
+    // 全不透明时是 3，出现透明像素时是 4），与逐块头里的 channels 口径一致。
+    const int outChannels = sink->manifestChannels();
+    m.channels = outChannels;
     m.minDiskLevel = qBound(0, minDiskLevel, qMax(0, levels - 1));
     m.rowsDoneL0 = (m.minDiskLevel == 0) ? rowsL0 : 0;
     m.builtAt = QDateTime::currentSecsSinceEpoch();
@@ -469,10 +777,16 @@ bool commitBuild(const TileStore::Key &key, const QSize &src, int levels, Sink *
     // 全览垫底帧：先落盘并验证，最后才写 complete manifest。
     // complete=1 是唯一的提交点，绝不出现「宣告完整却没有 overview.png」的目录。
     if (!overview.isNull()) {
+        // #96 补充条款 3：整图完全不透明时 overview 也去 alpha（3ch PNG），
+        // 与 manifest.channels==3 同一事实来源；有透明像素则原样保留 alpha。
+        QImage overviewOut = overview;
+        if (outChannels == 3 && overviewOut.hasAlphaChannel()) {
+            overviewOut = overviewOut.convertToFormat(QImage::Format_RGB32);
+        }
         const QString dir = TileStore::storeDir(key);
         const QString tmp = dir + QStringLiteral("/overview.png.tmp");
         const QString finalPath = dir + QStringLiteral("/overview.png");
-        if (!overview.save(tmp, "PNG")) {
+        if (!overviewOut.save(tmp, "PNG")) {
             if (err) *err = QStringLiteral("overview-save-failed");
             return false;
         }
@@ -516,6 +830,29 @@ bool commitBuild(const TileStore::Key &key, const QSize &src, int levels, Sink *
 }
 
 } // namespace
+
+void WholeImageReserve::release()
+{
+    // 原子交换：并发/重复调用只有第一次拿到非零额度，绝不会二次 releaseInFlight
+    // （二次释放会把别的任务的预留吃掉，并让 underflowCount() 变成非 0）。
+    const qint64 bytes = m_bytes.exchange(0, std::memory_order_acq_rel);
+    if (bytes > 0) {
+        DecodeService::instance().ledger().releaseInFlight(bytes);
+    }
+}
+
+std::shared_ptr<WholeImageReserve> makeWholeImageReserve(qint64 bytes)
+{
+    // 删除器 = 兜底释放：最后一个持有者析构时（build() 已返回、queued lambda 被丢弃、
+    // 窗口关闭等）额度必须归还，且与显式 release() 互斥（都走同一个原子交换）。
+    return std::shared_ptr<WholeImageReserve>(new WholeImageReserve(bytes),
+                                              [](WholeImageReserve *p) {
+        if (p) {
+            p->release();
+            delete p;
+        }
+    });
+}
 
 int levelCountFor(const QSize &source)
 {
@@ -595,10 +932,16 @@ void setTestPerImageCapBytes(qint64 capBytes)
     g_testCapBytes = qMax<qint64>(0, capBytes);
 }
 
-void setTestFirstPassError(const QString &error)
+void setTestDecodeError(const QString &error)
 {
     QMutexLocker lock(&g_stateMutex);
-    g_testFirstPassError = error;
+    g_testDecodeError = error;
+}
+
+void setTestSinkWriteError(const QString &error)
+{
+    QMutexLocker lock(&g_stateMutex);
+    g_testSinkWriteError = error;
 }
 
 bool enforceImageCap(const TileStore::Key &key, qint64 capBytes,
@@ -643,11 +986,14 @@ bool enforceImageCap(const TileStore::Key &key, qint64 capBytes,
 }
 
 bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
-           OverviewHandler onOverview, bool useIcc, const QSize &previewSize)
+           OverviewHandler onOverview, bool useIcc, const QSize &previewSize,
+           WholeImageHandler onWholeImage, qint64 wholeImageBudgetBytes,
+           ProgressHandler onProgress)
 {
     if (err) {
         err->clear();
     }
+    ProgressThrottle progress(std::move(onProgress));
     // 统一探测：PNG 第一刀规则不变；JPEG/BMP 按 M2 白名单与 ICC 开关判定。
     const TileRowPump::SourceInfo info = TileRowPump::probe(path, useIcc);
     if (!info.eligible) {
@@ -680,11 +1026,11 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
     const int levels = levelCountFor(src);
 
     qint64 imageCap = 0;
-    QString testFirstPassError;
+    QString testDecodeError;
     {
         QMutexLocker lock(&g_stateMutex);
         imageCap = g_testCapBytes;
-        testFirstPassError = g_testFirstPassError;
+        testDecodeError = g_testDecodeError;
     }
     if (imageCap <= 0) {
         imageCap = perImageCapBytes(fi.size(), src);
@@ -764,67 +1110,105 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
         budgetGuard.bytes = reserve;
     }
 
-    // —— PNG：两遍（首遍出全览并实测 alpha，第二遍带 sink 建层）——
+    // —— PNG：单遍（一次 inflate 同时出全览与全部瓦片）——
     if (info.format == TileRowPump::Format::Png) {
-        // K3 方案 A（用户拍板 / §12.3）：第一遍无 sink 轻量读（sink=nullptr 时
-        // RegionProvider 的带分配与 flushBand 全跳过，只剩 inflate + 降采样）。
-        // 一解出就立即 onOverview 回投首屏（Heavy 线程，Queued 由调用方做），
-        // 不等第二遍的 4500 块落盘。ReserveGuard 两遍串行单 guard，reserve/release
-        // 各一次；cancel 两遍共用。
-        QImage overview1;
-        QString ovErr1;
-        bool alpha1 = false;
-        overview1 = RegionProvider::readOverview(path, QSize(2048, 2048), &ovErr1, nullptr,
-                                                 &alpha1);
-        if (!testFirstPassError.isEmpty()) {
-            // 仅供 QA 注入首遍非取消失败的确定性钩子（默认空，生产零影响）。
-            overview1 = QImage();
-            ovErr1 = testFirstPassError;
-            alpha1 = false;
-        }
-        // 透明 PNG 走 4 B/px RGBA 瓦片（M1）；首遍没发现 alpha 的不透明图仍 3 B/px。
-        // 首遍一解出 alpha<255 就定下 channels=4，第二遍带 sink 保留 alpha 落盘。
-        const int channels = alpha1 ? 4 : 3;
-        if (overview1.isNull() && ovErr1 == QLatin1String("cancelled")) {
-            guard.removeOnExit();
-            if (err) *err = QStringLiteral("cancelled");
-            return false;
-        }
-        // 首遍非取消原因失败时 alpha 结论不可靠：RGBA 若继续走第二遍会 strip alpha，
-        // 以 alphaChecked=true 落成不透明瓦片。宁可回落整图，绝不误标。
-        if (info.pngColorType == 6 && overview1.isNull()) {
+        // #90：原先是「首遍无 sink 出全览 + 实测 alpha，第二遍带 sink 建层」，
+        // 同一张 PNG 完整 inflate 两遍。inflate 只能单核顺序走，第二遍纯属白烧。
+        // 通道口径改按 PNG 头判定：tileEligible 只放行 colorType 0/2/6 且拒绝 tRNS，
+        // 所以「有没有 alpha 通道」是头部事实，不需要花一遍解码去实测。
+        // 全不透明的 RGBA 也按 4ch 落盘：deflate 对全 255 的 alpha 压缩率极高，
+        // 几乎零膨胀，换来彻底砍掉第二遍。
+        if (!testDecodeError.isEmpty()) {
+            // 仅供 QA 注入解码失败的确定性钩子（默认空，生产零影响）。
             guard.removeOnExit();
             if (err) {
-                *err = ovErr1.isEmpty()
-                           ? QStringLiteral("overview-first-pass-failed")
-                           : QStringLiteral("overview-first-pass-failed: %1").arg(ovErr1);
+                *err = QStringLiteral("png-decode-failed: %1").arg(testDecodeError);
             }
             return false;
         }
-        // 其它错误不直接失败：落回第二遍带 sink 路径保 A8（overview 缺失时降级跳过落盘）。
-        if (onOverview && !overview1.isNull() && !(cancel && cancel->load())) {
-            onOverview(overview1);
-        }
-
-        // 第二遍原样重建 Sink + 带 sink 的 readOverview（单遍 inflate 建层）。
+        const int channels = (info.pngColorType == 6) ? 4 : 3;
         const int minDiskLevel = chooseMinDiskLevel(src, levels, channels, imageCap,
                                                     /*supportsOnDemand=*/false);
-        Sink sink(key, src, levels, cancel, channels, minDiskLevel);
-        QString ovErr;
-        const QImage overview2 = RegionProvider::readOverview(path, QSize(2048, 2048),
-                                                              &ovErr, &sink);
-        if (overview2.isNull() && ovErr == QLatin1String("cancelled")) {
-            guard.removeOnExit();   // 取消：不留半成品（guard 持锁删除后再解锁）
-            if (err) *err = QStringLiteral("cancelled");
-            return false;
+        // #96 补充条款 3：只有 PNG colorType 6（带 alpha 通道）才按块自适应 3ch/4ch。
+        // 命中判据对 PNG 是动态的（requiredChannels==0），manifest 写成 3 也能正常命中；
+        // JPEG/BMP/TIFF 的通道数静态已知，绝不能自适应（否则 manifestReadyForHit 永远不匹配）。
+        const bool adaptAlpha = info.pngColorType == 6;
+        Sink sink(key, src, levels, cancel, channels, minDiskLevel, adaptAlpha);
+        // #96 轨道一：预算内整图直出。整图与瓦片共用同一遍 inflate，只是多写一张
+        // 全分辨率位图；超预算就不传指针，行为与单遍流式完全一致。
+        //
+        // 额度生命周期：预留成功后额度由「令牌」持有，绝不在 build() 返回时就地归还
+        // ——那一刻整图只被 onWholeImage 的 queued lambda 持有，账本上还没有任何一笔
+        // 接管账，先还额度就会留下一段无账窗口。令牌随整图一起交给接管方，由接管方
+        // 完成接管后显式 release()；任何提前 return / 回调未发生 / 回调被丢弃的出口
+        // 都由令牌的删除器兜底释放，原子交换保证恰好一次。
+        QImage whole;
+        QImage *wholePtr = nullptr;
+        std::shared_ptr<WholeImageReserve> wholeReserve;
+        if (onWholeImage && wholeImageBudgetBytes > 0) {
+            const qint64 est = qint64(src.width()) * qint64(src.height()) * 4;
+            if (est > 0 && est <= wholeImageBudgetBytes) {
+                // 令牌先于预留构造（bytes=0），预留成功后只做 adopt（无分配、不抛），
+                // 预留失败时令牌持 0 额度、析构不释放。
+                wholeReserve = makeWholeImageReserve(0);
+                if (DecodeService::instance().ledger().reserveInFlight(est)) {
+                    wholeReserve->adopt(est);
+                    wholePtr = &whole;
+                }
+            }
         }
-        // overview1 已回投首屏；overview.png 用 overview1 落盘，保证首屏帧与
-        // 缓存垫底帧完全一致；第二遍的 overview2 只用于校验带 sink 路径成功。
-        if (!commitBuild(key, src, levels, &sink, overview1, channels, imageCap, err,
+        // 行带深度 2：见 AsyncBandSink 的峰值说明（32000 宽 RGBA 约 4 带 ≈ 131 MB，
+        // 与源图总像素无关）。
+        AsyncBandSink asyncSink(&sink, 2);
+        QString ovErr;
+        // 进度：PNG 的 inflate 是整个冷开的绝对大头（16–18 s），先报到 95%，
+        // 余下的切块落盘在 commitBuild 之后补 100%，避免进度条提前「满格」。
+        const QImage overview = RegionProvider::readOverview(
+            path, QSize(2048, 2048), &ovErr, &asyncSink, nullptr, wholePtr,
+            [&progress](int pct) { progress.report(pct * 95 / 100); });
+        if (overview.isNull()) {
+            // 全览为空 = 这一遍没走完。停手原因必须按「写盘失败 → 取消 → 其他」的
+            // 顺序判：写盘失败一旦被当成取消，上层会静默不回落、删掉缓存目录，
+            // 并把 m_tilePreviewPath 永久锁在像素动作上（旋转/导出再也点不动）。
+            asyncSink.abort();
+            guard.removeOnExit();
+            if (sink.failed()) {
+                if (err) *err = sink.error();
+                return false;
+            }
+            if (!asyncSink.workerError().isEmpty()) {
+                if (err) *err = asyncSink.workerError();
+                return false;
+            }
+            if (ovErr == QLatin1String("cancelled") || (cancel && cancel->load())) {
+                if (err) *err = QStringLiteral("cancelled");
+                return false;
+            }
+            if (err) *err = ovErr.isEmpty() ? QStringLiteral("overview-null") : ovErr;
+            return false;   // 令牌随作用域析构释放：所有失败出口同样恰好一次
+        }
+        // inflate 一结束就回投首帧：不等后台把剩余行带切块落盘。
+        // 轨道一命中时首帧直接是 1:1 整图；否则是 2048 全览。
+        if (!(cancel && cancel->load())) {
+            if (wholePtr && !whole.isNull()) {
+                // 交接：令牌的所有权交给接管方（本地立刻 reset，避免 build() 返回时
+                // 把它当成最后一个持有者而提前释放）。接管方未保留令牌时引用计数归零，
+                // 删除器照样释放一次。
+                onWholeImage(whole, wholeReserve);
+                wholeReserve.reset();
+            } else if (onOverview && !overview.isNull()) {
+                onOverview(overview);
+            }
+        }
+        asyncSink.drain();
+        // commitBuild 会先查 sink->failed() 回报真实写盘错误，再校验每层行数；
+        // 全览为空时降级为「行数不齐」，绝不会写出 complete=1 的残缺金字塔。
+        if (!commitBuild(key, src, levels, &sink, overview, imageCap, err,
                          minDiskLevel)) {
             guard.removeOnExit();
             return false;
         }
+        progress.report(100);
         return true;
     }
 
@@ -1033,6 +1417,8 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
         }
         sink.onBandReady(0, n, band.data(), width);
         rowsRead += n;
+        // #96 冷开进度：JPEG/BMP/条带 TIFF 的流式遍同样报到 95%，收尾补 100%。
+        progress.report(int(qint64(rowsRead) * 95 / qMax(1, height)));
         if (sink.isCancelled()) {
             cancelled = true;
             break;
@@ -1058,11 +1444,12 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
         // 采样判据被破坏/分配失败：按 A8 降级跳过 overview 落盘，仍可写 complete 瓦片。
         overview = QImage();
     }
-    if (!commitBuild(key, src, levels, &sink, overview, channels, imageCap, err,
+    if (!commitBuild(key, src, levels, &sink, overview, imageCap, err,
                      minDiskLevel)) {
         guard.removeOnExit();
         return false;
     }
+    progress.report(100);
     return true;
 }
 

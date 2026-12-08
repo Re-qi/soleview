@@ -101,6 +101,9 @@ private:
     bool acquireReadHandle(ReadHandle *out);
     void releaseReadHandle(const ReadHandle &h);
     void closeReadHandles();
+    // 测试接缝：并发借还单测直接锤 acquire/release（不经 requestTile 队列）。
+    // 借还本身只有微秒级窗口，夹在真实读块之间压不出来，必须空转放大。
+    friend struct PyramidEnginePoolAccess;
 
     static quint64 tileKey(int level, int tx, int ty);
 
@@ -122,7 +125,9 @@ private:
     // 之前只有一把 m_tif + m_ioMutex，视口内多块瓦片的异步请求被串成一条线。
     // 现在每个并发 worker 独占一把**独立**只读 TIFF*（各自 QFile 回调 + 各自的
     // 当前目录缓存），彼此零共享，libtiff 不跨线程共用任何状态。
-    // 池本身只在 GUI 线程借还（acquire/release），句柄只被借出的那个 worker 用。
+    // 借还发生在 DecodeService 的 Heavy worker 线程（pumpTileQueue），最多 4 个并发，
+    // 因此池本身必须由 m_readPoolMutex 保护：既防止两个 worker 同时看到 !inUse 而
+    // 拿到同一把 TIFF*，也防止 push_back 扩容时别的线程正在遍历。
     struct PooledHandle
     {
         QFile *file = nullptr;
@@ -132,6 +137,8 @@ private:
         bool inUse = false;
     };
     std::vector<PooledHandle> m_readPool;
+    // 池锁与 m_ioMutex 分开：池化句柄的借还只锁池本身，绝不把并发读块串行化。
+    mutable QMutex m_readPoolMutex;
     QString m_path;   // 池内句柄按需打开时用
     // 并发上限：不超过物理核的一半，且最多 4 把——瓦片请求是 IO+解压混合，
     // 再多只会抢带宽与内存预算（每把句柄都要独立的瓦片 raster 缓冲）。
