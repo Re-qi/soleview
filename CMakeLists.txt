@@ -42,6 +42,55 @@ if(PkgConfig_FOUND)
     pkg_check_modules(LIBPNG QUIET IMPORTED_TARGET libpng)
 endif()
 
+# ---------------------------------------------------------------------------
+# #96 补充条款 1：zlib-ng（ZLIB_COMPAT=ON）独立静态库。
+#
+# 静态 libpng16.a 需要 classic zlib 符号（inflate/deflate/crc32 …）；MSYS2 里的
+# libz.a 随发行版升级不可控，而 zlib-ng 原生 API 构建只导出 zng_*，与 libpng 不兼容。
+# 这里从随仓源码（third_party/zlib-ng，2.3.3）以 compat 模式编一份静态库，只供
+# 自研 libpng 路径使用：
+#   * 不修改、不替换共享 msys64/mingw64/bin/zlib1.dll（发布包与其它 DLL 都不受影响）；
+#   * 不新增运行时 DLL（静态链接进 exe）；
+#   * 源码随仓，不硬编码任何绝对路径。
+#
+# BUILD_SHARED_LIBS / BUILD_TESTING / ZLIB_COMPAT 都以**普通变量**传给子目录
+# （zlib-ng 自己 cmake_minimum_required 到 3.31，CMP0077 NEW 会尊重普通变量），
+# 因此既不会给主工程开关测试、也不会去拉 gtest；父作用域的值原样恢复。
+# ---------------------------------------------------------------------------
+set(SOLEVIEW_ZLIB_COMPAT_TARGET "")
+if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/zlib-ng/CMakeLists.txt")
+    enable_language(C)
+    set(_sv_had_build_testing FALSE)
+    if(DEFINED BUILD_TESTING)
+        set(_sv_saved_build_testing "${BUILD_TESTING}")
+        set(_sv_had_build_testing TRUE)
+    endif()
+    set(_sv_saved_shared_libs "${BUILD_SHARED_LIBS}")
+    set(BUILD_TESTING OFF)
+    set(BUILD_SHARED_LIBS OFF)
+    set(ZLIB_COMPAT ON)
+    set(ZLIB_ENABLE_TESTS OFF)
+    set(WITH_GTEST OFF)
+    set(WITH_BENCHMARKS OFF)
+    set(WITH_BENCHMARK_APPS OFF)
+    set(WITH_FUZZERS OFF)
+    add_subdirectory(third_party/zlib-ng "${CMAKE_CURRENT_BINARY_DIR}/zlib-ng"
+                     EXCLUDE_FROM_ALL)
+    set(SOLEVIEW_ZLIB_COMPAT_TARGET zlib-ng)
+    set(BUILD_SHARED_LIBS "${_sv_saved_shared_libs}")
+    if(_sv_had_build_testing)
+        set(BUILD_TESTING "${_sv_saved_build_testing}")
+    else()
+        unset(BUILD_TESTING)
+    endif()
+    unset(_sv_saved_shared_libs)
+    unset(_sv_saved_build_testing)
+    unset(_sv_had_build_testing)
+    message(STATUS "zlib-ng (ZLIB_COMPAT=ON, static): 由 third_party/zlib-ng 源码构建")
+else()
+    message(STATUS "zlib-ng 源码缺失：PNG 路径回退 MSYS2 libz.a")
+endif()
+
 # libpng 优先静态链接，避免发布包新增 libpng16.dll（pkg-config 的 -lpng16 会优先
 # 选中 import lib libpng16.dll.a）。主程序与 imagecache 测试共用这两个变量。
 set(SOLEVIEW_PNG_LIBS "")
@@ -51,7 +100,10 @@ if(LIBPNG_FOUND)
                  PATHS ${LIBPNG_LIBRARY_DIRS} NO_DEFAULT_PATH)
     find_library(Z_STATIC_LIB NAMES libz.a
                  PATHS ${LIBPNG_LIBRARY_DIRS} NO_DEFAULT_PATH)
-    if(PNG_STATIC_LIB AND Z_STATIC_LIB)
+    if(PNG_STATIC_LIB AND SOLEVIEW_ZLIB_COMPAT_TARGET)
+        # 静态 libpng + 自研 compat 静态 zlib-ng（优先，切断对 MSYS2 libz.a 的依赖）。
+        set(SOLEVIEW_PNG_LIBS ${PNG_STATIC_LIB} ${SOLEVIEW_ZLIB_COMPAT_TARGET})
+    elseif(PNG_STATIC_LIB AND Z_STATIC_LIB)
         set(SOLEVIEW_PNG_LIBS ${PNG_STATIC_LIB} ${Z_STATIC_LIB})
     else()
         set(SOLEVIEW_PNG_LIBS PkgConfig::LIBPNG)
@@ -140,6 +192,9 @@ add_executable(soleview WIN32
     src/DecodeService.h
     src/MemoryBudgetLedger.cpp
     src/MemoryBudgetLedger.h
+    # #96：四档性能预算与冷开整图直出闸门（纯函数）
+    src/PerfBudget.cpp
+    src/PerfBudget.h
     src/ImageProbe.cpp
     src/ImageProbe.h
     src/MappedFile.h
@@ -644,6 +699,15 @@ if(BUILD_TESTING)
     add_test(NAME decodelimits.pure COMMAND soleview-decodelimits-test)
     soleview_reset_integrity_label(soleview-decodelimits-test)
 
+    # #96：四档性能预算与冷开整图直出闸门（纯函数，只需 QSize）。
+    add_executable(soleview-perfbudget-test
+        tests/unit/perf_budget_test.cpp
+        src/PerfBudget.cpp)
+    target_include_directories(soleview-perfbudget-test PRIVATE src)
+    target_link_libraries(soleview-perfbudget-test PRIVATE Qt6::Core)
+    add_test(NAME perfbudget.pure COMMAND soleview-perfbudget-test)
+    soleview_reset_integrity_label(soleview-perfbudget-test)
+
     # S2.5：MemoryBudgetLedger 三档内存账本纯逻辑（选档/预留/越界淘汰/释放）。
     add_executable(soleview-memorybudget-test
         tests/unit/memory_budget_ledger_test.cpp
@@ -826,6 +890,11 @@ if(BUILD_TESTING)
             ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
             TIMEOUT 120
         )
+        # #96 补充条款 1：超限只软绘、不销毁画布。这一条要真的构造 QRhiWidget，
+        # offscreen 平台没有 D3D11（构造即不可用），所以单开一个不带 offscreen 的
+        # 入口；不带平台插件时 Qt 用真实 windows 平台，窗口不 show、不初始化 GPU。
+        add_test(NAME rhitile.texturelimit COMMAND soleview-rhitile-test --texture-limit)
+        set_tests_properties(rhitile.texturelimit PROPERTIES TIMEOUT 60)
         soleview_reset_integrity_label(soleview-rhitile-test)
     endif()
 
@@ -850,6 +919,15 @@ if(BUILD_TESTING)
             -DSOLEVIEW_FIXTURE_TOOL=$<TARGET_FILE:soleview-tiffstriptile-test>
             -P ${CMAKE_SOURCE_DIR}/tests/tiff_preview_switch.cmake)
     set_tests_properties(tiff-preview-switch PROPERTIES TIMEOUT 180)
+
+    # #96：设置页「性能预算」四档 + 缓存大小联动的离屏行为回归（实例化 SettingsDialog）。
+    add_test(NAME perf-budget-settings
+        COMMAND ${CMAKE_COMMAND}
+            -DSOLEVIEW_EXE=$<TARGET_FILE:soleview>
+            -DSOLEVIEW_SOURCE_DIR=${CMAKE_SOURCE_DIR}
+            -DSOLEVIEW_WORK_ROOT=${CMAKE_BINARY_DIR}/ctest-perfbudget
+            -P ${CMAKE_SOURCE_DIR}/tests/perf_budget_settings.cmake)
+    set_tests_properties(perf-budget-settings PROPERTIES TIMEOUT 180)
 
     # #50：异步删除纯逻辑（提示文案映射 / 防重复状态机 / 延迟 env），不依赖 COM。
     add_executable(soleview-async-trash-test
