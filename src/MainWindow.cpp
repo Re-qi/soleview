@@ -4321,10 +4321,12 @@ QMenu *MainWindow::buildContextMenu()
 namespace {
 // 应用内右键菜单「是否有可显示项」（派单 2026-11-20 Q6）：递归跳过分隔线，
 // 子菜单以其内部非空为准；五个根组全关时会得到「空壳 + 空快捷行」，此时不弹。
+// #92：顶部快捷区占位动作（CtxMenu::kQuickSpacerProp）不是可见项，必须跳过，
+// 否则根组全关时会被它判成「有内容」而弹出空面板。
 bool appMenuHasVisibleItem(QMenu *m)
 {
     for (QAction *a : m->actions()) {
-        if (!a || a->isSeparator() || !a->isVisible()) {
+        if (!a || a->isSeparator() || !a->isVisible() || CtxMenu::isQuickSpacer(a)) {
             continue;
         }
         if (QMenu *sub = a->menu()) {
@@ -4336,6 +4338,19 @@ bool appMenuHasVisibleItem(QMenu *m)
         return true;
     }
     return false;
+}
+
+// 探针/遍历用：去掉顶部快捷区占位后的动作视图，下标语义与旧版一致
+//（旧的 padding-top 方案里 actions() 本来就没有这一项）。
+QList<QAction *> appMenuBodyActions(QMenu *m)
+{
+    QList<QAction *> out;
+    for (QAction *a : m->actions()) {
+        if (!CtxMenu::isQuickSpacer(a)) {
+            out.append(a);
+        }
+    }
+    return out;
 }
 } // namespace
 
@@ -9616,16 +9631,18 @@ void MainWindow::runSmokeCommand(const QString &cmd)
         bool ok = true;
         for (int i = 0; ok && i + 1 < idxs.size(); ++i) {
             const int k = idxs.at(i).toInt();
-            if (k < 0 || k >= cur->actions().size() || !cur->actions().at(k)->menu()) {
+            const QList<QAction *> body = appMenuBodyActions(cur);
+            if (k < 0 || k >= body.size() || !body.at(k)->menu()) {
                 ok = false;
                 break;
             }
-            cur = cur->actions().at(k)->menu();
+            cur = body.at(k)->menu();
         }
         const int last = ok ? idxs.last().toInt() : -1;
-        if (ok && last >= 0 && last < cur->actions().size()) {
+        const QList<QAction *> body = appMenuBodyActions(cur);
+        if (ok && last >= 0 && last < body.size()) {
             cur->popup(mapToGlobal(QPoint(width() / 2 - 120, height() / 3)));
-            cur->setActiveAction(cur->actions().at(last));
+            cur->setActiveAction(body.at(last));
         }
         }
     }
@@ -9858,7 +9875,7 @@ void MainWindow::runSmokeCommand(const QString &cmd)
                 menu->setQuickFocus(path.mid(1).toInt());
             } else {
                 const int k = path.toInt();
-                const QList<QAction *> acts = menu->actions();
+                const QList<QAction *> acts = appMenuBodyActions(menu);
                 if (k >= 0 && k < acts.size()) {
                     menu->setActiveAction(acts.at(k));
                 }
@@ -11041,7 +11058,7 @@ void MainWindow::runSmokeCommand(const QString &cmd)
             ts.setEncoding(QStringConverter::Utf8);
             menu->ensurePolished();
             menu->adjustSize();
-            const QList<QAction *> acts = menu->actions();
+            const QList<QAction *> acts = appMenuBodyActions(menu);
             ts << "count=" << acts.size()
                << " topmostFlag=" << (actualTopmost() ? 1 : 0)
                << " menusize=" << menu->size().width() << 'x' << menu->size().height()
@@ -11049,7 +11066,8 @@ void MainWindow::runSmokeCommand(const QString &cmd)
             int seq = 0;
             const std::function<void(QMenu *, int, const QString &)> dump =
                 [&](QMenu *m, int depth, const QString &path) {
-                    const QList<QAction *> acts = m->actions();
+                    // #92：跳过顶部快捷区占位，路径下标与旧版（无占位动作）一致。
+                    const QList<QAction *> acts = appMenuBodyActions(m);
                     for (int i = 0; i < acts.size(); ++i) {
                         QAction *a = acts.at(i);
                         const QString here = path + QString::number(i);
@@ -11536,7 +11554,7 @@ void MainWindow::runSmokeCommand(const QString &cmd)
             ctxWidth = ctx->width();
             std::function<void(QMenu *)> collect = [&](QMenu *m) {
                 for (QAction *a : m->actions()) {
-                    if (a->isSeparator()) {
+                    if (a->isSeparator() || CtxMenu::isQuickSpacer(a)) {
                         continue;
                     }
                     const QString id = a->property(CtxMenu::kIdProp).toString();
