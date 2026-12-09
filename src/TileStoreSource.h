@@ -113,6 +113,14 @@ public:
     // 不碰坏块计数；provisional 期没有任何磁盘任务在飞，故无陈旧在飞任务。
     void commitDiskLevels();
 
+    // #104 阶段二（GUI 线程）：把冷开时那份「临时清单」换成真正落盘的清单，并放行磁盘读。
+    // 几何（source / 逐层尺寸）必须与建源时的临时清单完全一致——临时清单本来就是按
+    // TileBuilder 的同一套纯函数算出来的，一致才是常态；不一致说明建层走了别的口径，
+    // 此时返回 false，调用方退回「整源重建」，绝不原地换几何。
+    // 成功返回 true：此后 builtAt / channels / minDiskLevel 都以落盘清单为准
+    // （A10② 的失效代次必须用真实 builtAt，否则 invalidateGeneration 会因代次不符跳过）。
+    bool adoptBuiltManifest(const TileStore::Manifest &built);
+
 signals:
     // A10②：连续坏块（不同的块）达到 kConsecutiveBadThreshold 时在 GUI 线程发一次。
     // 参数为该源缓存的完整键 + 建层时间；接收方按此精确失效这一代，不碰新缓存/源图。
@@ -172,6 +180,10 @@ private:
 
     TileStore::Key m_key;
     TileStore::Manifest m_manifest;
+    // m_manifest 会被 adoptBuiltManifest() 在 GUI 线程整体换掉，而 warmViewport 在 Heavy
+    // 线程读它（channels / readTile 的 key），所以换与读都必须持锁。GUI 线程内部的
+    // 读写（pumpDiskQueue / pumpOnDemandQueue / noteBadTile）不需要锁。
+    mutable QMutex m_manifestMutex;
     PyramidInfo m_info;
     QImage m_overview;
     PyramidTileCache m_cache;

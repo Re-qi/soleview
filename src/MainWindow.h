@@ -35,6 +35,7 @@ class LivePhotoChip;
 class ImageCache;
 class PyramidEngine;
 class ITileSource;
+class TileStoreSource;
 namespace TileRowPump { struct SourceInfo; }
 namespace TileStore { struct Key; struct Manifest; }
 namespace TileBuilder { class WholeImageReserve; }
@@ -691,6 +692,10 @@ private:
     bool m_tileL0FallbackDone = false;   // L0 缺失时每会话仅 1 次整图回退
     bool m_pngL0Complete = false;        // 当前瓦片源 L0 是否全量落盘
     bool m_tileOnDemandL0 = false;       // 当前瓦片源 L0 走按需流式（manifest.minDiskLevel>0）
+    // #104：已提前装源（provisional 磁盘闸门未放行）的图路径；空 = 没有。
+    // 期间该图走「全层按需」，installPngTile 命中它时只换清单，不重建源。
+    QString m_provisionalTilePath;
+    std::weak_ptr<TileStoreSource> m_provisionalTile;
     bool pyramidActive() const;
     bool tileManagedActive() const;
     QSize currentImageLogicalSize() const;
@@ -704,6 +709,15 @@ private:
     void installPngTile(const QString &path, const TileStore::Key &key,
                         const TileStore::Manifest &manifest, int seq, bool warm,
                         qint64 storeLoadMs = -1, qint64 overviewMs = -1);
+    // #104 阶段二：条带 TIFF 冷开提前装源。建层未完成时先拿稀疏预览当垫底帧把
+    // TileStoreSource 装上，磁盘闸门顶到「全层按需」（一行磁盘都不碰）。
+    // 建层完成后由 installPngTile 的 adopt 分支换清单 + 放行磁盘读，不再重建源。
+    bool installProvisionalTile(const QString &path, const TileStore::Key &key,
+                                const TileRowPump::SourceInfo &info, const QImage &preview,
+                                bool useIcc, int seq);
+    // 装源公共接线：账本淘汰器 + tileFailed 提示 + A10② 整代失效。
+    // installPngTile 与 installProvisionalTile 共用同一份，避免两套失效口径。
+    void wireTileSource(const std::shared_ptr<TileStoreSource> &src, int seq);
     // A9：按 showImage 的 fitAfter 分支预测本次装图落定后的有效倍率。warm 必须先于
     // showImage，不能拿当前画布（上一张图）的场景坐标算层/块；返回 <=0 表示无法预测。
     qreal projectedTileZoom(const QString &path, const QSize &sourceSize) const;

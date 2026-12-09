@@ -83,6 +83,30 @@ void TileStoreSource::commitDiskLevels()
     m_diskFloor.store(qMax(0, m_manifest.minDiskLevel), std::memory_order_release);
 }
 
+bool TileStoreSource::adoptBuiltManifest(const TileStore::Manifest &built)
+{
+    if (m_diskCommitted) {
+        return false;   // 已放行过磁盘读的源绝不能被换清单（闸门只降不升）
+    }
+    if (built.source != m_info.size() || built.levels.size() != m_info.levels.size()) {
+        return false;
+    }
+    for (int i = 0; i < built.levels.size(); ++i) {
+        const TileStore::LevelDesc &d = built.levels.at(i);
+        const PyramidLevel &lv = m_info.levels.at(i);
+        if (d.width != lv.width || d.height != lv.height) {
+            return false;
+        }
+    }
+    {
+        QMutexLocker lock(&m_manifestMutex);
+        m_manifest = built;
+    }
+    // 闸门必须在清单换好之后才降：Heavy 线程只有在闸门放行后才会走 readTile 读新清单。
+    commitDiskLevels();
+    return true;
+}
+
 bool TileStoreSource::coveredByOnDemandBand(int level, int tx, int ty) const
 {
     for (const OnDemandBandReq &f : m_onDemandInflight) {
@@ -542,13 +566,19 @@ void TileStoreSource::warmViewport(int level, const PyramidMath::TileSpan &span,
         return;
     }
     const quint64 generation = self->m_generation.load(std::memory_order_acquire);
+    // 清单可能被 GUI 线程的 adoptBuiltManifest() 换掉：Heavy 线程必须持锁取快照。
+    TileStore::Manifest manifest;
+    {
+        QMutexLocker lock(&self->m_manifestMutex);
+        manifest = self->m_manifest;
+    }
     QVector<QPair<int, int>> coords;
     QVector<QImage> tiles;
     QVector<QPair<int, int>> badCoords;
     // 按需层没有磁盘瓦片：在本次 Heavy 调用里用**函数局部**的条带泵现解现投。
     // 泵随函数返回析构 → 句柄立刻关闭，不占用源文件、不留任何跨请求状态。
     if (self->isOnDemandLevel(level)) {
-        const int channels = (self->m_manifest.channels == 4) ? 4 : 3;
+        const int channels = (manifest.channels == 4) ? 4 : 3;
         const QSize sourceSize = self->m_info.size();
         const bool useIcc = self->m_useIcc;
         bool opened = false;
@@ -587,7 +617,7 @@ void TileStoreSource::warmViewport(int level, const PyramidMath::TileSpan &span,
     for (int ty = span.ty0; ty <= span.ty1; ++ty) {
         for (int tx = span.tx0; tx <= span.tx1; ++tx) {
             QString err;
-            const QImage tile = TileStore::readTile(self->m_manifest, level, tx, ty, &err);
+            const QImage tile = TileStore::readTile(manifest, level, tx, ty, &err);
             if (tile.isNull()) {
                 badCoords.append(qMakePair(tx, ty));
                 continue;

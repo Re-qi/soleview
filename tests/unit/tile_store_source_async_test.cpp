@@ -457,6 +457,69 @@ void testLedger(const Fixture &fx)
     printOk("ledger");
 }
 
+// ——————————————————————————————————————————————————————————————
+// 6. #104 阶段二：冷开 provisional（闸门顶到全层按需）→ commit 换清单放行磁盘读。
+// ——————————————————————————————————————————————————————————————
+void testProvisionalAdopt(const Fixture &fx)
+{
+    // 临时清单：几何与落盘清单同一套纯函数；minDiskLevel 真值未定，先写 0，
+    // 靠 holdDiskLevels() 把闸门顶到「全层按需」。
+    TileStore::Manifest provisional;
+    provisional.key = fx.key;
+    provisional.source = fx.manifest.source;
+    const int levels = TileBuilder::levelCountFor(fx.manifest.source);
+    for (int l = 0; l < levels; ++l) {
+        const QSize ls = TileBuilder::levelSize(fx.manifest.source, l);
+        TileStore::LevelDesc d;
+        d.width = ls.width();
+        d.height = ls.height();
+        d.cols = (d.width + TileStore::kTileSize - 1) / TileStore::kTileSize;
+        d.rows = (d.height + TileStore::kTileSize - 1) / TileStore::kTileSize;
+        provisional.levels.append(d);
+    }
+    provisional.channels = fx.manifest.channels;
+    provisional.complete = false;
+    provisional.l0Complete = false;
+
+    auto src = std::make_shared<TileStoreSource>(fx.key, provisional, QImage(), 0);
+    src->holdDiskLevels();
+    for (int l = 0; l < levels; ++l) {
+        CHECK(src->isOnDemandLevel(l));   // 每一层都按需
+    }
+    // provisional 期取块：一行磁盘都不碰（半写瓦片读不到，也不会把「还没写」记成坏块）。
+    CHECK(src->cachedTile(0, 0, 0).isNull());
+    CHECK(src->pendingDiskReads() == 0);
+    CHECK(src->inflightDiskReads() == 0);
+    CHECK(waitUntil([&]() { return src->inflightOnDemandBands() == 0; }));
+    CHECK(src->pendingDiskReads() == 0);
+    CHECK(src->consecutiveBadBlocks() == 0);
+    CHECK(!src->invalidationRequested());
+
+    // commit：换清单 + 放行磁盘读，闸门降到落盘清单的 minDiskLevel。
+    CHECK(src->adoptBuiltManifest(fx.manifest));
+    CHECK(!src->isOnDemandLevel(0));
+    CHECK(src->cachedTile(0, 0, 0).isNull());   // 转后台异步读盘
+    CHECK(waitIdle(src));
+    CHECK(!src->cachedTile(0, 0, 0).isNull());
+    // 闸门只降不升：已放行过的源绝不能再被换清单。
+    CHECK(!src->adoptBuiltManifest(fx.manifest));
+
+    // 几何不一致的清单必须被拒绝，闸门保持不动。
+    auto mismatched = std::make_shared<TileStoreSource>(fx.key, provisional, QImage(), 0);
+    mismatched->holdDiskLevels();
+    TileStore::Manifest wrong = fx.manifest;
+    wrong.levels[0].width += 1;
+    CHECK(!mismatched->adoptBuiltManifest(wrong));
+    CHECK(mismatched->isOnDemandLevel(0));
+
+    // 已放行过磁盘读的普通源同样拒绝换清单。
+    auto committed = std::make_shared<TileStoreSource>(fx.key, fx.manifest, QImage(), 0);
+    committed->commitDiskLevels();
+    CHECK(!committed->adoptBuiltManifest(fx.manifest));
+
+    printOk("provisional-adopt");
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -486,6 +549,13 @@ int main(int argc, char **argv)
         CHECK(fx.ok);
         if (fx.ok) {
             testLedger(fx);
+        }
+    }
+    {
+        Fixture fx(QStringLiteral("provisional"));
+        CHECK(fx.ok);
+        if (fx.ok) {
+            testProvisionalAdopt(fx);
         }
     }
 
