@@ -5210,6 +5210,9 @@ void MainWindow::loadAsync(const QString &path, bool preempt)
     m_iccFallbackPath.clear();
     m_pngL0Complete = false;
     m_tileOnDemandL0 = false;
+    // #104：换图即作废上一张的提前装源标记（源本身随画布项一起退场）。
+    m_provisionalTilePath.clear();
+    m_provisionalTile.reset();
     // K3 T4：PNG 首建在飞若被切图打断，置取消令牌让 build() 在 256 行带边界停下。
     if (m_pngCancel) {
         m_pngCancel->store(true);
@@ -5470,6 +5473,11 @@ bool MainWindow::tileManagedActive() const
 void MainWindow::fallbackFromTile(const QString &path, const QSize &sourceSize, int seq,
                                   const QString &reason)
 {
+    // #104：这张图若已提前装源（provisional），建层失败时源停在「全层按需」——
+    // 用户仍能缩放浏览，绝不能把它拆掉换成空白/报错页。
+    const bool provisional = !m_provisionalTilePath.isEmpty() && m_provisionalTilePath == path;
+    m_provisionalTilePath.clear();
+    m_provisionalTile.reset();
     m_pngL0Complete = false;
     m_tileOnDemandL0 = false;
     // 建层没成：进度条立刻清零隐藏（失败/取消都不留半格）。
@@ -5483,6 +5491,15 @@ void MainWindow::fallbackFromTile(const QString &path, const QSize &sourceSize, 
         m_pyramidPath.clear();
         m_cache->setTileManaged(path, false);
         m_cache->requestFull(path, m_lastPreviewSize, true, false);
+        return;
+    }
+    if (provisional) {
+        // 超整图门限 + 已提前装源：保留按需源与画布项，只在状态栏说明建层没成。
+        PerfProbe::mark(seq, "tile-fallback-provisional", reason.toUtf8().constData());
+        if (m_loadWaitTimer) {
+            m_loadWaitTimer->stop();
+        }
+        showLoadStatus(tr("超大图瓦片未就绪（%1），当前按需解码浏览").arg(reason), true);
         return;
     }
     PerfProbe::mark(seq, "tile-fallback-no-full", reason.toUtf8().constData());
@@ -5611,6 +5628,8 @@ void MainWindow::openTiledStore(const QString &path, const QSize &previewSize,
     // 都不是全分辨率；登记为像素动作待完成态。
     m_tilePreviewPath = path;
     m_previewSourceSize = info.size();
+    m_provisionalTilePath.clear();
+    m_provisionalTile.reset();
     m_loadFailed = false;
     hideLoadStatus();
     if (m_currentImage.isNull() && m_emptyState) {
@@ -5765,31 +5784,45 @@ void MainWindow::openTiledStore(const QString &path, const QSize &previewSize,
     const qint64 wholeBudget = wholeImageBudgetFor(info.size());
     watcher->setFuture(DecodeService::instance().submit(DecodeService::Lane::Heavy,
         [bridge, path, token, cancel, errPtr, useIcc, previewSize, seq, wholeBudget,
-         guard = QPointer<MainWindow>(this)]() -> bool {
+         info, key, guard = QPointer<MainWindow>(this)]() -> bool {
             // onOverview / onWholeImage 运行在 Heavy 车道：只做 queued 回投，禁止触碰 QWidget。
             return TileBuilder::build(path, cancel.get(), errPtr.get(),
-                [bridge, guard, path, token, seq](const QImage &overview) {
-            QMetaObject::invokeMethod(bridge, [guard, path, token, seq, overview]() {
+                [bridge, guard, path, token, seq, info, key, useIcc, wholeBudget](
+                    const QImage &overview) {
+            QMetaObject::invokeMethod(bridge, [guard, path, token, seq, overview, info, key,
+                                               useIcc, wholeBudget]() {
                 if (guard.isNull() || guard->m_closing) {
                     return;   // 窗口已关闭/析构：晚到首屏直接丢弃
                 }
                 if (token != guard->m_pyramidProbeToken || path != guard->m_currentPath) {
                     return;   // 首屏在飞期间已切图
                 }
+                const QString previewKind = overview.text(QStringLiteral("soleview/previewKind"));
                 // 条带 TIFF 的冷 miss 早帧：单独记一条，和最终全量 show-full 分开看。
-                if (overview.text(QStringLiteral("soleview/previewKind"))
-                    == QLatin1String("tiff-sparse")) {
+                if (previewKind == QLatin1String("tiff-sparse")) {
                     PerfProbe::mark(seq, "tile-preview",
                                     QStringLiteral("%1x%2 strips=%3 cache_mib=%4")
                                         .arg(overview.width()).arg(overview.height())
                                         .arg(overview.text(QStringLiteral("soleview/previewStrips")))
                                         .arg(overview.text(QStringLiteral("soleview/previewCacheMiB")))
                                         .toUtf8().constData());
+                    // #104 阶段二：整图直出预算内（wholeBudget>0）的图继续走 1:1 整图首帧，
+                    // 只有超预算的大图才提前装源——那才是「首帧要等全图建层」的那一类。
+                    if (wholeBudget == 0 && guard->m_provisionalTilePath.isEmpty()
+                        && guard->installProvisionalTile(path, key, info, overview, useIcc,
+                                                          seq)) {
+                        return;
+                    }
+                }
+                // 已提前装源的图：建层末尾那张 2048 总览由 installPngTile 的 adopt 分支
+                // 统一上屏。这里再 showImage 一次会把刚装好的瓦片项拆掉、闸门白顶一场。
+                if (!guard->m_provisionalTilePath.isEmpty()
+                    && guard->m_provisionalTilePath == path) {
+                    return;
                 }
                 guard->m_canvas->setTileRequestsEnabled(false);
                 guard->m_cache->setTileManaged(path, false);   // overview 帧不是瓦片源
-                if (overview.text(QStringLiteral("soleview/previewKind"))
-                    == QLatin1String("tiff-sparse")) {
+                if (previewKind == QLatin1String("tiff-sparse")) {
                     // 稀疏早帧：只显示，不写 m_sourceImage/m_currentImage。
                     guard->showTilePreview(overview, path);
                 } else {
@@ -5898,62 +5931,10 @@ qreal MainWindow::projectedTileZoom(const QString &path, const QSize &sourceSize
     }
 }
 
-// 命中/首建成功统一装源：overview 垫底 → 切源保视口 → 视口块预热。
-void MainWindow::installPngTile(const QString &path, const TileStore::Key &key,
-                                const TileStore::Manifest &manifest, int seq, bool warm,
-                                qint64 storeLoadMs, qint64 overviewMs)
+// 装源公共接线：命中/首建（installPngTile）与冷开提前装源（installProvisionalTile）
+// 共用同一份，杜绝「两条路径两套失效口径」。
+void MainWindow::wireTileSource(const std::shared_ptr<TileStoreSource> &src, int seq)
 {
-    // #96 补充条款 2（编辑态守卫）：后台建盘期间，屏上的 1:1 整图已经可以被编辑
-    //（整图一上屏就清了预览态，旋转/翻转/反相/Gamma 都不再被拦）。这时后台虽然
-    // 把原图瓦片落好了盘，也绝不能强切回原图瓦片——那会把用户正在看的编辑结果
-    // 冲掉。缓存静默留给下次热开，整图与它的额度原样保留（不泄漏、不下溢）。
-    if (m_wholeImageReservePath == path && m_wholeImageReserve) {
-        WholeImageGuard::EditState state;
-        state.netRotation = m_netRotation;
-        state.flipH = m_flipH;
-        state.flipV = m_flipV;
-        state.negative = m_negative;
-        state.gamma = m_gamma;
-        state.effect = m_effect;
-        state.sourceSize = m_sourceImage.size();
-        state.wholeSize = m_wholeImageSize;
-        if (WholeImageGuard::hasPixelEdits(state)) {
-            PerfProbe::mark(seq, "tile-install-skip-edited",
-                            QStringLiteral("whole=%1x%2 edited=1")
-                                .arg(m_wholeImageSize.width())
-                                .arg(m_wholeImageSize.height())
-                                .toUtf8().constData());
-            if (m_loadWaitTimer) {
-                m_loadWaitTimer->stop();
-            }
-            hideLoadStatus();
-            endColdOpenProgress();
-            if (m_toast) {
-                m_toast->showMessage(tr("已保留当前编辑，瓦片缓存将在下次打开时生效"),
-                                     Chrome::Toast::Tone::Info);
-            }
-            return;
-        }
-    }
-    QImage overview;
-    QImageReader reader(TileStore::storeDir(key) + QStringLiteral("/overview.png"));
-    if (reader.canRead()) {
-        overview = reader.read();
-    }
-    if (overview.isNull()) {
-        // overview 缺失/损坏：源图尺寸只能取 manifest.source；限内图现场补一帧整图，
-        // 超整图门限的巨图不整图解码（见 fallbackFromTile）。
-        fallbackFromTile(path, manifest.source, seq, QStringLiteral("overview-unreadable"));
-        return;
-    }
-    scheduleTileStoreMaintenance();   // A11：二次打开命中 / 首建完成后 2s 延迟 prune
-    const QSize sourceSize = manifest.source;
-    auto src = std::make_shared<TileStoreSource>(key, manifest, overview, seq);
-    // 按需层（level < minDiskLevel）在运行时现解，颜色口径必须与建层一致：
-    // 建层逐带做过 ICC→sRGB，这里每块小瓦片也要按同开关转换（关 ICC 的视图必须照办）。
-    src->setUseIcc(Config::instance().imageIcc());
-    m_pyramid = src;
-    m_pyramidPath = path;
     // K5：瓦片优先淘汰器，复用 ImageCache 的同款线程口径（跨线程投递，不 Blocking）。
     DecodeService::instance().ledger().setTileEvictor(
         [guard = QPointer<MainWindow>(this)](qint64 needBytes) -> qint64 {
@@ -6021,6 +6002,171 @@ void MainWindow::installPngTile(const QString &path, const TileStore::Key &key,
         };
         (*runAttempt)();
     });
+}
+
+// #104 阶段二：条带 TIFF 冷开提前装源。
+// 建层还在跑，先拿稀疏预览当垫底帧把 TileStoreSource 装上——磁盘闸门顶到「全层按需」，
+// 一行磁盘都不碰：既不会读到半写瓦片，也不会把「还没写」误记成坏块（A10②）。
+// 建层完成时由 installPngTile 的 adopt 分支换上真清单并放行磁盘读，源不重建、
+// 画布项不重建，用户在 provisional 期手动缩放/平移的视口原样保住。
+bool MainWindow::installProvisionalTile(const QString &path, const TileStore::Key &key,
+                                        const TileRowPump::SourceInfo &info,
+                                        const QImage &preview, bool useIcc, int seq)
+{
+    if (preview.isNull() || !info.size().isValid()
+        || (info.requiredChannels != 3 && info.requiredChannels != 4)) {
+        return false;
+    }
+    // 临时清单的几何必须与 TileBuilder::commitBuild 写出的那份逐层一致（同一套纯函数），
+    // 否则 adoptBuiltManifest 会拒绝换清单；这里只是把同一口径提前算一遍。
+    TileStore::Manifest provisional;
+    provisional.key = key;
+    provisional.source = info.size();
+    const int levels = TileBuilder::levelCountFor(info.size());
+    for (int l = 0; l < levels; ++l) {
+        const QSize ls = TileBuilder::levelSize(info.size(), l);
+        TileStore::LevelDesc d;
+        d.width = ls.width();
+        d.height = ls.height();
+        d.cols = (d.width + TileStore::kTileSize - 1) / TileStore::kTileSize;
+        d.rows = (d.height + TileStore::kTileSize - 1) / TileStore::kTileSize;
+        provisional.levels.append(d);
+    }
+    provisional.channels = info.requiredChannels;
+    provisional.minDiskLevel = 0;   // 真值在建层完成时才定；此刻由 holdDiskLevels 顶着
+    provisional.complete = false;
+    provisional.l0Complete = false;
+
+    auto src = std::make_shared<TileStoreSource>(key, provisional, preview, seq);
+    src->setUseIcc(useIcc);
+    src->holdDiskLevels();   // 必须在启用瓦片请求之前：TiledImageItem 构造即启用
+    wireTileSource(src, seq);
+    m_pyramid = src;
+    m_pyramidPath = path;
+    m_pngL0Complete = false;
+    // provisional 期 L0 永远按需：zoom 门绝不能去请求一张整图。
+    m_tileOnDemandL0 = true;
+    m_cache->setTileManaged(path, true);
+    m_provisionalTilePath = path;
+    m_provisionalTile = src;
+
+    // 稀疏早帧仍按「仅显示」上屏（不写 m_sourceImage/m_currentImage，保存/复制/旋转
+    // 继续被 m_tilePreviewPath 拦住），但画布装的是瓦片项：setPendingTiled 之后
+    // showImage 的预览分支会让 setPixmap 走 installTiled，而不是普通位图。
+    m_loadFailed = false;
+    // 画面已上屏：等待提示必须撤掉（updateLoadWait 会因为 pyramidActive() 为真
+    // 判定「还在打开」，不主动停表就会在 200ms 后弹一条「正在打开第 N 张」）。
+    if (m_loadWaitTimer) {
+        m_loadWaitTimer->stop();
+    }
+    hideLoadStatus();
+    m_canvas->setPendingTiled(src, info.size());
+    showImage(preview, path, /*preview=*/true);
+    // 预览分支不写视口基线；commit 时要靠它判断「用户在 provisional 期手动调过视口」。
+    m_canvas->noteFitBaseline();
+    updateInfoOverlay();
+    PerfProbe::mark(seq, "tile-provisional",
+                    QStringLiteral("%1x%2 levels=%3 channels=%4")
+                        .arg(info.width).arg(info.height).arg(levels)
+                        .arg(provisional.channels).toUtf8().constData());
+    return true;
+}
+
+// 命中/首建成功统一装源：overview 垫底 → 切源保视口 → 视口块预热。
+void MainWindow::installPngTile(const QString &path, const TileStore::Key &key,
+                                const TileStore::Manifest &manifest, int seq, bool warm,
+                                qint64 storeLoadMs, qint64 overviewMs)
+{
+    // #104 阶段二：这张图冷开时已经提前装源（provisional）。不重建源、不重建画布项，
+    // 只把临时清单换成真正落盘的清单并放行磁盘读；垫底帧同时换成真 2048 总览。
+    if (!m_provisionalTilePath.isEmpty() && m_provisionalTilePath == path) {
+        std::shared_ptr<TileStoreSource> prov = m_provisionalTile.lock();
+        m_provisionalTilePath.clear();
+        m_provisionalTile.reset();
+        if (prov && m_pyramid.get() == prov.get() && prov->adoptBuiltManifest(manifest)) {
+            QImage builtOverview;
+            QImageReader builtReader(TileStore::storeDir(key)
+                                     + QStringLiteral("/overview.png"));
+            if (builtReader.canRead()) {
+                builtOverview = builtReader.read();
+            }
+            if (!builtOverview.isNull()) {
+                scheduleTileStoreMaintenance();
+                m_pngL0Complete = manifest.l0Complete;
+                m_tileOnDemandL0 = manifest.minDiskLevel > 0;
+                // provisional 期用户手动缩放/平移过：装源时按快照还原，绝不先 fit 再跳。
+                const bool adjusted = m_canvas->armViewportRestoreIfAdjusted();
+                m_canvas->setPendingTiled(prov, manifest.source);
+                // 非预览分支：m_displayedPyramid 为真 → clearTilePreviewState()，
+                // 像素动作正是在这个 commit 点放开（早帧「仅显示」语义到此结束）。
+                showImage(builtOverview, path, /*preview=*/false, /*fitAfter=*/!adjusted);
+                if (m_zoomActualPending && path == m_currentPath && m_displayedPyramid) {
+                    m_zoomActualPending = false;
+                    setZoomMode(0);
+                }
+                updateInfoOverlay();
+                PerfProbe::mark(seq, "tile-provisional-commit",
+                                QStringLiteral("levels=%1 l0=%2 min_disk=%3")
+                                    .arg(manifest.levels.size())
+                                    .arg(manifest.l0Complete ? 1 : 0)
+                                    .arg(manifest.minDiskLevel).toUtf8().constData());
+                return;
+            }
+        }
+        // 换清单失败（几何不一致/源已被换掉）或真总览读不出来：退回下面的整源重建路径。
+    }
+    // #96 补充条款 2（编辑态守卫）：后台建盘期间，屏上的 1:1 整图已经可以被编辑
+    //（整图一上屏就清了预览态，旋转/翻转/反相/Gamma 都不再被拦）。这时后台虽然
+    // 把原图瓦片落好了盘，也绝不能强切回原图瓦片——那会把用户正在看的编辑结果
+    // 冲掉。缓存静默留给下次热开，整图与它的额度原样保留（不泄漏、不下溢）。
+    if (m_wholeImageReservePath == path && m_wholeImageReserve) {
+        WholeImageGuard::EditState state;
+        state.netRotation = m_netRotation;
+        state.flipH = m_flipH;
+        state.flipV = m_flipV;
+        state.negative = m_negative;
+        state.gamma = m_gamma;
+        state.effect = m_effect;
+        state.sourceSize = m_sourceImage.size();
+        state.wholeSize = m_wholeImageSize;
+        if (WholeImageGuard::hasPixelEdits(state)) {
+            PerfProbe::mark(seq, "tile-install-skip-edited",
+                            QStringLiteral("whole=%1x%2 edited=1")
+                                .arg(m_wholeImageSize.width())
+                                .arg(m_wholeImageSize.height())
+                                .toUtf8().constData());
+            if (m_loadWaitTimer) {
+                m_loadWaitTimer->stop();
+            }
+            hideLoadStatus();
+            endColdOpenProgress();
+            if (m_toast) {
+                m_toast->showMessage(tr("已保留当前编辑，瓦片缓存将在下次打开时生效"),
+                                     Chrome::Toast::Tone::Info);
+            }
+            return;
+        }
+    }
+    QImage overview;
+    QImageReader reader(TileStore::storeDir(key) + QStringLiteral("/overview.png"));
+    if (reader.canRead()) {
+        overview = reader.read();
+    }
+    if (overview.isNull()) {
+        // overview 缺失/损坏：源图尺寸只能取 manifest.source；限内图现场补一帧整图，
+        // 超整图门限的巨图不整图解码（见 fallbackFromTile）。
+        fallbackFromTile(path, manifest.source, seq, QStringLiteral("overview-unreadable"));
+        return;
+    }
+    scheduleTileStoreMaintenance();   // A11：二次打开命中 / 首建完成后 2s 延迟 prune
+    const QSize sourceSize = manifest.source;
+    auto src = std::make_shared<TileStoreSource>(key, manifest, overview, seq);
+    // 按需层（level < minDiskLevel）在运行时现解，颜色口径必须与建层一致：
+    // 建层逐带做过 ICC→sRGB，这里每块小瓦片也要按同开关转换（关 ICC 的视图必须照办）。
+    src->setUseIcc(Config::instance().imageIcc());
+    m_pyramid = src;
+    m_pyramidPath = path;
+    wireTileSource(src, seq);
     m_pngL0Complete = manifest.l0Complete;
     // 按需层模式：L0 与更细的层压根不在磁盘上，zoomChanged 绝不能再去请求整图。
     m_tileOnDemandL0 = manifest.minDiskLevel > 0;
