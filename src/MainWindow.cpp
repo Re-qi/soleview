@@ -5226,18 +5226,24 @@ void MainWindow::loadAsync(const QString &path, bool preempt)
     // #53：probe 会 open 文件读头——网络路径上这就是一次 GUI 线程的 SMB 读，
     // 掉线时正好卡在这里。UNC 直接跳过瓦片分派，落普通解码车道（解码在后台线程）。
     const bool useIcc = Config::instance().imageIcc();
+    // #94 前置过滤：这两项都是纯内存查询（不碰磁盘），必须排在 probe 之前。
+    // probe 会 open 文件读头；压缩包条目与关闭瓦片开关的图压根走不到 openTiledStore，
+    // 读了也是白读——机械盘/磁盘忙时这就是一次白卡。
+    const bool tileStoreOn = Config::instance().tileStore();
+    const bool notArchiveEntry = !ArchiveStore::isEntryPath(path);
     TileRowPump::SourceInfo tileInfo;
     // TIFF 不进这条 PNG/JPEG/BMP 早退探测：分块/条带判定统一在后台 PyramidEngine
     // 完成（避免在 GUI 线程重复开一次 libtiff）。
-    if (!PathNormalize::isUncPath(path) && !PyramidEngine::isTiffPath(path)) {
+    if (tileStoreOn && notArchiveEntry && !PathNormalize::isUncPath(path)
+        && !PyramidEngine::isTiffPath(path)) {
         tileInfo = TileRowPump::probe(path, useIcc);
     }
     const QSize factsSize = tileInfo.size();
     // TIFF 一律交后台 PyramidEngine 探测：分块 TIFF 走瓦片引擎、条带 TIFF 再在探测
     // 回调里按 stripTileEligible 决定是否流式建层。此处不得把 TIFF 直接送进 openTiledStore，
     // 否则会绕过「PyramidEngine 优先」的唯一分流点，分块 TIFF 也会被误抢。
-    if (!ArchiveStore::isEntryPath(path)
-        && Config::instance().tileStore()
+    if (notArchiveEntry
+        && tileStoreOn
         && tileInfo.format != TileRowPump::Format::Tiff
         && tileInfo.eligible
         && RegionProvider::wantsOverview(factsSize, previewSize)
@@ -5247,7 +5253,8 @@ void MainWindow::loadAsync(const QString &path, bool preempt)
     }
     // S3a：TIFF 的打开/目录扫描/首块试解不能压在 GUI 线程（UNC/OneDrive 会卡）。
     // 先提交后台探测，回调里再决定装瓦片引擎还是回普通解码。
-    if (PyramidEngine::isTiffPath(path) && !ArchiveStore::isEntryPath(path)) {
+    // 注意：这条分支不看 tileStoreOn（与改造前一致），TIFF 的探测/装源时序零变化。
+    if (PyramidEngine::isTiffPath(path) && notArchiveEntry) {
         startPyramidProbe(path, previewSize, preempt, deferFull, probeToken);
         return;
     }
