@@ -24,6 +24,12 @@ public:
     void setExpanded(bool expanded);
     bool isExpanded() const { return m_expanded; }
     void place(int availableWidth, int bottom);
+    // #86：只同步下缘锚点，不改几何。位移动画期间由 MainWindow 每帧调用，
+    // 让动画中途的异步重排（updateGeometryAndScroll）用当前帧锚点而不是旧值。
+    void setBottomAnchor(int bottom) { m_bottom = bottom; }
+    int bottomAnchor() const { return m_bottom; }
+    // 用当前可用宽与锚点重排一次（测试与异步尺寸补齐共用同一入口）。
+    void relayout();
     int currentIndex() const { return m_current; }
     bool currentInView() const;
 
