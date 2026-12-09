@@ -76,6 +76,8 @@ public:
         if (ty) *ty = head.ty;
         return true;
     }
+    // provisional 测试辅助（GUI 线程）：按需条带在飞数，用于断言 commit 前后的切换点。
+    int inflightOnDemandBands() const { return m_onDemandInflight.size(); }
 
     // A10② 测试辅助：连续坏块计数 / 是否已请求失效这一代缓存。
     int consecutiveBadBlocks() const { return m_consecutiveBadBlocks; }
@@ -88,15 +90,28 @@ public:
     // 默认 true（与 TileBuilder 的逐带转换同口径）；关掉 ICC 的视图必须重开一次源。
     void setUseIcc(bool useIcc) { m_useIcc = useIcc; }
 
-    // level < manifest.minDiskLevel：该层没有磁盘瓦片，靠源条带流式解码。
+    // level < 磁盘闸门：该层此刻不允许读盘，靠源条带流式解码。
+    // 闸门默认 = manifest.minDiskLevel；冷开 provisional 期被 holdDiskLevels() 顶到
+    // 全层按需，commitDiskLevels() 之后才降回 manifest.minDiskLevel。
+    // Heavy 线程（warmViewport）也会读它，所以闸门是原子量。
     bool isOnDemandLevel(int level) const
     {
-        return level >= 0 && level < m_manifest.minDiskLevel;
+        return level >= 0 && level < m_diskFloor.load(std::memory_order_acquire);
     }
 
     // A10②：接收方确认这一代已持久化失效后调用；此后本源只读内存 LRU，不再碰磁盘。
     // #92：同时清空待读队列并自增 generation，作废已在飞的读盘回投。
     void confirmGenerationInvalidated();
+
+    // 冷开 provisional（GUI 线程）：建层尚未完成时把磁盘闸门顶到「全层按需」，
+    // 一行磁盘都不碰——既不会读到半写瓦片，也不会把「还没写」误记成坏块（A10②）。
+    // 必须在启用瓦片请求前调用；commitDiskLevels() 之后调用无效（闸门只降不升）。
+    void holdDiskLevels();
+
+    // 建层完成（TileBuilder::commitBuild 之后，GUI 线程）一次性放行磁盘读：
+    // 闸门降到 manifest.minDiskLevel。不 bump generation（几何不变，在飞按需结果仍有效），
+    // 不碰坏块计数；provisional 期没有任何磁盘任务在飞，故无陈旧在飞任务。
+    void commitDiskLevels();
 
 signals:
     // A10②：连续坏块（不同的块）达到 kConsecutiveBadThreshold 时在 GUI 线程发一次。
@@ -106,6 +121,8 @@ signals:
 
 private:
     static quint64 tileKey(int level, int tx, int ty);
+    // 该块是否已被某个在飞按需条带覆盖；覆盖了就绝不重复排队 / 重复读盘。
+    bool coveredByOnDemandBand(int level, int tx, int ty) const;
     // 连续坏块记账：同一块重试不重复计数，读到好块即清零；达到阈值只请求一次。
     void noteBadTile(int level, int tx, int ty);
     void noteGoodTile();
@@ -163,6 +180,11 @@ private:
     // enabled/generation 会被 Heavy 线程的按需作业读取，必须是原子量。
     std::atomic<bool> m_enabled{true};
     std::atomic<quint64> m_generation{0};
+    // 磁盘闸门：manifest.minDiskLevel 是「磁盘上写了哪些层」的真源且建源后永不变；
+    // m_diskFloor 是「此刻允许读哪些层」的运行时闸门（warmViewport 在 Heavy 线程也读），
+    // 只允许在 commitDiskLevels() 里下降一次。
+    std::atomic<int> m_diskFloor{0};
+    bool m_diskCommitted = false;   // 仅 GUI 线程
     QHash<quint64, int> m_failCounts;
     int m_consecutiveBadBlocks = 0;
     quint64 m_lastBadTile = 0;

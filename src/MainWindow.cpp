@@ -8,6 +8,7 @@
 #include "DockLayout.h"
 #include "DialogShell.h"
 #include "FlipProbe.h"
+#include "ChromeLayoutMath.h"
 #include "ImagePerf.h"
 #include "LanguageRuntime.h"
 #include "NetworkIo.h"
@@ -102,6 +103,7 @@
 #include "HdrPanel.h"
 #include "HudShell.h"
 #include "CtxMenu.h"
+#include "StyledMenu.h"
 #include "MenuIcons.h"
 #include "AppIcon.h"
 
@@ -274,8 +276,8 @@ QIcon menuActionIcon(const char *id, bool active = false)
                          active ? AppIcon::Style::Filled : AppIcon::Style::Regular);
 }
 
-CtxMenu *makeHamburgerMenu(QWidget *parent, int minWidth, bool nested = false){
-    auto *menu = new CtxMenu(parent, CtxMenu::Presentation::OriginalActions);
+StyledMenu *makeHamburgerMenu(QWidget *parent, int minWidth, bool nested = false){
+    auto *menu = new StyledMenu(parent, StyledMenu::Presentation::OriginalActions);
     menu->setMinWidth(minWidth);
     // 嵌套子菜单（父 popup 显示中弹出）的圆角处理（2026-11-21 子菜单四角单）：
     // 走 polishSubmenu 的 rounded 分支——保留 per-pixel alpha、四角真透明。
@@ -293,7 +295,7 @@ CtxMenu *makeHamburgerMenu(QWidget *parent, int minWidth, bool nested = false){
     return menu;
 }
 
-CtxMenu *addHamburgerSubmenu(CtxMenu *parent, const QString &title, const char *icon)
+StyledMenu *addHamburgerSubmenu(StyledMenu *parent, const QString &title, const char *icon)
 {
     auto *menu = makeHamburgerMenu(parent, 238, /*nested=*/true);
     menu->setTitle(title);
@@ -301,7 +303,7 @@ CtxMenu *addHamburgerSubmenu(CtxMenu *parent, const QString &title, const char *
     return menu;
 }
 
-void addHamburgerAction(CtxMenu *menu, QAction *action, const char *icon,
+void addHamburgerAction(StyledMenu *menu, QAction *action, const char *icon,
                         const char *menuId = nullptr)
 {
     menu->addAction(action);
@@ -883,6 +885,9 @@ MainWindow::MainWindow(QWidget *parent, bool gpuCanvas)
         } else {
             m_dockPhase = ChromePhase::Visible;
         }
+        // #97：鸟瞰图避让读的是 m_control->isVisible()，隐藏动画结束时控件刚 hide，
+        // 必须在这里再算一次，否则带动画收起后鸟瞰图会停在高位不回落。
+        updateStatusBottomInset();
     });
     connect(m_captionFade, &QPropertyAnimation::finished, this, [this]() {
         const bool hidden = m_captionOpacity
@@ -1087,7 +1092,9 @@ void MainWindow::applyChromeLayout()
         m_zoomBadge->raise();
     }
     const bool topShown = topChromeShown();
-    const bool dockShown = dockChromeShown();
+    // #86：底栏显隐一律读目标态 m_dockVisible，与 relocateBrowser() 同源。
+    // 读相位 dockChromeShown() 会在 setDockVisible() 刚调用、相位还没更新时算反方向。
+    const bool dockShown = m_dockVisible;
 
     // GIF 播放控制栏：贴底栏上方居中；底栏收起时与浏览器同为 16px 底边距。
     // 几何并入本套重排，不另起一套定位。
@@ -1096,10 +1103,10 @@ void MainWindow::applyChromeLayout()
     if (m_browser) {
         // 底栏收起：胶片栏本体下缘距内容区下缘 16；底栏常显时仍避让胶囊 8px。
         // 播放栏出现时胶片栏再抬到播放栏上缘之上（8px 间隙）。
-        int browserBottom = (m_control && dockShown) ? m_control->y() - 8 : y + h - 16;
-        if (m_playBar && m_playBar->isVisible()) {
-            browserBottom = m_playBar->y() - 8;
-        }
+        const bool playBarVisible = m_playBar && m_playBar->isVisible();
+        const int browserBottom = ChromeLayoutMath::filmstripBottom(
+            m_control && dockShown, m_control ? m_control->y() : -1,
+            playBarVisible, playBarVisible ? m_playBar->y() : 0, y, h);
         if (m_browserMoveAnim)
             m_browserMoveAnim->stop();
         m_browser->place(width(), browserBottom);
@@ -1232,21 +1239,34 @@ void MainWindow::relocateBrowser(bool shown, bool animate)
     if (!m_browser || !m_browser->isVisible()) {
         return;
     }
-    const int fw = isFullScreen() ? 0 : 1;
+    // 与 applyChromeLayout() 同口径：无框看图也按 0 边框计，否则两者算出不同锚点。
+    const int fw = (isFullScreen() || m_pictureBorderless) ? 0 : 1;
     const int y = fw;
     const int h = height() - 2 * fw;
-    int bottom = (m_control && shown) ? m_control->y() - 8 : y + h - 16;
-    if (m_playBar && m_playBar->isVisible()) {
-        bottom = m_playBar->y() - 8;
-    }
+    const bool playBarVisible = m_playBar && m_playBar->isVisible();
+    const int bottom = ChromeLayoutMath::filmstripBottom(
+        m_control && shown, m_control ? m_control->y() : -1,
+        playBarVisible, playBarVisible ? m_playBar->y() : 0, y, h);
     const int targetY = bottom - m_browser->height();
     const int duration = Chrome::reducedMotion() ? 80 : (shown ? 130 : 95);
     startPanelPosAnim(m_browserMoveAnim, m_browser,
                       QPoint(m_browser->x(), targetY), duration, animate);
     if (m_browserMoveAnim) {
         disconnect(m_browserMoveAnim, &QPropertyAnimation::valueChanged, this, nullptr);
-        connect(m_browserMoveAnim, &QPropertyAnimation::valueChanged, this,
-                [this] { updateStatusBottomInset(); });
+        // #86：位移动画只改 pos，ThumbnailBrowser 内部 m_bottom 还停在旧锚点；
+        // 期间任何异步重排（缩略图尺寸补齐/翻页）都会用旧 m_bottom 把胶片栏拽回去。
+        // 每帧把实际几何下缘同步给控件（只更新锚点，不打断动画、不瞬移），
+        // 动画中途的重排就用当前帧锚点，落定后天然等于目标 bottom。
+        connect(m_browserMoveAnim, &QPropertyAnimation::valueChanged, this, [this] {
+            if (m_browser) {
+                m_browser->setBottomAnchor(m_browser->y() + m_browser->height());
+            }
+            updateStatusBottomInset();
+        });
+    }
+    if (!m_browserMoveAnim || m_browserMoveAnim->state() != QAbstractAnimation::Running) {
+        // 不做动画（或已到位）：一次性同步到目标锚点。
+        m_browser->setBottomAnchor(bottom);
     }
     updateStatusBottomInset();
 }
@@ -1263,7 +1283,9 @@ void MainWindow::updateStatusBottomInset()
     }
     int inset = 0;
     const bool browserUp = m_browser && m_browser->isExpanded();
-    if (browserUp && !dockChromeShown()) {
+    // #86：与 relocateBrowser() 同源，用目标态 m_dockVisible；读相位在 setDockVisible
+    // 刚触发的一拍还是旧值，会导致底部文字避让滞后。
+    if (browserUp && !m_dockVisible) {
         const int filmTop = m_browser->y();
         const int filmBottom = filmTop + m_browser->height();
         const int textTop0 = height() - 25;          // inset=0 时文字带上缘
@@ -1298,19 +1320,18 @@ void MainWindow::updateStatusBottomInset()
     }
     m_statusOverlay->setBottomInset(qMax(0, inset));
     if (m_canvas) {
-        int minimapInset = 32;
-        if (m_control && dockChromeShown()
-            && (width() < 920
-                || m_control->style() == Chrome::ControlBar::Style::Edge)) {
-            // 贴边底栏横跨全宽，窄窗判定之外也必须给鸟瞰图让位。
-            minimapInset = qMax(minimapInset, height() - m_control->y() + 10);
-        }
-        if (m_playBar && m_playBar->isVisible() && width() < 760) {
-            minimapInset = qMax(minimapInset, height() - m_playBar->y() + 10);
-        }
-        if (m_browser && m_browser->isVisible()) {
-            minimapInset = qMax(minimapInset, height() - m_browser->y() + 10);
-        }
+        const bool dockVisible = m_control && m_control->isVisible();
+        const bool playBarVisible = m_playBar && m_playBar->isVisible();
+        const bool browserVisible = m_browser && m_browser->isVisible();
+        // #97：底栏避让必须读实际可见态（setDockVisible 先 show() 再回调本函数，
+        // 相位此刻还是旧值，读 dockChromeShown() 会漏掉「刚显示」这一拍，鸟瞰图被压住）。
+        // 隐藏动画结束由 m_dockFade::finished 补调本函数，保证收起后准确回落 32px。
+        const int minimapInset = ChromeLayoutMath::minimapBottomInset(
+            dockVisible,
+            dockVisible && m_control->style() == Chrome::ControlBar::Style::Edge,
+            width(), m_control ? m_control->y() : 0, height(),
+            playBarVisible, playBarVisible ? m_playBar->y() : 0,
+            browserVisible, browserVisible ? m_browser->y() : 0);
         m_canvas->setMinimapBottomInset(minimapInset);
     }
 }
@@ -1434,7 +1455,7 @@ void MainWindow::showOverviewGroupMenu()
     if (!m_overview || !m_overview->isVisible() || !m_control) {
         return;
     }
-    auto *menu = new CtxMenu(this);
+    auto *menu = new StyledMenu(this);
     menu->setMinWidth(224);
     menu->setAttribute(Qt::WA_DeleteOnClose);
 
@@ -1843,7 +1864,7 @@ void MainWindow::showDockMoreMenu(const QPoint &globalPos)
     }
     addCmd(Cmd::PagePrev, "chevron-left");
     addCmd(Cmd::PageNext, "chevron-right");
-    CtxMenu *jump = addHamburgerSubmenu(menu, tr("跳转…"), "shuffle");
+    StyledMenu *jump = addHamburgerSubmenu(menu, tr("跳转…"), "shuffle");
     if (QAction *a = m_cmdActions.value(QString::fromLatin1(Cmd::PagePrev10))) {
         addHamburgerAction(jump, a, "chevron-left");
     }
@@ -1942,7 +1963,9 @@ void MainWindow::updateChromeProximity()
     updateDockProximity();
 }
 
-// 顶部两条：进入窗口上方 76px 显示，退到 96px 以下才隐藏（20px 滞回）。
+// 顶部两条：进入窗口上方 44px 显示，退到 56px 以下才隐藏（12px 滞回）。
+// 44px 仅比顶栏自身高 38px 多 6px：信息 HUD 贴顶时「性能」页签约在 y≈72，
+// 收窄后不再落入热区，避免鼠标上移点页签时误唤出顶栏、把面板联动下移而点空。
 void MainWindow::updateTopProximity()
 {
     if (!m_topBar) {
@@ -1966,7 +1989,7 @@ void MainWindow::updateTopProximity()
     const bool want = isTopBarPopup(QApplication::activePopupWidget())
                       || m_topBar->hasFocus()
                       || (inside && local.y() <= (m_pictureBorderless
-                              ? qMin(height() / 3, shown ? 56 : 32) : (shown ? 96 : 76)));
+                              ? qMin(height() / 3, shown ? 56 : 32) : (shown ? 56 : 44)));
 
     if (want) {
         m_topHideTimer->stop();
@@ -3243,9 +3266,9 @@ QMenu *MainWindow::buildBrowseMenu()
 }
 
 // 幻灯片放映：停止放映 + 1~9 秒（Ctrl+1~9）+ 10/15/20/25/30/60/90 秒 + 循环 + 随机（19 项）
-QMenu *MainWindow::buildSlideshowMenu(CtxMenu *parentMenu)
+QMenu *MainWindow::buildSlideshowMenu(StyledMenu *parentMenu)
 {
-    CtxMenu *styled = parentMenu ? makeHamburgerMenu(parentMenu, 238, /*nested=*/true) : nullptr;
+    StyledMenu *styled = parentMenu ? makeHamburgerMenu(parentMenu, 238, /*nested=*/true) : nullptr;
     QMenu *menu = styled ? static_cast<QMenu *>(styled) : new QMenu(this);
     auto style = [menu, styled](QAction *a, const char *icon) {
         if (styled)
@@ -3385,9 +3408,9 @@ bool MainWindow::transferCurrentToFolder(const QString &cfgKey, bool moveFile, Q
     return true;
 }
 
-QMenu *MainWindow::buildCopytoMenu(CtxMenu *parentMenu)
+QMenu *MainWindow::buildCopytoMenu(StyledMenu *parentMenu)
 {
-    CtxMenu *styled = parentMenu ? makeHamburgerMenu(parentMenu, 238, /*nested=*/true) : nullptr;
+    StyledMenu *styled = parentMenu ? makeHamburgerMenu(parentMenu, 238, /*nested=*/true) : nullptr;
     QMenu *menu = styled ? static_cast<QMenu *>(styled) : new QMenu(this);
     auto style = [styled](QAction *a, const char *icon) {
         if (styled)
@@ -3784,8 +3807,8 @@ QMenu *MainWindow::buildContextMenu()
         return a;
     };
     // 子菜单：先填充，非空才挂进父级（空组整个入口省略，规格 §可见性）
-    auto newSub = [this, menu]() -> CtxMenu * {
-        auto *m = new CtxMenu(menu);
+    auto newSub = [this, menu]() -> StyledMenu * {
+        auto *m = new StyledMenu(menu);
         m->setMinWidth(238);
         return m;
     };
@@ -4033,7 +4056,7 @@ QMenu *MainWindow::buildContextMenu()
     // 在一个一级入口的二级直接执行。
     // 三个外层收纳分组（group_browse/group_image/group_file）只在设置大纲里
     // 作层级收纳，不再在实际菜单产生容器；其总开关仍统管所属各一级入口的整段。
-    auto attachDirect = [menu](CtxMenu *sub, const char *id) {
+    auto attachDirect = [menu](StyledMenu *sub, const char *id) {
         if (sub->actions().isEmpty()) {
             sub->deleteLater();
             return;

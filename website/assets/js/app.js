@@ -171,7 +171,7 @@
     if (!lightbox || !lbImg || !filteredShots.length) return;
     lbMode = "gallery";
     var shot = filteredShots[currentShotIdx] || filteredShots[0];
-    lbImg.src = "assets/img/v0.6.1/" + shot.file;
+    lbImg.src = "assets/img/v0.8.2/" + shot.file;
     lbImg.alt = shot.title;
     if (lbCap) lbCap.textContent = shot.title + " — " + shot.desc;
     var multi = filteredShots.length > 1;
@@ -231,7 +231,7 @@
   var heroZoomBtn = document.getElementById("hero-zoom-btn");
   var heroTabs = document.getElementById("hero-tabs");
   var currentHeroShot = {
-    src: "assets/img/v0.6.1/01-main.webp",
+    src: "assets/img/v0.8.2/01-main.webp",
     title: "主窗口",
     desc: "精简顶栏与画布同色融合，搭配底部悬浮控制胶囊"
   };
@@ -260,7 +260,7 @@
       var title = btn.getAttribute("data-title") || "";
       var desc = btn.getAttribute("data-desc") || "";
       if (!file) return;
-      var src = "assets/img/v0.6.1/" + file;
+      var src = "assets/img/v0.8.2/" + file;
       currentHeroShot = { src: src, title: title, desc: desc };
 
       Array.prototype.forEach.call(heroTabs.querySelectorAll(".hero-tab"), function (tab) {
@@ -324,9 +324,8 @@
   });
 
   /* ==========================================================================
-     14-Shot Filterable Gallery
+     19-Shot Filterable Gallery
      ========================================================================== */
-
   var allShots = [
     { file: "01-main.webp", title: "主窗口", desc: "精简顶栏与画布同色融合，搭配底部控制胶囊", cat: "view" },
     { file: "02-thumbnails.webp", title: "缩略图浏览", desc: "底部横向胶片栏，按需异步生成缩略图", cat: "view" },
@@ -341,7 +340,12 @@
     { file: "11-start.webp", title: "启动画面", desc: "拖入图片，或点「打开」调用原生对话框选图 / 文件夹", cat: "view" },
     { file: "12-overview.webp", title: "图片总览", desc: "自适应列数网格，支持五档缩略图缩放与缓存", cat: "view" },
     { file: "13-svg.webp", title: "SVG 矢量查看", desc: "直接打开并栅格化渲染 SVG 矢量图", cat: "view" },
-    { file: "14-about.webp", title: "关于页", desc: "显示版本号、MIT 协议、官网链接与 QQ 交流群", cat: "settings" }
+    { file: "14-about.webp", title: "关于页", desc: "显示版本号、MIT 协议、官网链接与 QQ 交流群", cat: "settings" },
+    { file: "15-performance.webp", title: "性能面板", desc: "解码链路耗时、缓存命中与内存占用实时可见", cat: "tools" },
+    { file: "16-print-preview.webp", title: "打印预览", desc: "纸张方向、打印模式与页边距实时预览", cat: "tools" },
+    { file: "17-archive.webp", title: "压缩包直读", desc: "ZIP / CBZ 压缩包内直接翻页，无需解压", cat: "view" },
+    { file: "18-live-photo.webp", title: "实况照片", desc: "自动识别动图照片，一键播放原始片段", cat: "view" },
+    { file: "19-perf-budget.webp", title: "性能预算", desc: "四档性能预算与缓存上限，按设备自由调节", cat: "settings" }
   ];
 
   var galleryStageImg = document.getElementById("gallery-img");
@@ -374,7 +378,7 @@
       btn.setAttribute("aria-selected", i === currentShotIdx ? "true" : "false");
 
       var img = document.createElement("img");
-      img.src = "assets/img/v0.6.1/" + shot.file;
+      img.src = "assets/img/v0.8.2/" + shot.file;
       img.alt = shot.title;
       img.loading = "lazy";
       img.width = 320;
@@ -395,7 +399,7 @@
     if (!filteredShots.length || !galleryStageImg) return;
     currentShotIdx = (index + filteredShots.length) % filteredShots.length;
     var shot = filteredShots[currentShotIdx];
-    var src = "assets/img/v0.6.1/" + shot.file;
+    var src = "assets/img/v0.8.2/" + shot.file;
 
     swapImage(galleryStageImg, src, shot.title);
     if (galleryTitle) galleryTitle.textContent = shot.title;

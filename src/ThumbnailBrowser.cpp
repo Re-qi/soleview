@@ -74,7 +74,9 @@ ThumbnailBrowser::ThumbnailBrowser(ImageCache *cache, QWidget *parent)
         update();
     });
     m_paintClock.start();
-    connect(m_cache, &ImageCache::thumbnailReady, this, &ThumbnailBrowser::onThumbReady);
+    if (m_cache) {
+        connect(m_cache, &ImageCache::thumbnailReady, this, &ThumbnailBrowser::onThumbReady);
+    }
 }
 
 void ThumbnailBrowser::setFiles(const QStringList &files, int currentIndex)
@@ -161,6 +163,11 @@ void ThumbnailBrowser::place(int availableWidth, int bottom)
     m_bottom = bottom;
     if (isVisible() || m_expanded)
         updateGeometryAndScroll();
+}
+
+void ThumbnailBrowser::relayout()
+{
+    updateGeometryAndScroll();
 }
 
 void ThumbnailBrowser::rebuildPositions()

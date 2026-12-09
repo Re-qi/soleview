@@ -3,10 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SoleView · 纯粹、迅捷的开源 Windows 看图器</title>
+<title>SoleView · 开源 Windows 看图器</title>
 <meta name="description" content="SoleView 是一款开源的 Windows 看图器：文件夹秒开翻图、双页阅览、RAW / HEIC / AVIF / SVG 直读、EXIF 与直方图、ZIP/CBZ 压缩包浏览、批量转换与资源管理器集成。C++ 与 Qt 6 原生构建，MIT 许可证，零遥测。">
 <meta name="theme-color" content="#0b0d10">
-<link rel="icon" href="assets/img/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="assets/img/favicon.svg?v=0.8.2-2" type="image/svg+xml">
 <link rel="stylesheet" href="assets/css/style.css?v=0.8.2-20261209">
 </head>
 <body>
@@ -16,7 +16,7 @@
     <div class="brand-group">
       <a class="brand" href="#top" aria-label="SoleView 首页">
         <span class="brand-mark" aria-hidden="true">
-          <img src="assets/img/favicon.svg" width="32" height="32" alt="">
+          <img src="assets/img/favicon.svg?v=0.8.2-2" width="32" height="32" alt="">
         </span>
         <span class="brand-text">SoleView</span>
       </a>
@@ -91,7 +91,7 @@
 
       <div class="hero-stage">
         <div class="window-frame hero-window">
-          <img id="hero-img" src="assets/img/v0.6.1/01-main.webp" width="1080" height="815" alt="SoleView v0.8.2 主窗口实机截图" fetchpriority="high">
+          <img id="hero-img" src="assets/img/v0.8.2/01-main.webp" width="1080" height="815" alt="SoleView v0.8.2 主窗口实机截图" fetchpriority="high">
           <button class="zoom-hint" id="hero-zoom-btn" type="button" aria-label="放大查看当前截图">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
             <span>放大细节</span>
@@ -134,7 +134,7 @@
             </div>
           </div>
           <div class="bento-visual">
-            <img src="assets/img/v0.6.1/12-overview.webp" width="1350" height="1019" alt="SoleView 图片总览网格" loading="lazy">
+            <img src="assets/img/v0.8.2/12-overview.webp" width="1350" height="1019" alt="SoleView 图片总览网格" loading="lazy">
           </div>
         </article>
 
@@ -217,13 +217,14 @@
               <li>Windows 原生「打开」对话框支持同框选文件或文件夹</li>
             </ul>
             <div class="spot-switchers" role="tablist" aria-label="切换视角 1">
-              <button class="spot-btn active" type="button" data-spotlight="spot-1" data-src="assets/img/v0.6.1/07-context-menu.webp" data-title="右键菜单" data-caption="Fluent 统一样式，图标与快捷键右省略对齐">右键菜单</button>
-              <button class="spot-btn" type="button" data-spotlight="spot-1" data-src="assets/img/v0.6.1/10-context-menu-settings.webp" data-title="查看器右键菜单配置" data-caption="大纲层级控制可见性，右侧即时预览菜单效果">大纲配置与预览</button>
+              <button class="spot-btn active" type="button" data-spotlight="spot-1" data-src="assets/img/v0.8.2/07-context-menu.webp" data-title="右键菜单" data-caption="Fluent 统一样式，图标与快捷键右省略对齐">右键菜单</button>
+              <button class="spot-btn" type="button" data-spotlight="spot-1" data-src="assets/img/v0.8.2/10-context-menu-settings.webp" data-title="查看器右键菜单配置" data-caption="大纲层级控制可见性，右侧即时预览菜单效果">大纲配置与预览</button>
+              <button class="spot-btn" type="button" data-spotlight="spot-1" data-src="assets/img/v0.8.2/17-archive.webp" data-title="压缩包直读" data-caption="ZIP / CBZ 压缩包内直接翻页，无需解压">压缩包直读</button>
             </div>
           </div>
           <div class="spotlight-media">
             <div class="window-frame spotlight-frame" id="spot-1">
-              <img src="assets/img/v0.6.1/07-context-menu.webp" width="2560" height="1701" alt="SoleView 右键菜单实机截图" loading="lazy">
+              <img src="assets/img/v0.8.2/07-context-menu.webp" width="1080" height="815" alt="SoleView 右键菜单实机截图" loading="lazy">
             </div>
             <p class="spot-caption" id="spot-1-cap">Fluent 统一样式，图标与快捷键右省略对齐</p>
           </div>
@@ -241,14 +242,16 @@
               <li>双页模式自动并排相邻页面，兼容左/右翻向</li>
             </ul>
             <div class="spot-switchers" role="tablist" aria-label="切换视角 2">
-              <button class="spot-btn active" type="button" data-spotlight="spot-2" data-src="assets/img/v0.6.1/03-info.webp" data-title="图片信息与直方图" data-caption="EXIF 元数据与亮度直方图，按 Tab 快速呼出">图片信息</button>
-              <button class="spot-btn" type="button" data-spotlight="spot-2" data-src="assets/img/v0.6.1/05-zoom.webp" data-title="1:1 看像素" data-caption="滚轮平滑缩放与拖拽平移，保留原图清晰细节">1:1 看像素</button>
-              <button class="spot-btn" type="button" data-spotlight="spot-2" data-src="assets/img/v0.6.1/04-spread.webp" data-title="双页阅览" data-caption="相邻两页并排显示，适合画册与漫画">双页阅览</button>
+              <button class="spot-btn active" type="button" data-spotlight="spot-2" data-src="assets/img/v0.8.2/03-info.webp" data-title="图片信息与直方图" data-caption="EXIF 元数据与亮度直方图，按 Tab 快速呼出">图片信息</button>
+              <button class="spot-btn" type="button" data-spotlight="spot-2" data-src="assets/img/v0.8.2/05-zoom.webp" data-title="1:1 看像素" data-caption="滚轮平滑缩放与拖拽平移，保留原图清晰细节">1:1 看像素</button>
+              <button class="spot-btn" type="button" data-spotlight="spot-2" data-src="assets/img/v0.8.2/04-spread.webp" data-title="双页阅览" data-caption="相邻两页并排显示，适合画册与漫画">双页阅览</button>
+              <button class="spot-btn" type="button" data-spotlight="spot-2" data-src="assets/img/v0.8.2/16-print-preview.webp" data-title="打印预览" data-caption="纸张方向、打印模式与页边距实时预览">打印预览</button>
+              <button class="spot-btn" type="button" data-spotlight="spot-2" data-src="assets/img/v0.8.2/18-live-photo.webp" data-title="实况照片" data-caption="自动识别动图照片，一键播放原始片段">实况照片</button>
             </div>
           </div>
           <div class="spotlight-media">
             <div class="window-frame spotlight-frame" id="spot-2">
-              <img src="assets/img/v0.6.1/03-info.webp" width="1080" height="815" alt="SoleView 图片信息与直方图截图" loading="lazy">
+              <img src="assets/img/v0.8.2/03-info.webp" width="1080" height="815" alt="SoleView 图片信息与直方图截图" loading="lazy">
             </div>
             <p class="spot-caption" id="spot-2-cap">EXIF 元数据与亮度直方图，按 Tab 快速呼出</p>
           </div>
@@ -266,14 +269,15 @@
               <li>可选安装 360° 全景查看组件，按需取用不臃肿</li>
             </ul>
             <div class="spot-switchers" role="tablist" aria-label="切换视角 3">
-              <button class="spot-btn active" type="button" data-spotlight="spot-3" data-src="assets/img/v0.6.1/09-settings.webp" data-title="Fluent 设置" data-caption="十大分类导航与统一 Switch 开关，支持全文搜索设置项">Fluent 设置</button>
-              <button class="spot-btn" type="button" data-spotlight="spot-3" data-src="assets/img/v0.6.1/08-convert.webp" data-title="批量格式转换" data-caption="支持 PNG / JPEG / BMP / WebP / TIFF 转换、裁剪与缩放">批量转换</button>
-              <button class="spot-btn" type="button" data-spotlight="spot-3" data-src="assets/img/v0.6.1/14-about.webp" data-title="关于 SoleView" data-caption="清晰展示版本号、MIT 开源协议与官方联系渠道">关于页</button>
+              <button class="spot-btn active" type="button" data-spotlight="spot-3" data-src="assets/img/v0.8.2/09-settings.webp" data-title="Fluent 设置" data-caption="十大分类导航与统一 Switch 开关，支持全文搜索设置项">Fluent 设置</button>
+              <button class="spot-btn" type="button" data-spotlight="spot-3" data-src="assets/img/v0.8.2/08-convert.webp" data-title="批量格式转换" data-caption="支持 PNG / JPEG / BMP / WebP / TIFF 转换、裁剪与缩放">批量转换</button>
+              <button class="spot-btn" type="button" data-spotlight="spot-3" data-src="assets/img/v0.8.2/14-about.webp" data-title="关于 SoleView" data-caption="清晰展示版本号、MIT 开源协议与官方联系渠道">关于页</button>
+              <button class="spot-btn" type="button" data-spotlight="spot-3" data-src="assets/img/v0.8.2/19-perf-budget.webp" data-title="性能预算" data-caption="按设备选择解码预算与缓存，冷开速度更快">性能预算</button>
             </div>
           </div>
           <div class="spotlight-media">
             <div class="window-frame spotlight-frame" id="spot-3">
-              <img src="assets/img/v0.6.1/09-settings.webp" width="1068" height="784" alt="SoleView 设置窗口截图" loading="lazy">
+              <img src="assets/img/v0.8.2/09-settings.webp" width="1068" height="784" alt="SoleView 设置窗口截图" loading="lazy">
             </div>
             <p class="spot-caption" id="spot-3-cap">十大分类导航与统一 Switch 开关，支持全文搜索设置项</p>
           </div>
@@ -288,12 +292,12 @@
       <div class="gallery-head">
         <header class="section-head">
           <span class="eyebrow">全部实机截图</span>
-          <h2>14 个界面瞬间，所见即所得</h2>
+          <h2>19 个界面瞬间，所见即所得</h2>
           <p class="section-sub">截图全部由 SoleView 实际渲染生成，点击大图进入灯箱查看高清细节。</p>
         </header>
 
         <div class="gallery-filters" id="gallery-filters" role="tablist" aria-label="截图分类筛选">
-          <button class="filter-chip active" type="button" data-cat="all">全部 (14)</button>
+          <button class="filter-chip active" type="button" data-cat="all">全部 (19)</button>
           <button class="filter-chip" type="button" data-cat="view">浏览看图</button>
           <button class="filter-chip" type="button" data-cat="tools">工具与效果</button>
           <button class="filter-chip" type="button" data-cat="settings">设置与菜单</button>
@@ -302,7 +306,7 @@
 
       <div class="gallery">
         <div class="gallery-stage">
-          <img id="gallery-img" src="assets/img/v0.6.1/02-thumbnails.webp" width="1080" height="815" alt="缩略图浏览">
+          <img id="gallery-img" src="assets/img/v0.8.2/02-thumbnails.webp" width="1080" height="815" alt="缩略图浏览">
           <button class="stage-btn prev" id="gallery-prev" type="button" aria-label="上一张">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>
           </button>
@@ -313,7 +317,7 @@
 
         <div class="stage-footer">
           <div class="stage-meta">
-            <span class="stage-counter" id="gallery-counter">02 / 14</span>
+            <span class="stage-counter" id="gallery-counter">02 / 19</span>
             <strong id="gallery-title">缩略图浏览</strong>
             <span class="stage-desc" id="gallery-desc">底部横向胶片栏，按需异步生成缩略图</span>
           </div>
@@ -542,7 +546,7 @@
     <div class="footer-top">
       <div class="footer-brand">
         <span class="brand-mark" aria-hidden="true">
-          <img src="assets/img/favicon.svg" width="32" height="32" alt="">
+          <img src="assets/img/favicon.svg?v=0.8.2-2" width="32" height="32" alt="">
         </span>
         <div>
           <p class="footer-name">SoleView</p>
@@ -590,7 +594,7 @@
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>
   </button>
   <figure class="lb-figure">
-    <img id="lb-img" src="assets/img/v0.6.1/01-main.webp" alt="">
+    <img id="lb-img" src="assets/img/v0.8.2/01-main.webp" alt="">
     <figcaption id="lb-cap"></figcaption>
   </figure>
   <button class="lb-nav next" id="lb-next" type="button" aria-label="下一张截图">

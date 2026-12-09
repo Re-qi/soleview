@@ -1594,6 +1594,86 @@ int main(int argc, char **argv)
         }
     }
 
+    // ---------- 13. 冷开 provisional 磁盘闸门（holdDiskLevels / commitDiskLevels） ----------
+    {
+        const QImage img = makeGradient(1200, 900);
+        const QString path = writeStripTiff(tmp.path(), QStringLiteral("provisional.tif"), img,
+                                            5, 4, 3, -1);
+        CHECK(!path.isEmpty());
+        if (!path.isEmpty()) {
+            TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/provisional"));
+            TileBuilder::setTestPerImageCapBytes(4000000);
+            QString err;
+            CHECK(TileBuilder::build(path, nullptr, &err));
+            TileBuilder::setTestPerImageCapBytes(0);
+            TileStore::Manifest m;
+            CHECK(TileStore::load(keyFor(path), &m));
+            CHECK(m.complete);
+            CHECK(m.minDiskLevel >= 1);
+            const int diskLevel = m.minDiskLevel;
+            const QString store = TileStore::storeDir(keyFor(path));
+            const QImage overview = QImageReader(store + QStringLiteral("/overview.png")).read();
+            CHECK(!overview.isNull());
+
+            auto src = std::make_shared<TileStoreSource>(keyFor(path), m, overview, 0);
+            src->setUseIcc(true);
+            int readyCalls = 0;
+            QObject::connect(src.get(), &ITileSource::tileReady, &app,
+                             [&readyCalls](int, int, int) { ++readyCalls; });
+            QElapsedTimer clock;
+
+            // 13a. provisional：闸门顶到全层按需 → 磁盘上有瓦片的层也绝不读盘。
+            src->holdDiskLevels();
+            CHECK(src->isOnDemandLevel(0));
+            CHECK(src->isOnDemandLevel(diskLevel));
+            CHECK(src->cachedTile(diskLevel, 0, 0).isNull());
+            CHECK(src->pendingDiskReads() == 0);
+            CHECK(src->inflightDiskReads() == 0);
+            // 按需通路必须真的出图（证明是改走源条带现解，而不是卡死）。
+            clock.start();
+            while (src->cachedTile(diskLevel, 0, 0).isNull() && clock.elapsed() < 8000) {
+                app.processEvents();
+                QThread::msleep(5);
+            }
+            CHECK(!src->cachedTile(diskLevel, 0, 0).isNull());
+            CHECK(readyCalls > 0);
+            // 全程零磁盘活动，且坏块记账不被 provisional 污染（A10② 护栏）。
+            CHECK(src->pendingDiskReads() == 0);
+            CHECK(src->inflightDiskReads() == 0);
+            CHECK(src->consecutiveBadBlocks() == 0);
+            CHECK(!src->invalidationRequested());
+
+            // 13b. commit：闸门降到 manifest.minDiskLevel → 同层未命中改走磁盘队列。
+            src->commitDiskLevels();
+            CHECK(!src->isOnDemandLevel(diskLevel));
+            CHECK(src->isOnDemandLevel(0));   // L0 真源不变，仍按需
+            clock.restart();
+            while (src->inflightOnDemandBands() > 0 && clock.elapsed() < 8000) {
+                app.processEvents();
+                QThread::msleep(5);
+            }
+            CHECK(src->inflightOnDemandBands() == 0);
+            // 换 ty=1（13a 只解了 ty=0 那条带），必须是磁盘队列接手。
+            CHECK(src->cachedTile(diskLevel, 0, 1).isNull());
+            CHECK(src->pendingDiskReads() + src->inflightDiskReads() > 0);
+            clock.restart();
+            while (src->cachedTile(diskLevel, 0, 1).isNull() && clock.elapsed() < 8000) {
+                app.processEvents();
+                QThread::msleep(5);
+            }
+            const QImage diskTile = src->cachedTile(diskLevel, 0, 1);
+            CHECK(!diskTile.isNull());
+            // 底行是边界块：按该层尺寸推算实际宽高，不写死 256。
+            const TileStore::LevelDesc &ld = m.levels.at(diskLevel);
+            CHECK(diskTile.size() == QSize(qMin(256, ld.width),
+                                           qMin(256, ld.height - 256)));
+
+            // 13c. 闸门只降一次：commit 之后再 hold 必须无效。
+            src->holdDiskLevels();
+            CHECK(!src->isOnDemandLevel(diskLevel));
+        }
+    }
+
     TileStore::setRootOverride(QString());
 
     if (g_failures == 0) {

@@ -274,6 +274,7 @@ add_executable(soleview WIN32
     src/Chrome.cpp
     src/Chrome.h
     src/CtxMenu.cpp
+    src/StyledMenu.cpp
     src/CtxMenu.h
     src/MenuIcons.cpp
     src/MenuIcons.h
@@ -671,6 +672,28 @@ if(BUILD_TESTING)
     target_link_libraries(soleview-minimap-test PRIVATE Qt6::Core)
     add_test(NAME minimap.pure COMMAND soleview-minimap-test)
     soleview_reset_integrity_label(soleview-minimap-test)
+
+    # #86 / #97：底栏显隐时胶片栏锚点与鸟瞰图避让的唯一几何口径（header-only）。
+    add_executable(soleview-chromelayout-test tests/unit/chrome_layout_math_test.cpp)
+    target_include_directories(soleview-chromelayout-test PRIVATE src)
+    target_link_libraries(soleview-chromelayout-test PRIVATE Qt6::Core)
+    add_test(NAME chromelayout.pure COMMAND soleview-chromelayout-test)
+    soleview_reset_integrity_label(soleview-chromelayout-test)
+
+    # #86：胶片栏锚点同步。relocateBrowser() 改锚点后再触发
+    # ThumbnailBrowser::updateGeometryAndScroll()，不得用过期 m_bottom 拽回旧位置。
+    # ImageCache / Chrome 只给链接替身（thumbnail_browser_stubs.cpp），不拖解码链路。
+    add_executable(soleview-thumbbrowser-anchor-test
+        tests/unit/thumbnail_browser_anchor_test.cpp
+        tests/unit/thumbnail_browser_stubs.cpp
+        src/ThumbnailBrowser.cpp
+        src/ImageCache.h)
+    target_include_directories(soleview-thumbbrowser-anchor-test PRIVATE src)
+    target_link_libraries(soleview-thumbbrowser-anchor-test PRIVATE Qt6::Widgets Qt6::Gui)
+    add_test(NAME thumbbrowser-anchor.pure COMMAND soleview-thumbbrowser-anchor-test)
+    set_tests_properties(thumbbrowser-anchor.pure PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    soleview_reset_integrity_label(soleview-thumbbrowser-anchor-test)
 
     # X-1 / #13：打印布局纯计算（横竖方向 / 1:1 物理尺寸 / DPI 回落 / 超边裁切 /
     # 页边距与硬边距 / PDF 零边距）。不建窗口，不接打印机。
@@ -1112,6 +1135,7 @@ if(BUILD_TESTING)
     add_executable(soleview-ctxmenu-mouse-click-test
         tests/unit/ctxmenu_mouse_click_test.cpp
         src/CtxMenu.cpp
+        src/StyledMenu.cpp
         src/MenuIcons.cpp
         src/AppIcon.cpp)
     target_include_directories(soleview-ctxmenu-mouse-click-test PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR}/shared)
@@ -1119,6 +1143,20 @@ if(BUILD_TESTING)
     target_link_libraries(soleview-ctxmenu-mouse-click-test PRIVATE Qt6::Widgets Qt6::Svg Qt6::Gui dwmapi)
     add_test(NAME ctxmenu-mouse-click.pure COMMAND soleview-ctxmenu-mouse-click-test)
     soleview_reset_integrity_label(soleview-ctxmenu-mouse-click-test)
+
+    # #98 / #99 回归：CtxMenu 自绘宽度口径。无快捷区时窗口不得窄于 Qt 的
+    # QMenu::sizeHint()（否则右对齐快捷键被裁、子菜单与父菜单右缘露缝）；
+    # 有快捷区时仍保持内容口径，单格快捷区不得被 Qt 算成双倍宽膨胀。
+    add_executable(soleview-ctxmenu-width-test
+        tests/unit/ctxmenu_width_test.cpp
+        src/CtxMenu.cpp
+        src/StyledMenu.cpp
+        src/MenuIcons.cpp
+        src/AppIcon.cpp)
+    target_include_directories(soleview-ctxmenu-width-test PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR}/shared)
+    target_link_libraries(soleview-ctxmenu-width-test PRIVATE Qt6::Widgets Qt6::Svg Qt6::Gui dwmapi)
+    add_test(NAME ctxmenu-width.pure COMMAND soleview-ctxmenu-width-test)
+    soleview_reset_integrity_label(soleview-ctxmenu-width-test)
 
     # 机身有效画幅（LibRaw raw_inset_crops[0]）→ params.cropbox 换算与守卫。
     # 纯函数单测，不依赖 libraw：覆盖 Sony ARW 真实样本、Canon 带 margin 样本、

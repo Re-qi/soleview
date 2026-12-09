@@ -53,6 +53,7 @@ class QPushButton;
 class QTimer;
 class QMenu;
 class CtxMenu;
+class StyledMenu;
 class QMouseEvent;
 class QResizeEvent;
 class QShowEvent;
@@ -354,10 +355,10 @@ private:
     QString commandCheckReport() const;  // 命令表 ↔ mk() 注册表对账（漏项/孤儿）
     QMenu *buildContextMenu();
     QMenu *buildBrowseMenu();
-    QMenu *buildSlideshowMenu(CtxMenu *parentMenu = nullptr);
+    QMenu *buildSlideshowMenu(StyledMenu *parentMenu = nullptr);
     QMenu *buildBookmarkMenu();
     QMenu *buildEditMenu();
-    QMenu *buildCopytoMenu(CtxMenu *parentMenu = nullptr);
+    QMenu *buildCopytoMenu(StyledMenu *parentMenu = nullptr);
     QMenu *buildSystemMenu();
     // 三横菜单：完整一级信息架构（文件 / 幻灯片 / 书签 / 编辑与转换 / 复制到 /
     // 浏览与显示 / 参数 / 窗口与应用）。每次弹出重建，勾选态取真实运行态。
