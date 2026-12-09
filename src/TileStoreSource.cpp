@@ -59,6 +59,38 @@ TileStoreSource::TileStoreSource(const TileStore::Key &key,
         lv.tileH = TileStore::kTileSize;
         m_info.levels.append(lv);
     }
+    // 磁盘闸门默认等于真源：与改造前逐层判定 100% 一致。
+    m_diskFloor.store(qMax(0, manifest.minDiskLevel), std::memory_order_release);
+}
+
+void TileStoreSource::holdDiskLevels()
+{
+    if (m_diskCommitted) {
+        return;   // 闸门只降不升：已放行过磁盘读的源绝不能被顶回全按需
+    }
+    m_diskFloor.store(qMax(0, m_info.levels.size()), std::memory_order_release);
+    // 全层按需时每块都是现解现用，内存 LRU 要放得下一屏（与按需模式同口径）。
+    m_cacheLimitBytes = qMax(m_cacheLimitBytes, qint64(96) << 20);
+}
+
+void TileStoreSource::commitDiskLevels()
+{
+    if (m_diskCommitted) {
+        return;   // 幂等
+    }
+    m_diskCommitted = true;
+    // 只降闸门，不动 manifest / generation / 坏块计数：几何不变，在飞按需结果仍有效。
+    m_diskFloor.store(qMax(0, m_manifest.minDiskLevel), std::memory_order_release);
+}
+
+bool TileStoreSource::coveredByOnDemandBand(int level, int tx, int ty) const
+{
+    for (const OnDemandBandReq &f : m_onDemandInflight) {
+        if (f.level == level && f.ty == ty && tx >= f.txMin && tx <= f.txMax) {
+            return true;
+        }
+    }
+    return false;
 }
 
 TileStoreSource::~TileStoreSource()
@@ -129,13 +161,10 @@ QImage TileStoreSource::cachedTile(int level, int tx, int ty)
     // 这里只把该行带排进队列，结果由 Heavy 车道从源条带 TIFF 流式解码后回投。
     if (isOnDemandLevel(level)) {
         // 该块是否已被某个在飞 band 覆盖？覆盖了就绝不重复排队。
-        for (const OnDemandBandReq &f : m_onDemandInflight) {
-            if (f.level == level && f.ty == ty && tx >= f.txMin && tx <= f.txMax) {
-                return QImage();
-            }
+        if (!coveredByOnDemandBand(level, tx, ty)) {
+            enqueueOnDemandBand(level, tx, ty);
+            pumpOnDemandQueue();
         }
-        enqueueOnDemandBand(level, tx, ty);
-        pumpOnDemandQueue();
         return QImage();
     }
     // A10②：已请求失效后只读内存 LRU，不再每帧重读坏块（无重试风暴）。
@@ -161,6 +190,10 @@ void TileStoreSource::enqueueDiskTile(int level, int tx, int ty)
     const quint64 key = tileKey(level, tx, ty);
     // 严格去重：已缓存 / 已在飞 / 已排队三种都绝不重复入队。
     if (m_cache.contains(key) || m_diskInflight.contains(key) || m_diskQueued.contains(key)) {
+        return;
+    }
+    // commit 之后同一块可能还有按需条带在飞：让现解结果落地，绝不重复读盘。
+    if (coveredByOnDemandBand(level, tx, ty)) {
         return;
     }
     // 待读栈按最新视口优先：新请求前插，满时丢最旧（队尾）。
