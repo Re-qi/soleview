@@ -475,6 +475,23 @@ public:
     {
         setCursor(Qt::PointingHandCursor);
         setMouseTracking(true);
+        // 静止淡出：闲置一段时间后整块鸟瞰图淡到很薄的不透明度，鼠标移入/拖动
+        // 立即恢复。用 QGraphicsOpacityEffect 而非逐帧改绘制，命中测试不受影响，
+        // 淡出后仍可点。时长与 Chrome 的 180/160ms 同档，观感统一。
+        m_effect = new QGraphicsOpacityEffect(this);
+        m_effect->setOpacity(1.0);
+        setGraphicsEffect(m_effect);
+        m_fade = new QPropertyAnimation(m_effect, "opacity", this);
+        m_fade->setDuration(200);
+        m_fade->setEasingCurve(QEasingCurve::InOutQuad);
+        m_idle = new QTimer(this);
+        m_idle->setSingleShot(true);
+        m_idle->setInterval(1200);
+        connect(m_idle, &QTimer::timeout, this, [this]() {
+            if (!m_dragging && !underMouse()) {
+                fadeTo(kIdleOpacity);
+            }
+        });
         hide();
     }
 
@@ -502,6 +519,12 @@ public:
         }
         setFixedSize(tw + pad * 2, th + pad * 2);
         update();
+        // 滚动/缩放/翻页都会走到这里，天然是「活动」信号：恢复清晰，并在
+        // 停下 1.2s 后淡出。fadeTo 有目标值保护，每帧调用不会互相打架。
+        fadeTo(1.0);
+        if (!underMouse() && !m_dragging) {
+            m_idle->start();
+        }
     }
 
     QRectF highlightRect() const { return m_layout.highlightRect; }
@@ -546,6 +569,8 @@ protected:
     {
         if (event->button() == Qt::LeftButton) {
             m_dragging = true;
+            m_idle->stop();
+            fadeTo(1.0);
             setCursor(Qt::ClosedHandCursor);
             jumpAt(event->position());
             event->accept();
@@ -569,13 +594,65 @@ protected:
         if (m_dragging && event->button() == Qt::LeftButton) {
             m_dragging = false;
             setCursor(Qt::PointingHandCursor);
+            if (!underMouse()) {
+                m_idle->start();
+            }
             event->accept();
             return;
         }
         QWidget::mouseReleaseEvent(event);
     }
 
+    void enterEvent(QEnterEvent *event) override
+    {
+        m_idle->stop();
+        fadeTo(1.0);
+        QWidget::enterEvent(event);
+    }
+
+    void leaveEvent(QEvent *event) override
+    {
+        if (!m_dragging) {
+            m_idle->start();
+        }
+        QWidget::leaveEvent(event);
+    }
+
+    void showEvent(QShowEvent *event) override
+    {
+        QWidget::showEvent(event);
+        // 重新出现（切图/重排后）从清晰态开始，避免沿用上次淡出的半透明值。
+        if (m_effect && m_effect->opacity() < 1.0) {
+            m_effect->setOpacity(1.0);
+        }
+        m_target = 1.0;
+        if (!underMouse() && !m_dragging) {
+            m_idle->start();
+        }
+    }
+
 private:
+    // 静止态的「很薄」不透明度；鼠标移入/拖动恢复 1.0。目标值刻意压低，
+    // 让它退到几乎只是画面的淡淡影子，不抢视觉焦点。
+    static constexpr qreal kIdleOpacity = 0.28;
+
+    void fadeTo(qreal target)
+    {
+        if (!m_effect || !m_fade) {
+            return;
+        }
+        // 目标未变就跳过：updateLayout 在滚动时每帧调用，若不加这层保护，
+        // 淡出途中的每帧都会 stop+start，动画永远走不完。
+        if (qFuzzyCompare(m_target, target)) {
+            return;
+        }
+        m_target = target;
+        m_fade->stop();
+        m_fade->setStartValue(m_effect->opacity());
+        m_fade->setEndValue(target);
+        m_fade->start();
+    }
+
     void jumpAt(const QPointF &localPos)
     {
         if (!m_canvas || !m_layout.visible) {
@@ -594,6 +671,10 @@ private:
     QSize m_thumbLogicalSize;
     qreal m_thumbDpr = 0.0;
     bool m_dragging = false;
+    QGraphicsOpacityEffect *m_effect = nullptr;
+    QPropertyAnimation *m_fade = nullptr;
+    QTimer *m_idle = nullptr;
+    qreal m_target = 1.0;
 };
 
 ImageCanvas::ImageCanvas(QWidget *parent)
