@@ -1963,7 +1963,9 @@ void MainWindow::updateChromeProximity()
     updateDockProximity();
 }
 
-// 顶部两条：进入窗口上方 76px 显示，退到 96px 以下才隐藏（20px 滞回）。
+// 顶部两条：进入窗口上方 44px 显示，退到 56px 以下才隐藏（12px 滞回）。
+// 44px 仅比顶栏自身高 38px 多 6px：信息 HUD 贴顶时「性能」页签约在 y≈72，
+// 收窄后不再落入热区，避免鼠标上移点页签时误唤出顶栏、把面板联动下移而点空。
 void MainWindow::updateTopProximity()
 {
     if (!m_topBar) {
@@ -1987,7 +1989,7 @@ void MainWindow::updateTopProximity()
     const bool want = isTopBarPopup(QApplication::activePopupWidget())
                       || m_topBar->hasFocus()
                       || (inside && local.y() <= (m_pictureBorderless
-                              ? qMin(height() / 3, shown ? 56 : 32) : (shown ? 96 : 76)));
+                              ? qMin(height() / 3, shown ? 56 : 32) : (shown ? 56 : 44)));
 
     if (want) {
         m_topHideTimer->stop();
