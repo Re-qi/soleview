@@ -6,14 +6,23 @@
 
 #include <functional>
 
+#include "LoadError.h"
+
 // 相机 RAW 解码（libraw）。QImageReader 不认 RAW，这里用 libraw 兜底。
 // 返回空 QImage 表示该文件不是支持的 RAW 或解码失败。
 // toneMapSdr：16bit RAW 不再 >>8 截断，改为 ToneMap ACES 曲线映射出 8bit
 //（HDR 显示开关）；8bit RAW 两条路径逐字节相同。
 // isCancelled：可选取消轮询；返回 true 时通过 libraw 进度回调尽快中止并返回空图。
+// categoryOut：可选失败类别出口（CompressedRaw = 压缩版哈苏 3FR/FFF，解不出全尺寸）。
 QImage loadRawImage(const QString &path, QString *errorOut = nullptr,
                     bool toneMapSdr = false,
-                    const std::function<bool()> &isCancelled = {});
+                    const std::function<bool()> &isCancelled = {},
+                    LoadErrorCategory *categoryOut = nullptr);
+
+// 压缩版哈苏 3FR/FFF 判定（纯 TIFF 头解析，不碰像素）：后缀是 fff/3fr、厂商是
+// Hasselblad，且某个 IFD（含 SubIFD）存在 Compression=7 且尺寸明显大于 IFD0 预览。
+// 这类文件的 RAW 主图是 JPEG 压缩条带，LibRaw 0.22 直接拒开，只能显示内嵌预览。
+bool isCompressedHasselbladRaw(const QString &path);
 
 // libraw 支持的全部相机 RAW 扩展名（不含点、全小写），全仓唯一事实来源。
 const QStringList &rawFileExtensions();

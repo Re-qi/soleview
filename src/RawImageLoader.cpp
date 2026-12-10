@@ -232,6 +232,144 @@ QImage applyExifOrientation(const QImage &img, int orientation)
 
 } // namespace
 
+// #101：压缩版哈苏 3FR/FFF。IFD0 只有未压缩内嵌预览（H6D-100c 为 1288×966），
+// 真正 RAW 主图在 SubIFD（12000×8816，Compression=7 JPEG 条带）。LibRaw 0.22 的
+// open_file 对这类容器直接返回 -2，Qt tiff 插件则只读出 IFD0 预览。
+// 只看头标签、不碰像素；后缀不是 fff/3fr 或厂商不是 Hasselblad 一律 false。
+bool isCompressedHasselbladRaw(const QString &path)
+{
+    const QString suffix = QFileInfo(path).suffix().toLower();
+    if (suffix != QLatin1String("fff") && suffix != QLatin1String("3fr")) {
+        return false;
+    }
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+    const QByteArray hdr = f.read(8);
+    if (hdr.size() < 8) {
+        return false;
+    }
+    bool le;
+    if (hdr[0] == 'I' && hdr[1] == 'I') {
+        le = true;
+    } else if (hdr[0] == 'M' && hdr[1] == 'M') {
+        le = false;
+    } else {
+        return false;
+    }
+    const auto u16 = [le](const char *p) -> quint32 {
+        const uchar *b = reinterpret_cast<const uchar *>(p);
+        return le ? quint32(b[0] | (b[1] << 8)) : quint32((b[0] << 8) | b[1]);
+    };
+    const auto u32 = [le](const char *p) -> quint32 {
+        const uchar *b = reinterpret_cast<const uchar *>(p);
+        return le ? quint32(b[0] | (b[1] << 8) | (b[2] << 16) | (quint32(b[3]) << 24))
+                  : quint32((quint32(b[0]) << 24) | (quint32(b[1]) << 16)
+                            | (quint32(b[2]) << 8) | b[3]);
+    };
+    if (u16(hdr.constData() + 2) != 42) {
+        return false;
+    }
+    QVector<quint32> pending;
+    pending.append(u32(hdr.constData() + 4));
+    bool sawHasselblad = false;
+    bool compressedMain = false;
+    qint64 previewArea = 0;
+    int guard = 0;
+    while (!pending.isEmpty() && guard++ < 16 && !compressedMain) {
+        const quint32 off = pending.takeFirst();
+        if (off < 8 || !f.seek(qint64(off))) {
+            continue;
+        }
+        const QByteArray cntB = f.read(2);
+        if (cntB.size() < 2) {
+            continue;
+        }
+        const quint16 count = quint16(u16(cntB.constData()));
+        if (count == 0 || count > 512) {
+            continue;   // 异常条目数，别硬读
+        }
+        const QByteArray ents = f.read(int(count) * 12);
+        if (ents.size() < int(count) * 12) {
+            continue;
+        }
+        const QByteArray nxtB = f.read(4);
+        const quint32 next = nxtB.size() == 4 ? u32(nxtB.constData()) : 0;
+        int w = 0, h = 0, comp = -1;
+        for (int i = 0; i < int(count); ++i) {
+            const char *e = ents.constData() + i * 12;
+            const quint16 tag = quint16(u16(e));
+            const quint16 type = quint16(u16(e + 2));
+            const quint32 n = u32(e + 4);
+            // 取数组首值（SHORT/LONG）：内联不够 4 字节时按偏移读。
+            auto firstValue = [&]() -> quint32 {
+                const int unitBytes = type == 3 ? 2 : (type == 4 ? 4 : 0);
+                if (unitBytes == 0 || n == 0) {
+                    return 0;
+                }
+                if (int(n) * unitBytes <= 4) {
+                    return type == 3 ? u16(e + 8) : u32(e + 8);
+                }
+                const qint64 cur = f.pos();
+                const QByteArray v = f.seek(qint64(u32(e + 8))) ? f.read(4) : QByteArray();
+                f.seek(cur);
+                if (v.size() < 4) {
+                    return 0;
+                }
+                return type == 3 ? u16(v.constData()) : u32(v.constData());
+            };
+            if (tag == 256) {
+                w = int(firstValue());
+            } else if (tag == 257) {
+                h = int(firstValue());
+            } else if (tag == 259) {
+                comp = int(firstValue());
+            } else if (tag == 330 && type == 4) {
+                if (int(n) * 4 <= 4) {
+                    pending.append(u32(e + 8));
+                } else {
+                    const qint64 cur = f.pos();
+                    const QByteArray arr = f.seek(qint64(u32(e + 8)))
+                                               ? f.read(int(qMin<quint32>(n, 16)) * 4)
+                                               : QByteArray();
+                    f.seek(cur);
+                    for (int k = 0; k + 4 <= arr.size(); k += 4) {
+                        pending.append(u32(arr.constData() + k));
+                    }
+                }
+            } else if (tag == 271 && type == 2) {
+                QByteArray name;
+                if (n <= 4) {
+                    name = QByteArray(e + 8, int(n));
+                } else {
+                    const qint64 cur = f.pos();
+                    if (f.seek(qint64(u32(e + 8)))) {
+                        name = f.read(int(qMin<quint32>(n, 32)));
+                    }
+                    f.seek(cur);
+                }
+                if (QString::fromLatin1(name).contains(QLatin1String("hasselblad"),
+                                                       Qt::CaseInsensitive)) {
+                    sawHasselblad = true;
+                }
+            }
+        }
+        if (w > 0 && h > 0) {
+            const qint64 area = qint64(w) * qint64(h);
+            if (previewArea == 0) {
+                previewArea = area;
+            } else if (comp == 7 && area > previewArea * 2) {
+                compressedMain = true;   // 全尺寸主图是 JPEG 压缩条带
+            }
+        }
+        if (next != 0) {
+            pending.append(next);
+        }
+    }
+    return sawHasselblad && compressedMain;
+}
+
 bool hasValidCameraWb(const float camMul[4])
 {
     if (camMul == nullptr) {
@@ -267,18 +405,24 @@ bool isTiffContainerRawPreview(const QString &path, const QSize &decodedSize)
     if (decodedSize.width() <= 0 || decodedSize.height() <= 0) {
         return false;
     }
-    // Stage 1：只对 .tif/.tiff 生效，绝不把 tif/tiff 加进 rawFileExtensions()。
+    // Stage 1：.tif/.tiff（绝不把 tif/tiff 加进 rawFileExtensions()）走尺寸启发式；
+    // .fff/.3fr 本身就是哈苏 RAW 容器（#101），不用短边过滤，交给 Stage 2 实证。
     const QFileInfo fi(path);
     const QString suffix = fi.suffix().toLower();
-    if (suffix != QLatin1String("tif") && suffix != QLatin1String("tiff")) {
+    const bool tiffSuffix = suffix == QLatin1String("tif")
+                            || suffix == QLatin1String("tiff");
+    const bool hasselbladSuffix = suffix == QLatin1String("fff")
+                                  || suffix == QLatin1String("3fr");
+    if (!tiffSuffix && !hasselbladSuffix) {
         return false;
     }
     if (fi.size() <= 1024 * 1024) {
         return false;
     }
     // 实测 5 个 TIFF 容器样本：Kodak 内嵌预览短边 128/104，Nikon D800 全幅
-    // TIFF 短边 2456/3680/4912；512 把所有样本泾渭分开。
-    if (qMin(decodedSize.width(), decodedSize.height()) > 512) {
+    // TIFF 短边 2456/3680/4912；512 把所有样本泾渭分开。哈苏预览 966×1288
+    // 短边超 512，按 RAW 后缀跳过这条，靠 Stage 2 的 LibRaw 正验证兜底。
+    if (tiffSuffix && qMin(decodedSize.width(), decodedSize.height()) > 512) {
         return false;
     }
 #ifndef HAS_LIBRAW
@@ -320,7 +464,8 @@ bool isTiffContainerRawPreview(const QString &path, const QSize &decodedSize)
 }
 
 QImage loadRawImage(const QString &path, QString *errorOut, bool toneMapSdr,
-                    const std::function<bool()> &isCancelled)
+                    const std::function<bool()> &isCancelled,
+                    LoadErrorCategory *categoryOut)
 {
     if (isCancelled && isCancelled()) {
         return QImage();
@@ -350,9 +495,20 @@ QImage loadRawImage(const QString &path, QString *errorOut, bool toneMapSdr,
                                  const_cast<std::function<bool()> *>(&isCancelled));
     }
     if (openRawFile(raw, path) != LIBRAW_SUCCESS) {
-        if (errorOut && !(isCancelled && isCancelled())) {
-            *errorOut = QCoreApplication::translate("RawImageLoader", "libraw 打开失败");
+        // #101：压缩版哈苏 3FR/FFF 是「文件没坏但开源解码器解不了」，要能给出
+        // 可行动的提示（仅预览 / 用 Phocus 导出），不能退化成「文件可能已损坏」。
+        const bool compressedHasselblad = isCompressedHasselbladRaw(path);
+        if (categoryOut && compressedHasselblad) {
+            *categoryOut = LoadErrorCategory::CompressedRaw;
         }
+        if (errorOut && !(isCancelled && isCancelled())) {
+            *errorOut = compressedHasselblad
+                            ? QCoreApplication::translate(
+                                  "RawImageLoader",
+                                  "压缩格式哈苏 RAW（3FR/FFF），开源解码器不支持全尺寸解码")
+                            : QCoreApplication::translate("RawImageLoader", "libraw 打开失败");
+        }
+        raw.recycle();
         return QImage();
     }
     // 机身有效画幅（DefaultCrop）裁切：Sony A7 IV 等 Lossless ARW 按 512×512 分块
@@ -493,7 +649,7 @@ QImage loadRawImage(const QString &path, QString *errorOut, bool toneMapSdr,
 }
 #else
 QImage loadRawImage(const QString &, QString *errorOut, bool,
-                    const std::function<bool()> &)
+                    const std::function<bool()> &, LoadErrorCategory *)
 {
     if (errorOut) *errorOut = QCoreApplication::translate("RawImageLoader", "当前构建未启用 libraw，无法解码 RAW");
     return QImage();

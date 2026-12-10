@@ -650,6 +650,130 @@ int main(int argc, char **argv)
         }
     }
 
+    // 14. #101：压缩版哈苏 3FR/FFF 判定（只看 TIFF 头标签，不解码像素）
+    {
+        QTemporaryDir tmp;
+        CHECK(tmp.isValid());
+
+        // 合成 TIFF：IFD0 = 未压缩内嵌预览，SubIFD(tag 330) = 全尺寸主图。
+        // 结构对齐真实 3FR（H6D-100c：预览 1288×966，主图 12000×8816 comp=7）。
+        const auto buildTiff = [](const QByteArray &make, int pvW, int pvH, int pvComp,
+                                  int mnW, int mnH, int mnComp, bool le) {
+            QByteArray out;
+            const auto p16 = [&out, le](quint16 v) {
+                if (le) {
+                    out.append(char(v & 0xFF));
+                    out.append(char((v >> 8) & 0xFF));
+                } else {
+                    out.append(char((v >> 8) & 0xFF));
+                    out.append(char(v & 0xFF));
+                }
+            };
+            const auto p32 = [&out, le](quint32 v) {
+                for (int s = 0; s < 32; s += 8) {
+                    out.append(char((v >> (le ? s : 24 - s)) & 0xFF));
+                }
+            };
+            const auto entry = [&](quint16 tag, quint16 type, quint32 count, quint32 value) {
+                p16(tag);
+                p16(type);
+                p32(count);
+                if (type == 3) {
+                    p16(quint16(value));   // SHORT 内联在 value 字段前 2 字节
+                    p16(0);
+                } else {
+                    p32(value);
+                }
+            };
+            const QByteArray makeZ = make.isEmpty() ? QByteArray() : make + '\0';
+            const int entries0 = 4 + (make.isEmpty() ? 0 : 1);
+            const quint32 makeOff = 8 + 2 + quint32(entries0) * 12 + 4;
+            quint32 subOff = makeOff + quint32(makeZ.size());
+            if (subOff % 2) {
+                ++subOff;
+            }
+
+            out.append(le ? "II" : "MM", 2);
+            p16(42);
+            p32(8);   // IFD0 偏移
+            p16(quint16(entries0));
+            entry(256, 3, 1, quint32(pvW));
+            entry(257, 3, 1, quint32(pvH));
+            entry(259, 3, 1, quint32(pvComp));
+            entry(330, 4, 1, subOff);
+            if (!make.isEmpty()) {
+                entry(271, 2, quint32(makeZ.size()), makeOff);
+            }
+            p32(0);   // 无后续 IFD
+            out.append(makeZ);
+            while (quint32(out.size()) < subOff) {
+                out.append('\0');
+            }
+            p16(3);
+            entry(256, 3, 1, quint32(mnW));
+            entry(257, 3, 1, quint32(mnH));
+            entry(259, 3, 1, quint32(mnComp));
+            p32(0);
+            return out;
+        };
+
+        const auto writeSynthetic = [&tmp](const QString &name, const QByteArray &bytes) {
+            QFile f(tmp.filePath(name));
+            if (!f.open(QIODevice::WriteOnly) || f.write(bytes) != bytes.size()) {
+                ++g_failures;
+                return QString();
+            }
+            return f.fileName();
+        };
+
+        const QByteArray hbl("Hasselblad");
+        const QString compressedFff = writeSynthetic(
+            QStringLiteral("compressed.fff"),
+            buildTiff(hbl, 1288, 966, 1, 12000, 8816, 7, false));
+        CHECK(isCompressedHasselbladRaw(compressedFff));
+
+        // little-endian 容器同样识别
+        CHECK(isCompressedHasselbladRaw(writeSynthetic(
+            QStringLiteral("compressed_le.3fr"),
+            buildTiff(hbl, 1288, 966, 1, 12000, 8816, 7, true))));
+
+        // 主图没压缩（comp != 7）：不是本问题，交给常规 LibRaw 流程
+        CHECK(!isCompressedHasselbladRaw(writeSynthetic(
+            QStringLiteral("uncompressed.fff"),
+            buildTiff(hbl, 1288, 966, 1, 12000, 8816, 1, false))));
+
+        // 厂商不是哈苏：不能套用哈苏专属结论
+        CHECK(!isCompressedHasselbladRaw(writeSynthetic(
+            QStringLiteral("other.fff"),
+            buildTiff("Canon", 1288, 966, 1, 12000, 8816, 7, false))));
+
+        // 头里没有 Make 标签：同样不认定
+        CHECK(!isCompressedHasselbladRaw(writeSynthetic(
+            QStringLiteral("nomake.3fr"),
+            buildTiff(QByteArray(), 1288, 966, 1, 12000, 8816, 7, false))));
+
+        // 后缀不是 fff/3fr（内容一模一样）：不走该判定
+        CHECK(!isCompressedHasselbladRaw(writeSynthetic(
+            QStringLiteral("same.tif"),
+            buildTiff(hbl, 1288, 966, 1, 12000, 8816, 7, false))));
+
+        // 文件不存在 / 非 TIFF 魔数
+        CHECK(!isCompressedHasselbladRaw(tmp.filePath(QStringLiteral("missing.fff"))));
+        CHECK(!isCompressedHasselbladRaw(writeSynthetic(
+            QStringLiteral("junk.fff"), QByteArray("not a tiff at all"))));
+
+        // #101 的错误类别直达：合成文件 LibRaw 必然打不开，应给压缩哈苏专用
+        // 类别与可行动文案，而不是笼统的“文件可能已损坏”。
+        {
+            QString err;
+            LoadErrorCategory cat = LoadErrorCategory::None;
+            const QImage img = loadRawImage(compressedFff, &err, false, {}, &cat);
+            CHECK(img.isNull());
+            CHECK(cat == LoadErrorCategory::CompressedRaw);
+            CHECK(err.contains(QStringLiteral("哈苏")));
+        }
+    }
+
     if (g_failures == 0) {
         std::printf("formats.pure: PASS\n");
         return 0;

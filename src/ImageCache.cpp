@@ -1647,7 +1647,8 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
                 if (!rawImg.isNull() && isEmbeddedPreview(path, rawImg.size())) {
                     QString rawErr;
                     QImage rawTry = loadRawImage(path, &rawErr, hdrTonemap,
-                                                 [&stillCurrent]() { return !stillCurrent(); });
+                                                 [&stillCurrent]() { return !stillCurrent(); },
+                                                 &loadCategory);
                     if (!stillCurrent()) {
                         abandon();
                         return;
@@ -1665,7 +1666,8 @@ void ImageCache::startFullDecode(const QString &path, const QSize &previewSize,
         if (rawFile && !noRaw) {
             QString rawErr;
             rawImg = loadRawImage(path, &rawErr, hdrTonemap,
-                                  [&stillCurrent]() { return !stillCurrent(); });
+                                  [&stillCurrent]() { return !stillCurrent(); },
+                                  &loadCategory);
             if (!stillCurrent()) {
                 abandon();
                 return;

@@ -6942,6 +6942,12 @@ QString loadErrorAdvice(LoadErrorCategory category)
         return QCoreApplication::translate(
             "MainWindow",
             "当前可用内存不足，已跳过整图解码；请关闭其他占用内存的程序后重试");
+    case LoadErrorCategory::CompressedRaw:
+        // #101：文件没坏，是压缩版哈苏 3FR/FFF 的全尺寸主图（JPEG 条带）开源解不了。
+        return QCoreApplication::translate(
+            "MainWindow",
+            "该哈苏 RAW 使用压缩格式（3FR/FFF），开源解码器无法解出全尺寸；"
+            "请用哈苏 Phocus 导出 TIFF/DNG 后再打开");
     case LoadErrorCategory::None:
     default:
         return QString();
