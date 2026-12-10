@@ -5250,7 +5250,12 @@ void MainWindow::loadAsync(const QString &path, bool preempt)
         && tileInfo.format != TileRowPump::Format::Tiff
         && tileInfo.eligible
         && RegionProvider::wantsOverview(factsSize, previewSize)
-        && !DecodeLimits::exceeds(factsSize)) {
+        // #38：低色深 BMP（1/4/8-bit）同样走行泵流式建层，按瓦片门限放行；
+        // 24/32-bit BMP 与 PNG/JPEG 维持整图门限（见 TileBuilder::build 的说明）。
+        && (tileInfo.format == TileRowPump::Format::Bmp && tileInfo.bmpBitsPerPixel > 0
+                && tileInfo.bmpBitsPerPixel <= 8
+            ? !DecodeLimits::exceedsTilePipeline(factsSize)
+            : !DecodeLimits::exceeds(factsSize))) {
         openTiledStore(path, previewSize, preempt, deferFull, tileInfo, useIcc, probeToken);
         return;
     }

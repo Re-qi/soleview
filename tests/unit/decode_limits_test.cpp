@@ -92,6 +92,14 @@ int main()
     CHECK(!DecodeLimits::exceedsTilePipeline(QSize()));                // 尺寸未知同样不判死
     CHECK(!DecodeLimits::exceedsTilePipeline(QSize(0, 0)));
     CHECK(!DecodeLimits::exceedsTilePipeline(QSize(-1, -1)));
+
+    // 4c. #38：低色深 BMP（1/4/8-bit）与条带 TIFF 同口径——建层只持一条带，
+    //     32768² 1-bit BMP（10.7 亿像素）与 6 亿像素样本必须能进瓦片管线，
+    //     同时整图门限仍应把它们拦下（防止回落到整图解码）。
+    CHECK(!DecodeLimits::exceedsTilePipeline(QSize(32768, 32768)));
+    CHECK(DecodeLimits::exceeds(QSize(32768, 32768)));
+    CHECK(!DecodeLimits::exceedsTilePipeline(QSize(30000, 20000)));
+    CHECK(DecodeLimits::exceeds(QSize(30000, 20000)));
     // 常量口径：瓦片门限必须比整图门限宽（否则巨图仍开不了）。
     CHECK(DecodeLimits::kMaxTileDim > DecodeLimits::kMaxDim);
     CHECK(DecodeLimits::kMaxTilePixels > DecodeLimits::kMaxPixels);
