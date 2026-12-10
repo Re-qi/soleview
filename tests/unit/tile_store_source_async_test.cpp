@@ -351,23 +351,29 @@ void testStaleResultsDiscarded(const Fixture &fx)
 // ——————————————————————————————————————————————————————————————
 void testBadBlocksAndConfirm(const Fixture &fx)
 {
-    const auto tamper = [](const QString &p) {
-        QFile f(p);
-        if (!f.open(QIODevice::ReadWrite) || f.size() <= 4) {
+    // #91-c：两块同处行带包 L0/0.svp，只在各自 blob 末尾两字节写坏（每块独立 CRC）。
+    const auto tamper = [](const TileStore::Key &key, int level, int tx, int ty) {
+        qint64 off = 0;
+        qint32 len = 0;
+        if (!TileStore::tileBlobRange(key, level, tx, ty, &off, &len) || len < 2) {
+            return false;
+        }
+        QFile f(TileStore::bandPath(key, level, ty));
+        if (!f.open(QIODevice::ReadWrite)) {
             return false;
         }
         char c = 0;
-        f.seek(f.size() - 2);
+        f.seek(off + len - 2);
         if (f.getChar(&c) != 1) {
             return false;
         }
-        f.seek(f.size() - 2);
+        f.seek(off + len - 2);
         const bool ok = f.putChar(char(c ^ 0x5A)) == 1;
         f.close();
         return ok;
     };
-    CHECK(tamper(TileStore::tilePath(fx.key, 0, 1, 0)));
-    CHECK(tamper(TileStore::tilePath(fx.key, 0, 2, 0)));
+    CHECK(tamper(fx.key, 0, 1, 0));
+    CHECK(tamper(fx.key, 0, 2, 0));
     QString badErr;
     CHECK(TileStore::readTile(fx.manifest, 0, 1, 0, &badErr).isNull());
     CHECK(!badErr.isEmpty());

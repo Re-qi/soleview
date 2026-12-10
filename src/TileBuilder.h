@@ -115,7 +115,7 @@ void setTestDecodeError(const QString &error);
 // 伪装成用户取消」这条回归：build() 必须回报真实写盘错误，上层才会回落整图。
 void setTestSinkWriteError(const QString &error);
 
-// 超限截断：按数值顺序从末尾丢 L0 行目录，更新 manifest 的 l0Complete / rowsDoneL0 / bytes。
+// 超限截断：按数值顺序从末尾丢 L0 行带包，更新 manifest 的 l0Complete / rowsDoneL0 / bytes。
 // build() 内部调用；单测用合成目录直接覆盖 >100 行的字典序陷阱。
 bool enforceImageCap(const TileStore::Key &key, qint64 capBytes,
                      TileStore::Manifest *m, const QSize &source);
