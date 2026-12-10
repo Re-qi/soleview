@@ -1456,6 +1456,7 @@ void MainWindow::showOverviewGroupMenu()
         return;
     }
     auto *menu = new StyledMenu(this);
+    UiStyle::polishMenu(menu);
     menu->setMinWidth(224);
     menu->setAttribute(Qt::WA_DeleteOnClose);
 
