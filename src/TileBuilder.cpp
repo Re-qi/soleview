@@ -81,17 +81,6 @@ private:
     QElapsedTimer m_clock;
 };
 
-qint64 dirBytesOf(const QString &path)
-{
-    qint64 sum = 0;
-    QDirIterator it(path, QDir::Files, QDirIterator::Subdirectories);
-    while (it.hasNext()) {
-        it.next();
-        sum += it.fileInfo().size();
-    }
-    return sum;
-}
-
 // manifest 完整即命中；命中时顺带刷新 lastUsed（与改造前 A9 热路径的 IO 完全一致）。
 // requiredChannels 语义见 TileStore::manifestReadyForHit：0=PNG 动态判定，
 // 3/4=静态已知通道。
@@ -389,40 +378,21 @@ private:
             fail(QStringLiteral("band-misaligned"));
             return;
         }
-        // 并行编码+落盘：4500 块串行时文件创建是主耗时，按块并行后接近 IO 上限。
-        // 目录必须在这里先建好：多线程同时 mkpath 同一路径会互相返回失败。
-        QDir().mkpath(QStringLiteral("%1/L%2/%3")
-                          .arg(TileStore::storeDir(m_key))
-                          .arg(level)
-                          .arg(ty, 2, 10, QLatin1Char('0')));
+        // #91-c：切块仍按列并行，落盘改成整带一个包（编码在 TileStore::writeBand
+        // 里同样并行），不再逐块创建小文件。
         QVector<int> cols(m_cols[level]);
         for (int i = 0; i < cols.size(); ++i) {
             cols[i] = i;
         }
-        std::atomic<int> failedCount{0};
-        QMutex errMutex;
-        QString firstErr;
+        QVector<QImage> tiles(m_cols[level]);
         QtConcurrent::blockingMap(cols, [&](int &tx) {
-            if (failedCount.load(std::memory_order_relaxed) > 0) {
-                return;
-            }
-            const QImage tile = bandToTile(band, bandWidth, rowsInBand, tx, ty,
-                                           rowOffset, m_sizes[level].width(), levelH,
-                                           m_channels, m_adaptAlpha, &m_anyAlpha);
-            if (tile.isNull()) {
-                return;
-            }
-            QString err;
-            if (!TileStore::writeTile(m_key, level, tx, ty, tile, &err)) {
-                QMutexLocker lock(&errMutex);
-                if (firstErr.isEmpty()) {
-                    firstErr = err;
-                }
-                failedCount.fetch_add(1, std::memory_order_relaxed);
-            }
+            tiles[tx] = bandToTile(band, bandWidth, rowsInBand, tx, ty,
+                                   rowOffset, m_sizes[level].width(), levelH,
+                                   m_channels, m_adaptAlpha, &m_anyAlpha);
         });
-        if (failedCount.load() > 0) {
-            fail(firstErr);
+        QString err;
+        if (!TileStore::writeBand(m_key, level, ty, tiles, &err)) {
+            fail(err);
         }
     }
 
@@ -955,12 +925,12 @@ bool enforceImageCap(const TileStore::Key &key, qint64 capBytes,
         return true;
     }
     const QString l0Dir = TileStore::storeDir(key) + QStringLiteral("/L0");
-    // >100 行时目录名不再等宽（"100" 字典序排在 "11" 前），必须按数值排。
+    // 行带包文件名即 ty（可能 >100，"100" 字典序排在 "11" 前），按数值排。
     QVector<int> rows;
-    for (const QString &name : QDir(l0Dir).entryList(
-             QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) {
+    for (const QString &name : QDir(l0Dir).entryList(QStringList() << QStringLiteral("*.svp"),
+                                                     QDir::Files, QDir::Name)) {
         bool ok = false;
-        const int n = name.toInt(&ok);
+        const int n = QFileInfo(name).completeBaseName().toInt(&ok);
         if (ok) {
             rows.append(n);
         }
@@ -968,11 +938,11 @@ bool enforceImageCap(const TileStore::Key &key, qint64 capBytes,
     std::sort(rows.begin(), rows.end());
     int keptRows = rows.size();
     for (int i = rows.size() - 1; i >= 0 && bytes > capBytes; --i) {
-        const QString rowDir = l0Dir + QLatin1Char('/')
-                             + QStringLiteral("%1").arg(rows.at(i), 2, 10, QLatin1Char('0'));
-        const qint64 rowBytes = dirBytesOf(rowDir);
-        if (QDir(rowDir).removeRecursively()) {
-            bytes -= rowBytes;
+        const QString pack = l0Dir + QLatin1Char('/')
+                           + QString::number(rows.at(i)) + QStringLiteral(".svp");
+        const qint64 packBytes = QFileInfo(pack).size();
+        if (QFile::remove(pack)) {
+            bytes -= packBytes;
             keptRows = i;
         }
     }

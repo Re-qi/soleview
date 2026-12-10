@@ -3,13 +3,15 @@
 // #25 阶段二 · D1：磁盘瓦片金字塔存储（第一刀只服务 PNG 生产者）。
 //
 // 设计口径见《SoleView-D3-1第二刀多格式与RGBA瓦片短方案-20261205.md》§0/§7：
-//   - 唯一缓存根 %LOCALAPPDATA%/SoleView/SoleView/cache/tiles/v2（A6′）
+//   - 唯一缓存根 %LOCALAPPDATA%/SoleView/SoleView/cache/tiles/v3（A6′）
 //   - 键 = canonicalPath + size + mtime（同名替换天然不命中旧块）
 //   - 块 = 256×256，像素口径 3 字节 RGB888 或 4 字节 RGBA8888（内存序 R,G,B,A）
-//   - manifest version:2 记录 channels；单块头同样带 channels（3 或 4）
-//   - 单块文件自带 magic/尺寸/crc32，篡改可检测（A10②）
+//   - manifest version:3 记录 channels；单块头同样带 channels（3 或 4）
+//   - #91-c 打包存储：每个 256 行带一个 .svp 包（头 + 块索引 + 压缩块），
+//     整带原子写入（tmp+rename）；单块文件从数千个降到每层数十个。
+//   - 单块 blob 自带 magic/尺寸/crc32，篡改可检测（A10②）
 //
-// 线程契约：readTile/writeTile 只碰文件系统，可在后台车道调用；
+// 线程契约：readTile/writeTile/writeBand 只碰文件系统，可在后台车道调用；
 // pruneTo/totalBytes 会遍历目录，**只允许延迟或后台调用**，不得在打开路径上跑。
 
 #include <QImage>
@@ -65,11 +67,9 @@ struct Manifest
     // RGBA 图不得命中旧 RGB 缓存，必须重验。
     bool alphaChecked = false;
     // 瓦片像素通道数：3=RGB888（不透明图，3 B/px），4=RGBA8888（带透明像素，4 B/px）。
-    // version:1 的旧 manifest 没有该字段，读回按 3 兼容。
     int channels = 3;
-    // 首建时**不落盘**的最细层边界：level < minDiskLevel 的层没有瓦片文件，
+    // 首建时**不落盘**的最细层边界：level < minDiskLevel 的层没有瓦片包，
     // 由 TileStoreSource 按需从源条带 TIFF 流式解码。0 = 全层落盘（普通图行为）。
-    // 旧 version:2 manifest 没有该字段，读回按 0 兼容（老缓存照常整层命中）。
     int minDiskLevel = 0;
     int rowsDoneL0 = 0;          // 首建被取消时已写完的 L0 行数
     qint64 bytes = 0;
@@ -86,7 +86,8 @@ void setRootOverride(const QString &dir);
 QString locksDir();
 
 QString storeDir(const Key &key);
-QString tilePath(const Key &key, int level, int tx, int ty);
+// 行带包路径：storeDir/L{level}/{ty}.svp。一个包装该行带全部块（cols 个）。
+QString bandPath(const Key &key, int level, int ty);
 
 bool load(const Key &key, Manifest *out);
 bool writeManifest(const Key &key, const Manifest &m, QString *err = nullptr);
@@ -120,11 +121,22 @@ void unprotect(const Key &key);
 
 // 生产者接口（K2 使用）：写入一块 3ch RGB888 或 4ch RGBA8888 像素。
 // 块尺寸可小于 256（边缘裁切）；其它格式按有无 alpha 归一化到上述两者。
+// 注意：单块写会读改写所在行带包（仅测试/工具用）；生产建层走 writeBand。
 bool writeTile(const Key &key, int level, int tx, int ty, const QImage &tile,
+               QString *err = nullptr);
+
+// #91-c 整带原子写：tiles[tx] 为该行带各列块（null/空 = 该块缺失），
+// 编码并行、组包后一次落盘（tmp+rename），失败不会留下半带。
+bool writeBand(const Key &key, int level, int ty, const QVector<QImage> &tiles,
                QString *err = nullptr);
 
 // 消费者接口：读一块；失败/损坏/尺寸不符返回空图并填 err。
 QImage readTile(const Manifest &m, int level, int tx, int ty, QString *err = nullptr);
+
+// 仅供测试：返回某块 blob 在行带包内的绝对偏移与长度（用于篡改/校验测试）。
+// 块缺失或包损坏返回 false。
+bool tileBlobRange(const Key &key, int level, int tx, int ty,
+                   qint64 *offset, qint32 *length);
 
 qint64 dirBytes(const Key &key);
 // 递归删除单图缓存目录；失败时 err 写原因。err 可空，兼容旧的忽略返回值调用。

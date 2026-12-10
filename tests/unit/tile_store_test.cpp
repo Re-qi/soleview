@@ -51,7 +51,7 @@ int main()
 {
     QTemporaryDir tmp;
     CHECK(tmp.isValid());
-    TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/v1"));
+    TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/v3"));
 
     // 1. 块网格：32000×9038 → 125×36；边界 257 → 2；非法尺寸 → 空。
     {
@@ -81,7 +81,8 @@ int main()
         CHECK(TileStore::storeDir(a) != TileStore::storeDir(b));
         CHECK(TileStore::storeDir(a) != TileStore::storeDir(c));
         CHECK(TileStore::storeDir(a) == TileStore::storeDir(a));
-        CHECK(TileStore::tilePath(a, 0, 3, 7).endsWith(QStringLiteral("/L0/07/003.svt")));
+        // #91-c：行带打包后一个 .svp 装整带，路径 L{level}/{ty}.svp（ty 不补零）。
+        CHECK(TileStore::bandPath(a, 0, 7).endsWith(QStringLiteral("/L0/7.svp")));
     }
 
     // 4. manifest 往返（含 complete / rowsDoneL0 / levels）。
@@ -120,7 +121,10 @@ int main()
         CHECK(TileStore::writeManifest(key, m));
 
         const QImage tile = solid(200, 150, 12, 34, 56);
-        CHECK(TileStore::writeTile(key, 0, 1, 2, tile));
+        // #91-c：行带包整带写（cols 与 manifest 一致，只填 tx=1，其余块缺失）。
+        QVector<QImage> rowBand(3);
+        rowBand[1] = tile;
+        CHECK(TileStore::writeBand(key, 0, 2, rowBand));
 
         QString err;
         const QImage back = TileStore::readTile(m, 0, 1, 2, &err);
@@ -129,14 +133,17 @@ int main()
         CHECK(back.pixelColor(10, 10) == QColor(12, 34, 56));
         CHECK(err.isEmpty());
 
-        // 篡改 payload 中部一个字节 → CRC 不符。
-        const QString path = TileStore::tilePath(key, 0, 1, 2);
-        QFile f(path);
+        // 篡改该块 blob 尾字节 → 解压/CRC 必失败（每块独立校验，坏一块不影响同带其他块）。
+        qint64 blobOff = 0;
+        qint32 blobLen = 0;
+        CHECK(TileStore::tileBlobRange(key, 0, 1, 2, &blobOff, &blobLen));
+        CHECK(blobLen > 24);
+        QFile f(TileStore::bandPath(key, 0, 2));
         CHECK(f.open(QIODevice::ReadWrite));
-        f.seek(f.size() - 4);
+        f.seek(blobOff + blobLen - 1);
         char c = 0;
         f.getChar(&c);
-        f.seek(f.size() - 4);
+        f.seek(blobOff + blobLen - 1);
         f.putChar(char(c ^ 0x5A));
         f.close();
 
@@ -187,8 +194,7 @@ int main()
         }
         CHECK(bytesEqual);
 
-        const QString path = TileStore::tilePath(key, 0, 1, 0);
-        // CRC 必须覆盖 alpha：RGB 完全相同、只改 alpha 的两块，存储的 crc 必须不同。
+        // CRC 必须覆盖 alpha：同一行带内 RGB 完全相同、只改 alpha 的两块，存储的 crc 必须不同。
         QImage tile2 = tile;
         for (int y = 0; y < 150; ++y) {
             uchar *line = tile2.scanLine(y);
@@ -196,13 +202,23 @@ int main()
                 line[x * 4 + 3] = uchar((x % 3 == 0) ? 255 : 0);   // alpha 全反过来
             }
         }
-        CHECK(TileStore::writeTile(key, 0, 2, 0, tile2));
-        const auto storedCrc = [](const QString &p, quint32 *out) {
-            QFile f(p);
-            if (!f.open(QIODevice::ReadOnly) || f.size() < 24) {
+        CHECK(TileStore::writeTile(key, 0, 0, 0, tile2));
+        // #91-c：crc 在块 blob 头偏移 20..23，先经包索引取 blob 起点，再 seek 读 24B。
+        const auto storedCrc = [](const TileStore::Key &k, int level, int tx, int ty,
+                                  quint32 *out) {
+            qint64 off = 0;
+            qint32 len = 0;
+            if (!TileStore::tileBlobRange(k, level, tx, ty, &off, &len) || len < 24) {
+                return false;
+            }
+            QFile f(TileStore::bandPath(k, level, ty));
+            if (!f.open(QIODevice::ReadOnly) || !f.seek(off)) {
                 return false;
             }
             const QByteArray head = f.read(24);
+            if (head.size() != 24) {
+                return false;
+            }
             const uchar *b = reinterpret_cast<const uchar *>(head.constData());
             *out = (quint32(b[20]) << 24) | (quint32(b[21]) << 16)
                  | (quint32(b[22]) << 8) | quint32(b[23]);
@@ -210,40 +226,50 @@ int main()
         };
         quint32 crc1 = 0;
         quint32 crc2 = 0;
-        CHECK(storedCrc(path, &crc1));
-        CHECK(storedCrc(TileStore::tilePath(key, 0, 2, 0), &crc2));
+        CHECK(storedCrc(key, 0, 1, 0, &crc1));
+        CHECK(storedCrc(key, 0, 0, 0, &crc2));
         CHECK(crc1 != crc2);
-        const QImage back2 = TileStore::readTile(m, 0, 2, 0, &err);
+        const QImage back2 = TileStore::readTile(m, 0, 0, 0, &err);
         CHECK(!back2.isNull());
         CHECK(back2.pixelColor(0, 0).alpha() == 255);
         CHECK(back2.pixelColor(1, 0).alpha() == 0);
 
-        // channels=5：头偏移 4 + 5×u16 = 14。
+        // channels=5：块头偏移 4 + 5×u16 = 14（包内 blob 起点 + 14）。
         {
-            QFile f(path);
+            qint64 off = 0;
+            qint32 len = 0;
+            CHECK(TileStore::tileBlobRange(key, 0, 1, 0, &off, &len));
+            QFile f(TileStore::bandPath(key, 0, 0));
             CHECK(f.open(QIODevice::ReadWrite));
-            CHECK(f.seek(14));
+            CHECK(f.seek(off + 14));
             CHECK(f.putChar(char(5)) == 1);
         }
         QString badChErr;
         CHECK(TileStore::readTile(m, 0, 1, 0, &badChErr).isNull());
         CHECK(!badChErr.isEmpty());
+        CHECK(badChErr.contains(QStringLiteral("头信息不符")));
+        // 坏块只影响自己：同带另一块仍可正常读出。
+        CHECK(!TileStore::readTile(m, 0, 0, 0, nullptr).isNull());
 
-        // rawBytes 不符（头偏移 16 起的 u32，大端）：重新写回后再改。
+        // rawBytes 不符（块头偏移 16 起的 u32，大端）：重新写回后再改。
         CHECK(TileStore::writeTile(key, 0, 1, 0, tile));
         {
-            QFile f(path);
+            qint64 off = 0;
+            qint32 len = 0;
+            CHECK(TileStore::tileBlobRange(key, 0, 1, 0, &off, &len));
+            QFile f(TileStore::bandPath(key, 0, 0));
             CHECK(f.open(QIODevice::ReadWrite));
-            CHECK(f.seek(16));
+            CHECK(f.seek(off + 16));
             const char wrong[4] = {0, 0, 0, 9};
             CHECK(f.write(wrong, 4) == 4);
         }
         QString badBytesErr;
         CHECK(TileStore::readTile(m, 0, 1, 0, &badBytesErr).isNull());
         CHECK(!badBytesErr.isEmpty());
+        CHECK(badBytesErr.contains(QStringLiteral("头信息不符")));
     }
 
-    // 5c. manifest version:2 + channels 序列化；version:1 拒绝；缺 channels 按 3。
+    // 5c. manifest version:3 + channels 序列化；version:1/2 一律拒绝（只认 3）。
     {
         const auto key = makeKey(QStringLiteral("D:/x/mv.png"), 360, 36);
         TileStore::Manifest m;
@@ -258,7 +284,7 @@ int main()
         CHECK(f.open(QIODevice::ReadOnly));
         QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
         f.close();
-        CHECK(o.value(QStringLiteral("version")).toInt() == 2);
+        CHECK(o.value(QStringLiteral("version")).toInt() == 3);
         CHECK(o.value(QStringLiteral("channels")).toInt() == 4);
 
         TileStore::Manifest back;
@@ -275,7 +301,7 @@ int main()
         TileStore::Manifest old;
         CHECK(!TileStore::load(key, &old));
 
-        // version:2 但缺 channels → 缺省按 3 兼容。
+        // version:2（旧布局）整体拒绝：不再有「缺 channels 按 3 兼容」。
         o.insert(QStringLiteral("version"), 2);
         o.remove(QStringLiteral("channels"));
         {
@@ -283,12 +309,11 @@ int main()
             CHECK(w.open(QIODevice::WriteOnly | QIODevice::Truncate));
             w.write(QJsonDocument(o).toJson(QJsonDocument::Compact));
         }
-        TileStore::Manifest legacyChannels;
-        CHECK(TileStore::load(key, &legacyChannels));
-        CHECK(legacyChannels.channels == 3);
+        TileStore::Manifest legacyV2;
+        CHECK(!TileStore::load(key, &legacyV2));
     }
 
-    // 5d. K2③：manifest.minDiskLevel 往返 + 旧 v2 manifest 缺该字段时按 0 兼容。
+    // 5d. K2③：manifest.minDiskLevel 往返；version:2 的旧 manifest 整体拒绝。
     {
         const auto key = makeKey(QStringLiteral("D:/x/md.png"), 370, 37);
         TileStore::Manifest m;
@@ -318,7 +343,7 @@ int main()
         CHECK(TileStore::load(key, &back));
         CHECK(back.minDiskLevel == 0);
 
-        // 旧 v2 manifest（没有 minDiskLevel 字段）→ 读回 0，全层落盘口径不破坏。
+        // 旧 v2 manifest（没有 minDiskLevel 字段）不再兼容：version 不是 3 一律拒绝。
         o.remove(QStringLiteral("minDiskLevel"));
         o.insert(QStringLiteral("version"), 2);
         {
@@ -327,8 +352,7 @@ int main()
             w.write(QJsonDocument(o).toJson(QJsonDocument::Compact));
         }
         TileStore::Manifest legacy;
-        CHECK(TileStore::load(key, &legacy));
-        CHECK(legacy.minDiskLevel == 0);
+        CHECK(!TileStore::load(key, &legacy));
     }
 
     // 6. 目录字节统计 + 单图删除。
@@ -347,7 +371,7 @@ int main()
 
     // 7. 全局 LRU：三份缓存，按 lastUsed 淘汰最旧的直到回落到上限内。
     {
-        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/v1"));
+        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/v3"));
         const auto kOld = makeKey(QStringLiteral("D:/x/old.png"), 10, 1);
         const auto kMid = makeKey(QStringLiteral("D:/x/mid.png"), 10, 2);
         const auto kNew = makeKey(QStringLiteral("D:/x/new.png"), 10, 3);
@@ -371,18 +395,18 @@ int main()
         CHECK(TileStore::totalBytes() < total);
     }
 
-    // 8. 旧版本目录清理：当前根 v2 必须保留，v0 与 v1 必须被删。
+    // 8. 旧版本目录清理：当前根 v3 必须保留，v1 与 v2 必须被删。
     {
-        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/v2"));
+        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/v3"));
         const QString base = tmp.path() + QStringLiteral("/tiles");
-        QDir().mkpath(base + QStringLiteral("/v0/L0"));
         QDir().mkpath(base + QStringLiteral("/v1/L0"));
         QDir().mkpath(base + QStringLiteral("/v2/L0"));
+        QDir().mkpath(base + QStringLiteral("/v3/L0"));
         const int removed = TileStore::sweepOldVersions();
         CHECK(removed == 2);
-        CHECK(!QDir(base + QStringLiteral("/v0")).exists());
         CHECK(!QDir(base + QStringLiteral("/v1")).exists());
-        CHECK(QDir(base + QStringLiteral("/v2")).exists());
+        CHECK(!QDir(base + QStringLiteral("/v2")).exists());
+        CHECK(QDir(base + QStringLiteral("/v3")).exists());
     }
 
     // 9. wipeAll：删掉全部 store 目录，rootDir 自身和 .locks 保留（A11）。
@@ -495,7 +519,7 @@ int main()
         CHECK(TileStore::load(key, &m));
 
         // 删除失败（文件被占用）：墓碑仍持久化，下次打开必 miss；清理后 prune 回收。
-        QFile hold(TileStore::tilePath(key, 0, 0, 0));
+        QFile hold(TileStore::bandPath(key, 0, 0));
         CHECK(hold.open(QIODevice::ReadOnly));
         CHECK(TileStore::invalidateGeneration(key, 200));
         CHECK(TileStore::hasInvalidMarker(key));
@@ -684,7 +708,7 @@ int main()
         heldManifest.source = QSize(300, 300);
         CHECK(TileStore::writeManifest(heldKey, heldManifest));
         CHECK(TileStore::writeTile(heldKey, 0, 0, 0, solid(256, 256, 10, 11, 12)));
-        QFile hold(TileStore::tilePath(heldKey, 0, 0, 0));
+        QFile hold(TileStore::bandPath(heldKey, 0, 0));
         const bool opened = hold.open(QIODevice::ReadOnly);
         CHECK(opened);
         QString heldErr;
@@ -733,11 +757,11 @@ int main()
         TileStore::setRootOverride(QString());
         QTemporaryDir envDir;
         CHECK(envDir.isValid());
-        const QString envRoot = envDir.path() + QStringLiteral("/tiles/v1");
+        const QString envRoot = envDir.path() + QStringLiteral("/tiles/v3");
         CHECK(QDir().mkpath(envRoot));
         const QString legacy = envDir.path() + QStringLiteral("/overview");
-        const QString sibling = envDir.path() + QStringLiteral("/v0");
-        const QString tilesSibling = envDir.path() + QStringLiteral("/tiles/v2");
+        const QString sibling = envDir.path() + QStringLiteral("/v2");
+        const QString tilesSibling = envDir.path() + QStringLiteral("/tiles/v1");
         CHECK(QDir().mkpath(legacy + QStringLiteral("/legacy")));
         CHECK(QDir().mkpath(sibling));
         CHECK(QDir().mkpath(tilesSibling));

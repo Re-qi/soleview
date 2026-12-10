@@ -17,8 +17,10 @@
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QStorageInfo>
+#include <QtConcurrent>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <functional>
 
@@ -27,6 +29,11 @@ namespace {
 
 constexpr char kMagic[4] = {'S', 'V', 'T', '1'};
 constexpr int kHeaderBytes = 4 + 2 * 5 + 1 * 2 + 4 + 4;   // 见 writeTile 顺序
+// #91-c 行带包：16B 头（magic + level/ty/cols/reserved 四个 u16 + reserved u32）
+// + cols×16B 索引 + 块 blob。
+constexpr char kBandMagic[4] = {'S', 'V', 'P', '3'};
+constexpr int kBandHeaderBytes = 16;
+constexpr int kIndexEntryBytes = 16;   // offset(u64) + length(u32) + reserved(u32)
 
 QString g_rootOverride;
 
@@ -192,7 +199,7 @@ QString rootDir()
     if (base.isEmpty()) {
         base = QDir::tempPath() + QStringLiteral("/SoleView-cache");
     }
-    return base + QStringLiteral("/tiles/v2");
+    return base + QStringLiteral("/tiles/v3");
 }
 
 void setRootOverride(const QString &dir)
@@ -222,13 +229,12 @@ QString storeDir(const Key &key)
                            .arg(key.mtimeSec);
 }
 
-QString tilePath(const Key &key, int level, int tx, int ty)
+QString bandPath(const Key &key, int level, int ty)
 {
     return storeDir(key)
-         + QStringLiteral("/L%1/%2/%3.svt")
+         + QStringLiteral("/L%1/%2.svp")
                .arg(level)
-               .arg(ty, 2, 10, QLatin1Char('0'))
-               .arg(tx, 3, 10, QLatin1Char('0'));
+               .arg(ty);
 }
 
 bool hasInvalidMarker(const Key &key)
@@ -321,9 +327,9 @@ bool load(const Key &key, Manifest *out)
         return false;
     }
     const QJsonObject o = doc.object();
-    // 存储格式代次：只有 version:2 的根（tiles/v2）才认。旧 v1 目录虽然根已换，
-    // 但如果被手工搬进来或 env 根混用，也绝不能按新块头去读。
-    if (o.value(QStringLiteral("version")).toInt(-1) != 2) {
+    // 存储格式代次：只有 version:3 的根（tiles/v3）才认。旧代目录虽然根已换，
+    // 但如果被手工搬进来或 env 根混用，也绝不能按新包布局去读。
+    if (o.value(QStringLiteral("version")).toInt(-1) != 3) {
         return false;
     }
     Manifest m;
@@ -373,7 +379,7 @@ bool writeManifest(const Key &key, const Manifest &m, QString *err)
         levels.append(levelToJson(l));
     }
     QJsonObject o;
-    o.insert(QStringLiteral("version"), 2);
+    o.insert(QStringLiteral("version"), 3);
     o.insert(QStringLiteral("source"), src);
     o.insert(QStringLiteral("levels"), levels);
     o.insert(QStringLiteral("complete"), m.complete);
@@ -440,15 +446,9 @@ void unprotect(const Key &key)
     }
 }
 
-bool writeTile(const Key &key, int level, int tx, int ty, const QImage &tile,
-               QString *err)
+// 把一块归一化为 3ch/4ch、CRC、SVT1 头 + deflate。失败返回空（err 填原因）。
+QByteArray encodeTileBlob(int level, int tx, int ty, const QImage &tile, QString *err)
 {
-    if (!key.valid() || tile.isNull() || level < 0 || level >= kMaxLevels) {
-        if (err) {
-            *err = QStringLiteral("无效的瓦片参数");
-        }
-        return false;
-    }
     // 只有两种落盘口径：3ch RGB888（不透明图，3 B/px）与 4ch RGBA8888
     // （带 alpha 的图，4 B/px，内存序 R,G,B,A）。其它格式按有无 alpha 归一化。
     QImage src = tile;
@@ -460,7 +460,7 @@ bool writeTile(const Key &key, int level, int tx, int ty, const QImage &tile,
         if (err) {
             *err = QStringLiteral("像素格式转换失败");
         }
-        return false;
+        return QByteArray();
     }
     const int channels = (src.format() == QImage::Format_RGBA8888) ? 4 : 3;
     // 头 + 通道紧凑装载：QImage 每行有 4 字节对齐填充，必须逐行拷。
@@ -487,46 +487,269 @@ bool writeTile(const Key &key, int level, int tx, int ty, const QImage &tile,
         ds << quint32(raw.size()) << quint32(crc);
     }
     payload.append(qCompress(raw, 1));   // 1 级：4500 块时 3 级 deflate 是建层主耗时
+    return payload;
+}
 
-    const QString path = tilePath(key, level, tx, ty);
+// 读出行带包内全部块（按 tx 下标；缺失块为空）。包不存在返回 true + 空表；
+// 包损坏返回 false + err，绝不把坏包当空包覆盖掉。
+bool loadBandBlobs(const Key &key, int level, int ty, QVector<QByteArray> *blobs,
+                   QString *err)
+{
+    QFile f(bandPath(key, level, ty));
+    if (!f.open(QIODevice::ReadOnly)) {
+        blobs->clear();
+        return true;
+    }
+    const QByteArray all = f.readAll();
+    if (all.size() < kBandHeaderBytes) {
+        if (err) *err = QStringLiteral("瓦片包过短");
+        return false;
+    }
+    QDataStream ds(all);
+    ds.setByteOrder(QDataStream::BigEndian);
+    char magic[4] = {0, 0, 0, 0};
+    quint16 lv = 0, hty = 0, cols = 0, reserved = 0;
+    quint32 reserved2 = 0;
+    ds.readRawData(magic, 4);
+    ds >> lv >> hty >> cols >> reserved >> reserved2;
+    const qint64 dataStart = kBandHeaderBytes + qint64(cols) * kIndexEntryBytes;
+    if (std::memcmp(magic, kBandMagic, 4) != 0 || lv != quint16(level)
+        || hty != quint16(ty) || cols == 0 || qint64(all.size()) < dataStart) {
+        if (err) *err = QStringLiteral("瓦片包头信息不符");
+        return false;
+    }
+    blobs->clear();
+    blobs->resize(cols);
+    for (int tx = 0; tx < int(cols); ++tx) {
+        quint64 off = 0;
+        quint32 len = 0, r2 = 0;
+        ds >> off >> len >> r2;
+        if (len == 0) {
+            continue;
+        }
+        if (off < quint64(dataStart) || off + quint64(len) > quint64(all.size())) {
+            if (err) *err = QStringLiteral("瓦片包索引越界");
+            return false;
+        }
+        (*blobs)[tx] = all.mid(qsizetype(off), qsizetype(len));
+    }
+    return true;
+}
+
+// 组包并整带原子落盘。blobs[tx] 为空 = 该块缺失（索引写 0）。
+bool writeBandBlobs(const Key &key, int level, int ty, const QVector<QByteArray> &blobs,
+                    QString *err)
+{
+    if (!key.valid() || level < 0 || level >= kMaxLevels || ty < 0 || blobs.isEmpty()) {
+        if (err) *err = QStringLiteral("无效的瓦片参数");
+        return false;
+    }
+    const int cols = blobs.size();
+    const qint64 dataStart = kBandHeaderBytes + qint64(cols) * kIndexEntryBytes;
+    QVector<quint64> offs(cols, 0);
+    QVector<quint32> lens(cols, 0);
+    qint64 offset = dataStart;
+    for (int tx = 0; tx < cols; ++tx) {
+        const QByteArray &b = blobs.at(tx);
+        if (b.isEmpty()) {
+            continue;
+        }
+        offs[tx] = quint64(offset);
+        lens[tx] = quint32(b.size());
+        offset += b.size();
+    }
+    QByteArray meta;
+    {
+        QDataStream ds(&meta, QIODevice::WriteOnly);
+        ds.setByteOrder(QDataStream::BigEndian);
+        ds.writeRawData(kBandMagic, 4);
+        ds << quint16(level) << quint16(ty) << quint16(cols) << quint16(0) << quint32(0);
+        for (int tx = 0; tx < cols; ++tx) {
+            ds << offs.at(tx) << lens.at(tx) << quint32(0);
+        }
+    }
+    QByteArray payload;
+    payload.reserve(int(offset));
+    payload.append(meta);
+    for (const QByteArray &b : blobs) {
+        if (!b.isEmpty()) {
+            payload.append(b);
+        }
+    }
+    const QString path = bandPath(key, level, ty);
     if (!ensureDir(QFileInfo(path).path(), err)) {
         return false;
     }
-    // 瓦片不走 QSaveFile：半成品目录由 manifest.complete 兜底，逐块 rename 只会
-    // 让 4500 次写盘翻倍（实测是建层主耗时之一）。
-    QFile f(path);
+    // QSaveFile：同目录 tmp + 原子 rename，覆盖旧包安全（Windows 上裸 rename 覆盖会失败）。
+    QSaveFile f(path);
     if (!f.open(QIODevice::WriteOnly)) {
-        if (err) {
-            *err = QStringLiteral("无法写入瓦片: %1").arg(f.errorString());
-        }
+        if (err) *err = QStringLiteral("无法写入瓦片包: %1").arg(f.errorString());
         return false;
     }
     if (f.write(payload) != payload.size()) {
+        if (err) *err = QStringLiteral("瓦片包写入不完整");
+        return false;
+    }
+    if (!f.commit()) {
+        if (err) *err = QStringLiteral("提交瓦片包失败: %1").arg(f.errorString());
+        return false;
+    }
+    return true;
+}
+
+bool writeBand(const Key &key, int level, int ty, const QVector<QImage> &tiles,
+               QString *err)
+{
+    if (!key.valid() || level < 0 || level >= kMaxLevels || ty < 0 || tiles.isEmpty()) {
+        if (err) *err = QStringLiteral("无效的瓦片参数");
+        return false;
+    }
+    // 编码（格式归一化 + 紧凑拷贝 + CRC + deflate）按块并行；落盘按带一次完成。
+    QVector<int> order(tiles.size());
+    for (int i = 0; i < order.size(); ++i) {
+        order[i] = i;
+    }
+    QVector<QByteArray> blobs(tiles.size());
+    std::atomic<int> failedCount{0};
+    QMutex errMutex;
+    QString firstErr;
+    QtConcurrent::blockingMap(order, [&](int &tx) {
+        if (tiles.at(tx).isNull()) {
+            return;
+        }
+        QString encErr;
+        blobs[tx] = encodeTileBlob(level, tx, ty, tiles.at(tx), &encErr);
+        if (blobs.at(tx).isEmpty()) {
+            QMutexLocker lock(&errMutex);
+            if (firstErr.isEmpty()) {
+                firstErr = encErr.isEmpty() ? QStringLiteral("瓦片编码失败") : encErr;
+            }
+            failedCount.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    if (failedCount.load() > 0) {
+        if (err) *err = firstErr;
+        return false;
+    }
+    return writeBandBlobs(key, level, ty, blobs, err);
+}
+
+bool writeTile(const Key &key, int level, int tx, int ty, const QImage &tile,
+               QString *err)
+{
+    if (!key.valid() || tile.isNull() || level < 0 || level >= kMaxLevels
+        || tx < 0 || ty < 0) {
         if (err) {
-            *err = QStringLiteral("瓦片写入不完整");
+            *err = QStringLiteral("无效的瓦片参数");
         }
         return false;
     }
-    f.close();
-    return true;
+    QString encErr;
+    const QByteArray blob = encodeTileBlob(level, tx, ty, tile, &encErr);
+    if (blob.isEmpty()) {
+        if (err) *err = encErr;
+        return false;
+    }
+    // 单块写入会读改写所在行带包，仅测试/工具路径使用；生产走 writeBand。
+    QVector<QByteArray> blobs;
+    QString loadErr;
+    if (!loadBandBlobs(key, level, ty, &blobs, &loadErr)) {
+        if (err) *err = loadErr;
+        return false;
+    }
+    if (blobs.size() <= tx) {
+        blobs.resize(tx + 1);
+    }
+    blobs[tx] = blob;
+    return writeBandBlobs(key, level, ty, blobs, err);
 }
 
 QImage readTile(const Manifest &m, int level, int tx, int ty, QString *err)
 {
-    if (!m.key.valid() || level < 0 || level >= kMaxLevels) {
+    if (!m.key.valid() || level < 0 || level >= kMaxLevels || tx < 0 || ty < 0) {
         if (err) {
             *err = QStringLiteral("无效的读取参数");
         }
         return QImage();
     }
-    QFile f(tilePath(m.key, level, tx, ty));
+    // manifest 已知层网格时先做越界判定，再去碰磁盘。
+    int expectCols = -1;
+    if (level < m.levels.size()) {
+        const LevelDesc &d = m.levels.at(level);
+        if (tx >= d.cols || ty >= d.rows || d.cols <= 0) {
+            if (err) *err = QStringLiteral("瓦片不存在");
+            return QImage();
+        }
+        expectCols = d.cols;
+    }
+    QFile f(bandPath(m.key, level, ty));
     if (!f.open(QIODevice::ReadOnly)) {
         if (err) {
             *err = QStringLiteral("瓦片不存在");
         }
         return QImage();
     }
-    const QByteArray blob = f.readAll();
+    const QByteArray head = f.read(kBandHeaderBytes);
+    if (head.size() != kBandHeaderBytes) {
+        if (err) {
+            *err = QStringLiteral("瓦片包过短");
+        }
+        return QImage();
+    }
+    QDataStream hs(head);
+    hs.setByteOrder(QDataStream::BigEndian);
+    char bmagic[4] = {0, 0, 0, 0};
+    quint16 lv = 0, hty = 0, cols = 0, reserved = 0;
+    quint32 reserved2 = 0;
+    hs.readRawData(bmagic, 4);
+    hs >> lv >> hty >> cols >> reserved >> reserved2;
+    if (std::memcmp(bmagic, kBandMagic, 4) != 0 || lv != quint16(level)
+        || hty != quint16(ty) || cols == 0
+        || (expectCols >= 0 && int(cols) != expectCols)) {
+        if (err) {
+            *err = QStringLiteral("瓦片包头信息不符");
+        }
+        return QImage();
+    }
+    if (tx >= int(cols)) {
+        if (err) {
+            *err = QStringLiteral("瓦片不存在");
+        }
+        return QImage();
+    }
+    const qint64 dataStart = kBandHeaderBytes + qint64(cols) * kIndexEntryBytes;
+    if (!f.seek(kBandHeaderBytes + qint64(tx) * kIndexEntryBytes)) {
+        if (err) {
+            *err = QStringLiteral("瓦片包索引越界");
+        }
+        return QImage();
+    }
+    const QByteArray ent = f.read(kIndexEntryBytes);
+    if (ent.size() != kIndexEntryBytes) {
+        if (err) {
+            *err = QStringLiteral("瓦片包索引越界");
+        }
+        return QImage();
+    }
+    QDataStream es(ent);
+    es.setByteOrder(QDataStream::BigEndian);
+    quint64 off = 0;
+    quint32 len = 0, r2 = 0;
+    es >> off >> len >> r2;
+    if (len == 0) {
+        if (err) {
+            *err = QStringLiteral("瓦片不存在");
+        }
+        return QImage();
+    }
+    if (off < quint64(dataStart) || off + quint64(len) > quint64(f.size())
+        || !f.seek(qint64(off))) {
+        if (err) {
+            *err = QStringLiteral("瓦片头信息不符");
+        }
+        return QImage();
+    }
+    const QByteArray blob = f.read(qsizetype(len));
     if (blob.size() <= kHeaderBytes) {
         if (err) {
             *err = QStringLiteral("瓦片文件过短");
@@ -542,7 +765,7 @@ QImage readTile(const Manifest &m, int level, int tx, int ty, QString *err)
         }
         return QImage();
     }
-    quint16 lv = 0, hx = 0, hy = 0, w = 0, h = 0;
+    quint16 hx = 0, hy = 0, w = 0, h = 0;
     quint8 channels = 0, codec = 0;
     quint32 rawBytes = 0, crc = 0;
     ds >> lv >> hx >> hy >> w >> h >> channels >> codec >> rawBytes >> crc;
@@ -589,6 +812,51 @@ QImage readTile(const Manifest &m, int level, int tx, int ty, QString *err)
                     size_t(rowBytes));
     }
     return img;
+}
+
+bool tileBlobRange(const Key &key, int level, int tx, int ty,
+                   qint64 *offset, qint32 *length)
+{
+    if (!key.valid() || level < 0 || level >= kMaxLevels || tx < 0 || ty < 0) {
+        return false;
+    }
+    QFile f(bandPath(key, level, ty));
+    if (!f.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+    const QByteArray head = f.read(kBandHeaderBytes);
+    if (head.size() != kBandHeaderBytes) {
+        return false;
+    }
+    QDataStream hs(head);
+    hs.setByteOrder(QDataStream::BigEndian);
+    char bmagic[4] = {0, 0, 0, 0};
+    quint16 lv = 0, hty = 0, cols = 0, reserved = 0;
+    quint32 reserved2 = 0;
+    hs.readRawData(bmagic, 4);
+    hs >> lv >> hty >> cols >> reserved >> reserved2;
+    if (std::memcmp(bmagic, kBandMagic, 4) != 0 || lv != quint16(level)
+        || hty != quint16(ty) || tx >= int(cols)) {
+        return false;
+    }
+    if (!f.seek(kBandHeaderBytes + qint64(tx) * kIndexEntryBytes)) {
+        return false;
+    }
+    const QByteArray ent = f.read(kIndexEntryBytes);
+    if (ent.size() != kIndexEntryBytes) {
+        return false;
+    }
+    QDataStream es(ent);
+    es.setByteOrder(QDataStream::BigEndian);
+    quint64 off = 0;
+    quint32 len = 0, r2 = 0;
+    es >> off >> len >> r2;
+    if (len == 0) {
+        return false;
+    }
+    if (offset) *offset = qint64(off);
+    if (length) *length = qint32(len);
+    return true;
 }
 
 qint64 dirBytes(const Key &key)
@@ -832,8 +1100,8 @@ int sweepOldVersions()
     const QDir root(rootDir());
     const QString parentPath = QFileInfo(root.absolutePath()).absolutePath();
     const QDir parent(parentPath);
-    // 只保留当前根目录名（默认 v2）：升级首启回收 v1/v0；回滚到旧版本时
-    // 旧版同样只留自己的 v1，把 v2 整棵删掉，用户看到的是「缓存重建」。
+    // 只保留当前根目录名（默认 v3）：升级首启回收 v2/v1/v0；回滚到旧版本时
+    // 旧版同样只留自己的旧根，把 v3 整棵删掉，用户看到的是「缓存重建」。
     const QString keepName = QFileInfo(rootDir()).fileName();
     int removed = 0;
     const QFileInfoList subs = parent.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);

@@ -569,23 +569,29 @@ int main(int argc, char **argv)
             CHECK(normal.pixelColor(7, 7) == QColor(200, 30, 40));
 
             // 篡改两个不同块的 payload：坏块按 miss 处理，绝不显示脏像素。
-            const auto tamper = [](const QString &path) {
-                QFile f(path);
-                if (!f.open(QIODevice::ReadWrite) || f.size() <= 4) {
+            // #91-c：两块同处行带包 L0/0.svp，只改各自 blob 末尾两字节，互不影响（每块独立 CRC）。
+            const auto tamper = [](const TileStore::Key &k, int level, int tx, int ty) {
+                qint64 off = 0;
+                qint32 len = 0;
+                if (!TileStore::tileBlobRange(k, level, tx, ty, &off, &len) || len < 2) {
+                    return false;
+                }
+                QFile f(TileStore::bandPath(k, level, ty));
+                if (!f.open(QIODevice::ReadWrite)) {
                     return false;
                 }
                 char c = 0;
-                f.seek(f.size() - 2);
+                f.seek(off + len - 2);
                 if (f.getChar(&c) != 1) {
                     return false;
                 }
-                f.seek(f.size() - 2);
+                f.seek(off + len - 2);
                 const bool ok = f.putChar(char(c ^ 0x5A)) == 1;
                 f.close();
                 return ok;
             };
-            CHECK(tamper(TileStore::tilePath(key, 0, 1, 0)));
-            CHECK(tamper(TileStore::tilePath(key, 0, 2, 0)));
+            CHECK(tamper(key, 0, 1, 0));
+            CHECK(tamper(key, 0, 2, 0));
             QString badErr;
             CHECK(TileStore::readTile(m, 0, 1, 0, &badErr).isNull());
             CHECK(!badErr.isEmpty());
@@ -787,24 +793,23 @@ int main(int argc, char **argv)
         m.rowsDoneL0 = 110 * 256;
         CHECK(TileStore::writeManifest(key, m));
         const QString l0 = TileStore::storeDir(key) + QStringLiteral("/L0");
+        // #91-c：L0 改成按行带打包（L0/{ty}.svp，ty 不补零），一包 100B 直接写字节。
+        CHECK(QDir().mkpath(l0));
         for (int n = 0; n < 110; ++n) {
-            const QString row = l0 + QLatin1Char('/')
-                              + QStringLiteral("%1").arg(n, 2, 10, QLatin1Char('0'));
-            CHECK(QDir().mkpath(row));
-            QFile f(row + QStringLiteral("/x.svt"));
+            QFile f(l0 + QLatin1Char('/') + QString::number(n) + QStringLiteral(".svp"));
             CHECK(f.open(QIODevice::WriteOnly));
             CHECK(f.write(QByteArray(100, 'x')) == 100);
         }
         CHECK(TileBuilder::enforceImageCap(key, 3000, &m, m.source));
         CHECK(!m.l0Complete);
-        CHECK(QDir(l0 + QStringLiteral("/00")).exists());
-        CHECK(!QDir(l0 + QStringLiteral("/109")).exists());
+        CHECK(QFileInfo(l0 + QStringLiteral("/0.svp")).isFile());     // 低 ty 保留
+        CHECK(!QFileInfo(l0 + QStringLiteral("/109.svp")).isFile());  // 最高 ty 先删
         int highestKept = -1;
         bool seenMissing = false;
         bool prefix = true;
         for (int n = 0; n < 110; ++n) {
-            const bool exists = QDir(l0 + QLatin1Char('/')
-                                     + QStringLiteral("%1").arg(n, 2, 10, QLatin1Char('0'))).exists();
+            const bool exists = QFileInfo(l0 + QLatin1Char('/')
+                                          + QString::number(n) + QStringLiteral(".svp")).isFile();
             if (!exists) {
                 seenMissing = true;   // 数值顺序删除：先缺后全缺
             } else {
@@ -816,6 +821,7 @@ int main(int argc, char **argv)
         }
         CHECK(prefix);
         CHECK(m.rowsDoneL0 == qMin(m.source.height(), (highestKept + 1) * 256));
+        // 每包 100B + manifest/overview 等元数据；上限口径同原公式（cap + 4 KiB 余量）。
         CHECK(TileStore::dirBytes(key) <= 3000 + 4096);
         TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/v1"));
     }
@@ -839,23 +845,29 @@ int main(int argc, char **argv)
                              srcObj.get(), [&](const QString &, qint64, qint64, qint64) {
                                  ++corrupted;
                              });
-            const auto corrupt = [](const QString &p) {
-                QFile f(p);
-                if (!f.open(QIODevice::ReadWrite) || f.size() <= 4) {
+            // #91-c：跨层两块各在自己的行带包内写坏（只动该块 blob 末尾两字节）。
+            const auto corrupt = [](const TileStore::Key &key, int level, int tx, int ty) {
+                qint64 off = 0;
+                qint32 len = 0;
+                if (!TileStore::tileBlobRange(key, level, tx, ty, &off, &len) || len < 2) {
+                    return false;
+                }
+                QFile f(TileStore::bandPath(key, level, ty));
+                if (!f.open(QIODevice::ReadWrite)) {
                     return false;
                 }
                 char c = 0;
-                f.seek(f.size() - 2);
+                f.seek(off + len - 2);
                 if (f.getChar(&c) != 1) {
                     return false;
                 }
-                f.seek(f.size() - 2);
+                f.seek(off + len - 2);
                 const bool ok = f.putChar(char(c ^ 0x5A)) == 1;
                 f.close();
                 return ok;
             };
-            CHECK(corrupt(TileStore::tilePath(k, 0, 0, 0)));
-            CHECK(corrupt(TileStore::tilePath(k, 1, 0, 0)));
+            CHECK(corrupt(k, 0, 0, 0));
+            CHECK(corrupt(k, 1, 0, 0));
             CHECK(srcObj->cachedTile(0, 0, 0).isNull());
             CHECK(drainDiskReads(srcObj));
             CHECK(corrupted == 0);

@@ -994,7 +994,7 @@ if(BUILD_TESTING)
         tests/unit/tile_store_test.cpp
         src/TileStore.cpp)
     target_include_directories(soleview-tilestore-test PRIVATE src)
-    target_link_libraries(soleview-tilestore-test PRIVATE Qt6::Gui)
+    target_link_libraries(soleview-tilestore-test PRIVATE Qt6::Gui Qt6::Concurrent)
     add_test(NAME tilestore.pure COMMAND soleview-tilestore-test)
     soleview_reset_integrity_label(soleview-tilestore-test)
 
