@@ -5798,17 +5798,20 @@ void MainWindow::openTiledStore(const QString &path, const QSize &previewSize,
                     return;   // 首屏在飞期间已切图
                 }
                 const QString previewKind = overview.text(QStringLiteral("soleview/previewKind"));
-                // 条带 TIFF 的冷 miss 早帧：单独记一条，和最终全量 show-full 分开看。
-                if (previewKind == QLatin1String("tiff-sparse")) {
+                const bool earlyFrame = !previewKind.isEmpty();
+                // 冷 miss 早帧（条带 TIFF 稀疏 / JPEG 缩解 / BMP 抽样）：单独记一条，
+                // 和最终全量 show-full 分开看。
+                if (earlyFrame) {
                     PerfProbe::mark(seq, "tile-preview",
-                                    QStringLiteral("%1x%2 strips=%3 cache_mib=%4")
+                                    QStringLiteral("%1x%2 kind=%3 rows=%4")
                                         .arg(overview.width()).arg(overview.height())
-                                        .arg(overview.text(QStringLiteral("soleview/previewStrips")))
-                                        .arg(overview.text(QStringLiteral("soleview/previewCacheMiB")))
+                                        .arg(previewKind)
+                                        .arg(overview.text(QStringLiteral("soleview/previewRows")))
                                         .toUtf8().constData());
-                    // #104 阶段二：整图直出预算内（wholeBudget>0）的图继续走 1:1 整图首帧，
-                    // 只有超预算的大图才提前装源——那才是「首帧要等全图建层」的那一类。
-                    if (wholeBudget == 0 && guard->m_provisionalTilePath.isEmpty()
+                    // #104 阶段二：只有条带 TIFF 提前装源——按需层解码依赖条带 TIFF
+                    // 行泵，JPEG / BMP 的早帧只显示，建层完成再由 installPngTile 装源。
+                    if (previewKind == QLatin1String("tiff-sparse")
+                        && wholeBudget == 0 && guard->m_provisionalTilePath.isEmpty()
                         && guard->installProvisionalTile(path, key, info, overview, useIcc,
                                                           seq)) {
                         return;
@@ -5822,8 +5825,8 @@ void MainWindow::openTiledStore(const QString &path, const QSize &previewSize,
                 }
                 guard->m_canvas->setTileRequestsEnabled(false);
                 guard->m_cache->setTileManaged(path, false);   // overview 帧不是瓦片源
-                if (previewKind == QLatin1String("tiff-sparse")) {
-                    // 稀疏早帧：只显示，不写 m_sourceImage/m_currentImage。
+                if (earlyFrame) {
+                    // 早帧：只显示，不写 m_sourceImage/m_currentImage。
                     guard->showTilePreview(overview, path);
                 } else {
                     // 既有末尾 2048 总览：仍走完整装图（此时 m_tilePreviewPath 还在，

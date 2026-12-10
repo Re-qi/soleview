@@ -1243,12 +1243,12 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
     const QColorSpace cs = pump->colorSpace();
     const bool convertBands = useIcc && cs.isValid() && cs != QColorSpace::SRgb;
 
-    // 条带 TIFF 冷 miss 首帧：在正式全量遍之前只解有限条带，先回投一张全图预览。
-    // 失败/取消/非 TIFF 一律跳过，继续原路径；ICC 由预览自身用同一 profile 转 sRGB，
-    // 最终全量遍仍按每带转换。预览不落盘、不标 complete，也不改随后的全量遍。
-    // 解出的条带由 pump 缓存给全量遍复用。
-    bool tiffPreviewEmitted = false;
-    if (info.format == TileRowPump::Format::Tiff && onOverview) {
+    // 冷 miss 首帧（#89）：在正式全量遍之前先回投一张全图预览——条带 TIFF 只解有限
+    // 条带，JPEG 用独立句柄按 1/8 尺度缩解，BMP 按有界行 seek 抽样。失败/取消一律
+    // 跳过，继续原路径；ICC 由预览自身用同一 profile 转 sRGB，最终全量遍仍按每带
+    // 转换。预览不落盘、不标 complete，也不改随后的全量遍。
+    bool previewEmitted = false;
+    if (onOverview && info.format != TileRowPump::Format::Png) {
         const int viewLong = (previewSize.isValid() && previewSize.width() > 0
                               && previewSize.height() > 0)
                                  ? qMax(previewSize.width(), previewSize.height())
@@ -1259,33 +1259,52 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
         // 64 MiB 以内；超限就少采样/不采样，绝不提前申请整条带或整图。
         constexpr qint64 kPreviewCacheCap = qint64(52) << 20;
         constexpr qint64 kPreviewStripCap = qint64(8) << 20;
-        // 缓存 + 单条带解码缓冲都记账；预留失败就放弃预览，绝不把原本能开的图变成
-        // budget 失败。
-        const qint64 previewReserve = kPreviewCacheCap + kPreviewStripCap;
+        // 预留失败就放弃预览，绝不把原本能开的图变成 budget 失败。TIFF 要缓存条带给
+        // 全量遍复用；JPEG 只占预览图 + 一个缩放行窗口；BMP 只占一行原始像素。
+        const qint64 previewReserve = info.format == TileRowPump::Format::Tiff
+                                          ? kPreviewCacheCap + kPreviewStripCap
+                                          : (info.format == TileRowPump::Format::Jpeg
+                                                 ? (qint64(16) << 20)
+                                                 : (qint64(4) << 20));
         if (DecodeService::instance().ledger().reserveInFlight(previewReserve)) {
             budgetGuard.bytes += previewReserve;
             QImage preview;
-            int previewStrips = 0;
-            qint64 previewCache = 0;
             QString previewErr;
-            auto *tiffPump = static_cast<TileRowPump::TiffStripRowPump *>(pump);
-            if (tiffPump->buildSparsePreview(maxDim, kPreviewMaxStrips, kPreviewCacheCap,
-                                             cancel, &preview, &previewStrips,
-                                             &previewCache, &previewErr)
-                && !preview.isNull() && !(cancel && cancel->load())) {
-                preview.setText(QStringLiteral("soleview/previewStrips"),
-                                QString::number(previewStrips));
-                preview.setText(QStringLiteral("soleview/previewCacheMiB"),
-                                QString::number(double(previewCache) / (1024.0 * 1024.0),
-                                                'f', 1));
+            bool previewOk = false;
+            if (info.format == TileRowPump::Format::Tiff) {
+                int previewStrips = 0;
+                qint64 previewCache = 0;
+                auto *tiffPump = static_cast<TileRowPump::TiffStripRowPump *>(pump);
+                previewOk = tiffPump->buildSparsePreview(maxDim, kPreviewMaxStrips,
+                                                        kPreviewCacheCap, cancel, &preview,
+                                                        &previewStrips, &previewCache,
+                                                        &previewErr);
+                if (previewOk) {
+                    preview.setText(QStringLiteral("soleview/previewStrips"),
+                                    QString::number(previewStrips));
+                    preview.setText(QStringLiteral("soleview/previewCacheMiB"),
+                                    QString::number(double(previewCache) / (1024.0 * 1024.0),
+                                                    'f', 1));
+                }
+            } else if (info.format == TileRowPump::Format::Jpeg) {
+                // 缩解整图后盒式降采样：预览本身就够大，不必再受条带数限制。
+                previewOk = static_cast<TileRowPump::JpegRowPump *>(pump)
+                                ->buildEarlyFrame(maxDim, maxDim, cancel, &preview,
+                                                  &previewErr);
+            } else {
+                previewOk = static_cast<TileRowPump::BmpRowPump *>(pump)
+                                ->buildEarlyFrame(maxDim, kPreviewMaxStrips, cancel, &preview,
+                                                  &previewErr);
+            }
+            if (previewOk && !preview.isNull() && !(cancel && cancel->load())) {
                 onOverview(preview);
-                tiffPreviewEmitted = true;
+                previewEmitted = true;
             }
         }
     }
     // QA 定点回归用：早帧回投后把全量遍按住一段时间，给 GUI 侧留出确定窗口
     // 检查「预览只显示、不写源图」。正式运行不设该环境变量，零开销。
-    if (tiffPreviewEmitted) {
+    if (previewEmitted) {
         const int holdMs = qEnvironmentVariableIntValue(
             "SOLEVIEW_TILE_TEST_HOLD_AFTER_PREVIEW_MS");
         if (holdMs > 0) {

@@ -26,8 +26,9 @@
 #include <jerror.h>
 #endif
 
-#ifdef HAS_LIBTIFF
 #include "ITileSource.h"
+
+#ifdef HAS_LIBTIFF
 #include "TiffClientIo.h"
 #endif
 
@@ -544,6 +545,13 @@ struct JpegIo
 
 } // namespace
 
+// #89：JPEG / BMP 早帧与条带 TIFF 稀疏预览共用的两个采样辅助（定义在文件后半段）。
+namespace {
+QSize sparsePreviewSize(const QSize &src, int maxDim, int maxOutRows);
+void fillSparsePreviewRow(QImage &out, int outY, const uchar *rows, int rowsCount,
+                          int rowStride, int srcW, int channels);
+} // namespace
+
 struct JpegRowPump::Impl
 {
     QFile file;
@@ -739,6 +747,201 @@ const JpegFacts &JpegRowPump::facts() const
     return m_impl->facts;
 }
 
+bool JpegRowPump::buildEarlyFrame(int maxDim, int maxRows, const std::atomic<bool> *cancel,
+                                  QImage *image, QString *err)
+{
+    if (image) {
+        *image = QImage();
+    }
+    if (err) {
+        err->clear();
+    }
+#ifdef HAS_LIBJPEG
+    Impl *d = m_impl.get();
+    if (!d || d->failed || d->size.isEmpty() || maxDim <= 0 || maxRows <= 0) {
+        return false;
+    }
+    const QSize outSize = sparsePreviewSize(d->size, maxDim, maxRows);
+    if (!outSize.isValid() || outSize.isEmpty()) {
+        return false;
+    }
+    const int outW = outSize.width();
+    const int outH = outSize.height();
+
+    // 选仍能盖住预览的最小缩放分母：1/8 最省，缩完不够再退 1/4、1/2。
+    int denom = 0;
+    int scaledW = 0;
+    int scaledH = 0;
+    for (int candidate : {8, 4, 2}) {
+        const int w = (d->size.width() + candidate - 1) / candidate;
+        const int h = (d->size.height() + candidate - 1) / candidate;
+        if (w >= outW && h >= outH) {
+            denom = candidate;
+            scaledW = w;
+            scaledH = h;
+            break;
+        }
+    }
+    if (denom == 0) {
+        return false;   // 1/2 都盖不住预览：这种尺寸本来就不需要早帧
+    }
+
+    // 非平凡对象一律在 setjmp 之前构造：longjmp 只跳回本函数栈帧，这些对象仍然
+    // 存活并正常析构；setjmp 之后只留 POD 局部量。
+    QFile file(d->file.fileName());
+    std::vector<JOCTET> buffer(kJpegBufferBytes);
+    JpegIo io{};
+    jpeg_decompress_struct cinfo{};
+    JpegErrorMgr jerr{};
+    QImage preview(outSize, QImage::Format_RGB32);
+    const int maxWinRows = scaledH / outH + 2;
+    std::vector<uchar> window(size_t(qMax(1, maxWinRows)) * size_t(scaledW) * 3);
+    volatile bool created = false;
+    if (!file.open(QIODevice::ReadOnly) || preview.isNull() || window.empty()) {
+        return false;
+    }
+    io.file = &file;
+    io.buffer = buffer.data();
+    io.pub.init_source = [](j_decompress_ptr) {};
+    io.pub.fill_input_buffer = jpegFillInput;
+    io.pub.skip_input_data = jpegSkipInput;
+    io.pub.resync_to_restart = jpeg_resync_to_restart;
+    io.pub.term_source = jpegTermSource;
+    cinfo.err = jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit = jpegErrorExit;
+    jerr.pub.output_message = jpegSilentMessage;
+
+    if (setjmp(jerr.jump)) {
+        if (created) {
+            jpeg_destroy_decompress(&cinfo);
+        }
+        return false;
+    }
+    jpeg_create_decompress(&cinfo);
+    created = true;
+    cinfo.src = &io.pub;
+    jpeg_read_header(&cinfo, TRUE);
+    cinfo.out_color_space = JCS_RGB;
+    cinfo.scale_num = 1;
+    cinfo.scale_denom = denom;
+    jpeg_start_decompress(&cinfo);
+    if (int(cinfo.output_width) != scaledW || int(cinfo.output_height) != scaledH
+        || cinfo.output_components != 3) {
+        jpeg_destroy_decompress(&cinfo);
+        return false;
+    }
+
+    const int rowBytes = scaledW * 3;
+    int scaledRow = 0;
+    for (int j = 0; j < outH; ++j) {
+        if (cancel && cancel->load()) {
+            jpeg_destroy_decompress(&cinfo);
+            return false;
+        }
+        const int r0 = int(qint64(j) * scaledH / outH);
+        int r1 = int(qint64(j + 1) * scaledH / outH);
+        if (r1 <= r0) {
+            r1 = r0 + 1;
+        }
+        r1 = qMin(r1, scaledH);
+        int n = 0;
+        for (; scaledRow < r1; ++scaledRow, ++n) {
+            if (n >= maxWinRows) {
+                jpeg_destroy_decompress(&cinfo);
+                return false;   // 窗口按上界分配，绝不越界写
+            }
+            JSAMPROW row = window.data() + size_t(n) * size_t(rowBytes);
+            if (jpeg_read_scanlines(&cinfo, &row, 1) != 1) {
+                jpeg_destroy_decompress(&cinfo);
+                return false;
+            }
+        }
+        if (n <= 0) {
+            jpeg_destroy_decompress(&cinfo);
+            return false;
+        }
+        fillSparsePreviewRow(preview, j, window.data(), n, rowBytes, scaledW, 3);
+    }
+    jpeg_destroy_decompress(&cinfo);
+    if (io.eoiInserted) {
+        return false;   // 截断文件：不给假早帧，交给全量遍判失败回落
+    }
+
+    // 与条带 TIFF 早帧同口径：预览先在源色彩空间采样，收尾再用同一个 ICC 转 sRGB。
+    if (d->colorSpace.isValid() && d->colorSpace != QColorSpace::SRgb) {
+        preview.setColorSpace(d->colorSpace);
+        preview.convertToColorSpace(QColorSpace::SRgb);
+        if (preview.isNull()) {
+            return false;
+        }
+    }
+    preview.setText(QStringLiteral("soleview/sourceWidth"), QString::number(d->size.width()));
+    preview.setText(QStringLiteral("soleview/sourceHeight"), QString::number(d->size.height()));
+    preview.setText(QStringLiteral("soleview/previewKind"), QStringLiteral("jpeg-scaled"));
+    preview.setText(QStringLiteral("soleview/previewRows"), QString::number(outH));
+    if (image) {
+        *image = preview;
+    }
+    return true;
+#else
+    Q_UNUSED(maxDim);
+    Q_UNUSED(maxRows);
+    Q_UNUSED(cancel);
+    return false;
+#endif
+}
+
+namespace {
+
+// 把一行 BMP 原始像素（stride 字节）转成紧密 RGB888；readRows 与早帧共用同一口径。
+void convertBmpRow(const uchar *src, uchar *out, int width, int bpp,
+                   const QVector<QRgb> &palette)
+{
+    if (bpp == 24) {
+        for (int x = 0; x < width; ++x) {
+            const uchar *p = src + size_t(x) * 3;
+            out[size_t(x) * 3 + 0] = p[2];
+            out[size_t(x) * 3 + 1] = p[1];
+            out[size_t(x) * 3 + 2] = p[0];
+        }
+    } else if (bpp == 32) {
+        // 第 4 字节按 Windows 惯例一律忽略（即使非 255 也视作不透明）。
+        for (int x = 0; x < width; ++x) {
+            const uchar *p = src + size_t(x) * 4;
+            out[size_t(x) * 3 + 0] = p[2];
+            out[size_t(x) * 3 + 1] = p[1];
+            out[size_t(x) * 3 + 2] = p[0];
+        }
+    } else if (bpp == 8) {
+        for (int x = 0; x < width; ++x) {
+            const QRgb c = palette.at(src[x]);
+            out[size_t(x) * 3 + 0] = uchar(qRed(c));
+            out[size_t(x) * 3 + 1] = uchar(qGreen(c));
+            out[size_t(x) * 3 + 2] = uchar(qBlue(c));
+        }
+    } else if (bpp == 4) {
+        for (int x = 0; x < width; ++x) {
+            const uchar byte = src[x >> 1];
+            const int idx = (x & 1) ? int(byte & 0x0F) : int(byte >> 4);
+            const QRgb c = palette.at(idx);
+            out[size_t(x) * 3 + 0] = uchar(qRed(c));
+            out[size_t(x) * 3 + 1] = uchar(qGreen(c));
+            out[size_t(x) * 3 + 2] = uchar(qBlue(c));
+        }
+    } else {   // 1bpp：bit7 是行内第一个像素
+        for (int x = 0; x < width; ++x) {
+            const uchar byte = src[x >> 3];
+            const int idx = (byte >> (7 - (x & 7))) & 1;
+            const QRgb c = palette.at(idx);
+            out[size_t(x) * 3 + 0] = uchar(qRed(c));
+            out[size_t(x) * 3 + 1] = uchar(qGreen(c));
+            out[size_t(x) * 3 + 2] = uchar(qBlue(c));
+        }
+    }
+}
+
+} // namespace
+
 struct BmpRowPump::Impl
 {
     QFile file;
@@ -864,47 +1067,7 @@ int BmpRowPump::readRows(int want, uchar *dst, QString *err)
         const uchar *src = d->block.data()
                            + size_t(d->facts.topDown ? i : (n - 1 - i)) * size_t(stride);
         uchar *out = dst + size_t(i) * size_t(width) * 3;
-        if (bpp == 24) {
-            for (int x = 0; x < width; ++x) {
-                const uchar *p = src + size_t(x) * 3;
-                out[size_t(x) * 3 + 0] = p[2];
-                out[size_t(x) * 3 + 1] = p[1];
-                out[size_t(x) * 3 + 2] = p[0];
-            }
-        } else if (bpp == 32) {
-            // 第 4 字节按 Windows 惯例一律忽略（即使非 255 也视作不透明）。
-            for (int x = 0; x < width; ++x) {
-                const uchar *p = src + size_t(x) * 4;
-                out[size_t(x) * 3 + 0] = p[2];
-                out[size_t(x) * 3 + 1] = p[1];
-                out[size_t(x) * 3 + 2] = p[0];
-            }
-        } else if (bpp == 8) {
-            for (int x = 0; x < width; ++x) {
-                const QRgb c = d->palette.at(src[x]);
-                out[size_t(x) * 3 + 0] = uchar(qRed(c));
-                out[size_t(x) * 3 + 1] = uchar(qGreen(c));
-                out[size_t(x) * 3 + 2] = uchar(qBlue(c));
-            }
-        } else if (bpp == 4) {
-            for (int x = 0; x < width; ++x) {
-                const uchar byte = src[x >> 1];
-                const int idx = (x & 1) ? int(byte & 0x0F) : int(byte >> 4);
-                const QRgb c = d->palette.at(idx);
-                out[size_t(x) * 3 + 0] = uchar(qRed(c));
-                out[size_t(x) * 3 + 1] = uchar(qGreen(c));
-                out[size_t(x) * 3 + 2] = uchar(qBlue(c));
-            }
-        } else {   // 1bpp：bit7 是行内第一个像素
-            for (int x = 0; x < width; ++x) {
-                const uchar byte = src[x >> 3];
-                const int idx = (byte >> (7 - (x & 7))) & 1;
-                const QRgb c = d->palette.at(idx);
-                out[size_t(x) * 3 + 0] = uchar(qRed(c));
-                out[size_t(x) * 3 + 1] = uchar(qGreen(c));
-                out[size_t(x) * 3 + 2] = uchar(qBlue(c));
-            }
-        }
+        convertBmpRow(src, out, width, bpp, d->palette);
     }
     d->rowsRead += n;
     return n;
@@ -913,6 +1076,72 @@ int BmpRowPump::readRows(int want, uchar *dst, QString *err)
 const BmpFacts &BmpRowPump::facts() const
 {
     return m_impl->facts;
+}
+
+bool BmpRowPump::buildEarlyFrame(int maxDim, int maxRows, const std::atomic<bool> *cancel,
+                                 QImage *image, QString *err)
+{
+    if (image) {
+        *image = QImage();
+    }
+    if (err) {
+        err->clear();
+    }
+    Impl *d = m_impl.get();
+    if (!d || d->failed || d->size.isEmpty() || maxDim <= 0 || maxRows <= 0) {
+        return false;
+    }
+    const int W = d->size.width();
+    const int H = d->size.height();
+    const int stride = d->stride;
+    if (W <= 0 || H <= 0 || stride <= 0) {
+        return false;
+    }
+    const QSize outSize = sparsePreviewSize(d->size, maxDim, maxRows);
+    if (!outSize.isValid() || outSize.isEmpty()) {
+        return false;
+    }
+    QImage preview(outSize, QImage::Format_RGB32);
+    if (preview.isNull()) {
+        return false;
+    }
+    // 独立只读句柄：绝不与主句柄共用 QFile 位置状态（主句柄正在顺序全量遍）。
+    QFile f(d->file.fileName());
+    if (!f.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+    const qint64 fileSize = f.size();
+    std::vector<uchar> raw(static_cast<size_t>(stride));
+    std::vector<uchar> rgb(size_t(W) * 3);
+    const int bpp = d->facts.bitsPerPixel;
+    for (int j = 0; j < outSize.height(); ++j) {
+        if (cancel && cancel->load()) {
+            return false;
+        }
+        const int srcY = outSize.height() > 1
+                             ? int(qint64(j) * (H - 1) / (outSize.height() - 1))
+                             : 0;
+        const qint64 rowIndex = d->facts.topDown ? qint64(srcY) : qint64(H - 1 - srcY);
+        const qint64 off = d->facts.pixelOffset + rowIndex * qint64(stride);
+        if (off < 0 || qint64(stride) > fileSize || off > fileSize - qint64(stride)) {
+            return false;
+        }
+        if (!f.seek(off)
+            || f.read(reinterpret_cast<char *>(raw.data()), qint64(stride)) != qint64(stride)) {
+            return false;
+        }
+        convertBmpRow(raw.data(), rgb.data(), W, bpp, d->palette);
+        fillSparsePreviewRow(preview, j, rgb.data(), 1, W * 3, W, 3);
+    }
+    preview.setText(QStringLiteral("soleview/sourceWidth"), QString::number(W));
+    preview.setText(QStringLiteral("soleview/sourceHeight"), QString::number(H));
+    preview.setText(QStringLiteral("soleview/previewKind"), QStringLiteral("bmp-sparse"));
+    preview.setText(QStringLiteral("soleview/previewRows"),
+                    QString::number(outSize.height()));
+    if (image) {
+        *image = preview;
+    }
+    return true;
 }
 
 // ======================= M3：条带 TIFF =======================
@@ -1446,10 +1675,10 @@ bool TiffStripRowPump::alphaSeen() const
     return m_impl->alphaSeen;
 }
 
-#ifdef HAS_LIBTIFF
 namespace {
 
 // 预览目标：长边受限，高度再受采样条带数/缓存预算限制；宽高比始终按源图。
+// JPEG / BMP / 条带 TIFF 三种早帧共用（JPEG 与 BMP 不依赖 libtiff）。
 QSize sparsePreviewSize(const QSize &src, int maxDim, int maxOutRows)
 {
     if (!src.isValid() || src.width() <= 0 || src.height() <= 0 || maxDim <= 0
@@ -1534,7 +1763,6 @@ void fillSparsePreviewRow(QImage &out, int outY, const uchar *rows, int rowsCoun
 }
 
 } // namespace
-#endif
 
 bool TiffStripRowPump::buildSparsePreview(int maxDim, int maxStrips, qint64 maxCacheBytes,
                                           const std::atomic<bool> *cancel, QImage *image,

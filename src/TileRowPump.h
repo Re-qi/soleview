@@ -162,6 +162,13 @@ public:
     // open() 后可用：头事实（资格由 probe()/TileBuilder 再判一次）。
     const JpegFacts &facts() const;
 
+    // #89 冷 miss 早帧：用一把**独立**只读句柄 + 独立 jpeg_decompress_struct，按
+    // 1/8（必要时 1/4、1/2）尺度整图缩解，再盒式降采样成长边 ≤ maxDim 的预览。
+    // 绝不碰主句柄的扫描线状态，不写盘、不标 complete；失败/取消返回 false，
+    // 调用方继续原全量遍。
+    bool buildEarlyFrame(int maxDim, int maxRows, const std::atomic<bool> *cancel,
+                         QImage *image, QString *err);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> m_impl;
@@ -183,6 +190,12 @@ public:
     int readRows(int want, uchar *dst, QString *err) override;
 
     const BmpFacts &facts() const;
+
+    // #89 冷 miss 早帧：未压缩 BMP 支持任意行 seek，均匀抽最多 maxRows 行直接读，
+    // 盒式降采样成长边 ≤ maxDim 的预览。独立句柄、不缓存、不写盘、不标 complete；
+    // 失败/取消返回 false，调用方继续原全量遍。
+    bool buildEarlyFrame(int maxDim, int maxRows, const std::atomic<bool> *cancel,
+                         QImage *image, QString *err);
 
 private:
     struct Impl;
