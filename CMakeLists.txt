@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(SoleView VERSION 0.8.2 LANGUAGES CXX)
+project(SoleView VERSION 0.9.0.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -341,11 +341,21 @@ target_include_directories(soleview PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR}/shar
 # 别再各写各的字面量。
 target_compile_definitions(soleview PRIVATE SOLEVIEW_VERSION="${PROJECT_VERSION}")
 
+# beta 独立通道（release/0.9.0-beta）：应用名 / 配置目录 / 单实例键 / AppUserModelID
+# 与正式版隔离，允许与正式版并存。合入正式线前删除本块。
+target_compile_definitions(soleview PRIVATE SOLEVIEW_CHANNEL_BETA=1)
+
 # 数字版本（四段纯数字）只给安装包与 PE 版本资源用：VIProductVersion / FILEVERSION
 # 不接受 "0.4.0" 这种三段式，也不接受 -rc1 后缀。project(VERSION) 永远纯数字，
 # 预发布后缀只允许出现在 git tag 与展示名里。
-set(SOLEVIEW_VERSION_RC
-    "${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}.${PROJECT_VERSION_PATCH}.0")
+# beta 迭代走第四段（0.9.0 → 0.9.0.1 → 0.9.0.2）：三段时补 .0，四段时原样使用。
+if(NOT "${PROJECT_VERSION_TWEAK}" STREQUAL "")
+    set(SOLEVIEW_VERSION_RC "${PROJECT_VERSION}")
+    set(SOLEVIEW_VERSION_BUILD "${PROJECT_VERSION_TWEAK}")
+else()
+    set(SOLEVIEW_VERSION_RC "${PROJECT_VERSION}.0")
+    set(SOLEVIEW_VERSION_BUILD "0")
+endif()
 set(QUIKVIEW_VERSION_RC "${SOLEVIEW_VERSION_RC}")
 message(STATUS "SoleView version ${PROJECT_VERSION} (installed as ${SOLEVIEW_VERSION_RC})")
 

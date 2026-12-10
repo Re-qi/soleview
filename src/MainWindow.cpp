@@ -426,7 +426,7 @@ MainWindow::MainWindow(QWidget *parent, bool gpuCanvas)
 {
     // Honeyview 无边框铬件窗口
     setWindowFlags(windowFlags() | Qt::FramelessWindowHint);
-    setWindowTitle(QStringLiteral("SoleView"));
+    setWindowTitle(QGuiApplication::applicationDisplayName());
     resize(1080, 815);
     // v2 单行铬件在极窄窗下会把中组、图层、锁、置顶、浏览依次收进三横菜单，
     // 因此最小尺寸不再需要旧双行布局的 720×500；下限保留到「只留打开、三横菜单、
@@ -7359,7 +7359,7 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
         // 小一圈、全图到达再弹大（全屏/大窗口下必现）。
         m_canvas->setPixmap(QPixmap::fromImage(frame), /*fitAfter=*/true,
                             /*fitAllowUpscale=*/true);
-        setWindowTitle(ArchiveStore::displayName(path) + QStringLiteral(" - SoleView"));
+        setWindowTitle(ArchiveStore::displayName(path) + QStringLiteral(" - ") + QGuiApplication::applicationDisplayName());
         m_topBar->setTitle(ArchiveStore::displayName(path));
         m_previewOnlyPath = path;
         if (m_emptyState) {
@@ -7596,7 +7596,7 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
     if (m_overview) {
         m_overview->setCurrent(m_displayedIndex);
     }
-    setWindowTitle(ArchiveStore::displayName(path) + QStringLiteral(" - SoleView"));
+    setWindowTitle(ArchiveStore::displayName(path) + QStringLiteral(" - ") + QGuiApplication::applicationDisplayName());
     m_topBar->setTitle(ArchiveStore::displayName(path));
     // D1-2(b)：帧导航（多帧探测/整套帧解码）移出 GUI 线程，后台备好再换入。
     // S3a 巨图不做帧扫描：避免 QImageReader 在超大 TIFF 上另开一条整图/多帧路径。
@@ -8155,7 +8155,7 @@ void MainWindow::updateStatus(const QString &path)
 {
     // 状态并入标题栏（原版无状态栏）。包内条目显示「包名 › 内部路径」，
     // 与目录浏览的「文件名」同一位置、同一形态（派单 §五.5）。
-    setWindowTitle(ArchiveStore::displayName(path) + QStringLiteral(" - SoleView"));
+    setWindowTitle(ArchiveStore::displayName(path) + QStringLiteral(" - ") + QGuiApplication::applicationDisplayName());
     m_topBar->setTitle(ArchiveStore::displayName(path));
 }
 
@@ -14512,7 +14512,7 @@ void MainWindow::finishDelete(const QString &deletedPath, bool ok)
             closeOverview();
             m_overview->setFiles({}, -1);
         }
-        setWindowTitle(QStringLiteral("SoleView"));
+        setWindowTitle(QGuiApplication::applicationDisplayName());
         m_topBar->setTitle(tr("未打开图片"));
         m_toast->showMessage(tr("已删除"), Chrome::Toast::Tone::Success);
     }
@@ -14635,7 +14635,7 @@ void MainWindow::executePhotoFolderTransfer(const QString &cfgKey, bool moveFile
             if (m_statusOverlay) {
                 m_statusOverlay->hide();
             }
-            setWindowTitle(QStringLiteral("SoleView"));
+            setWindowTitle(QGuiApplication::applicationDisplayName());
             m_topBar->setTitle(tr("未打开图片"));
         }
         startDirectoryRefresh();

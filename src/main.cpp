@@ -46,7 +46,21 @@
 
 namespace {
 
-// 单实例键：SoleView-<RuntimeLocation 哈希>（并兼容旧版 QuikView-<哈希> 双监听）。
+// beta 独立通道（SOLEVIEW_CHANNEL_BETA）：与正式版共用同一套代码，但应用名、
+// 配置目录、单实例键、AppUserModelID 全部隔离，二者可以同机并存、互不顶掉。
+#ifdef SOLEVIEW_CHANNEL_BETA
+constexpr const char *kAppName = "SoleView Beta";
+constexpr const wchar_t *kAppUserModelId = L"SoleView.Beta";
+constexpr const char *kSingleInstancePrefix = "SoleView-Beta-";
+constexpr bool kListenLegacyInstance = false;
+#else
+constexpr const char *kAppName = "SoleView";
+constexpr const wchar_t *kAppUserModelId = L"SoleView.App";
+constexpr const char *kSingleInstancePrefix = "SoleView-";
+constexpr bool kListenLegacyInstance = true;
+#endif
+
+// 单实例键：SoleView[-Beta]-<RuntimeLocation 哈希>（正式版另兼容旧版 QuikView-<哈希> 双监听）。
 // 只带固定名字会让多用户/多会话互相顶掉，所以把当前用户的运行时目录路径也算进去。
 QString runtimeLocationDigest()
 {
@@ -58,7 +72,7 @@ QString runtimeLocationDigest()
 
 QString singleInstanceKey()
 {
-    return QStringLiteral("SoleView-") + runtimeLocationDigest();
+    return QString::fromLatin1(kSingleInstancePrefix) + runtimeLocationDigest();
 }
 
 QString legacySingleInstanceKey()
@@ -85,16 +99,16 @@ int main(int argc, char *argv[])
     // 还被误报成「文件可能已损坏」。抬到与 DecodeLimits 门限相称的额度；
     // 门限之外由各处 exceeds() 在解码前拒绝，不会真去申请几十 GB。
     QImageReader::setAllocationLimit(DecodeLimits::kAllocationLimitMb);
-    QApplication::setApplicationName(QStringLiteral("SoleView"));
+    QApplication::setApplicationName(QString::fromLatin1(kAppName));
     QApplication::setApplicationVersion(QStringLiteral(SOLEVIEW_VERSION));
     QApplication::setOrganizationName(QStringLiteral("SoleView"));
     // 任务栏/固定快捷方式的显示名：exe 名是小写 soleview.exe，不显式给 displayName
     // 时分组与固定名称会回落到 exe 文件名。
-    QGuiApplication::setApplicationDisplayName(QStringLiteral("SoleView"));
+    QGuiApplication::setApplicationDisplayName(QString::fromLatin1(kAppName));
 #ifdef Q_OS_WIN
     // 进程级 AppUserModelID：Windows 按它把窗口归组、决定固定后名称与跳转列表，
     // 与 exe 名解耦。shell32 已在 CMakeLists 链接。
-    SetCurrentProcessExplicitAppUserModelID(L"SoleView.App");
+    SetCurrentProcessExplicitAppUserModelID(kAppUserModelId);
 #endif
 
     // Honeyview 铬件：默认 UI 字体（微软雅黑 9pt）
@@ -301,7 +315,8 @@ int main(int argc, char *argv[])
     QString legacyServerKey;
     if (!debugRun && singleInstance) {
         serverKey = singleInstanceKey();
-        legacyServerKey = legacySingleInstanceKey();
+        if (kListenLegacyInstance)
+            legacyServerKey = legacySingleInstanceKey();
         auto tryForward = [&parser](const QString &targetKey) -> bool {
             QLocalSocket probe;
             probe.connectToServer(targetKey);
@@ -411,7 +426,8 @@ int main(int argc, char *argv[])
             });
         };
         bindIpc(ipcServer, serverKey);
-        bindIpc(legacyIpcServer, legacyServerKey);
+        if (!legacyServerKey.isEmpty())
+            bindIpc(legacyIpcServer, legacyServerKey);
     }
 
     // 检查更新：结果提示条由 UpdateNotifier 统一负责（手动/自动共用）。

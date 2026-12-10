@@ -23,15 +23,19 @@ qv_read_version() {
         echo "读不到 $cmake_file 的 project(SoleView VERSION ...)" >&2
         return 1
     fi
-    # 必须三段纯数字：一二段可选多段，但至少 a.b.c
-    if ! printf '%s' "$ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-        echo "版本号不是三段纯数字：'$ver'（预发布后缀只能进 git tag，不能进 project(VERSION)）" >&2
+    # 纯数字三段或四段：beta 迭代走第四段（0.9.0 → 0.9.0.1），不接受后缀
+    if ! printf '%s' "$ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$'; then
+        echo "版本号不是三段或四段纯数字：'$ver'（预发布后缀只能进 git tag，不能进 project(VERSION)）" >&2
         return 1
     fi
     printf '%s\n' "$ver"
 }
 
-# 四段纯数字版（VIProductVersion / FILEVERSION 只吃这种）
+# 四段纯数字版（VIProductVersion / FILEVERSION 只吃这种）：三段补 .0，四段原样
 qv_version_rc() {
-    printf '%s.0\n' "$1"
+    case "$1" in
+        *.*.*.*) printf '%s\n' "$1" ;;
+        *.*.*)   printf '%s.0\n' "$1" ;;
+        *)       echo "版本号段数不足三段：'$1'" >&2; return 1 ;;
+    esac
 }
