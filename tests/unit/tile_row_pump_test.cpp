@@ -23,6 +23,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 static int g_failures = 0;
 
@@ -700,6 +701,116 @@ int main(int argc, char **argv)
             const TileStore::Key key = keyFor(path);
             TileStore::Manifest m;
             CHECK(!TileStore::load(key, &m) || !m.complete);
+        }
+    }
+
+    // ---------- 12. #89 早帧：JPEG 缩解 / BMP 抽样，只显示、不扰动主句柄 ----------
+    {
+        const int W = 1600;
+        const int H = 1200;
+        const QImage img = makePattern(W, H);
+
+        const QString jpg = makeJpeg(tmp.path(), QStringLiteral("early.jpg"), img, false);
+        CHECK(!jpg.isEmpty());
+        if (!jpg.isEmpty()) {
+            TileRowPump::JpegRowPump pump(jpg);
+            QString err;
+            CHECK(pump.open(&err));
+            QImage preview;
+            CHECK(pump.buildEarlyFrame(512, 512, nullptr, &preview, &err));
+            CHECK(!preview.isNull());
+            CHECK(preview.width() <= 512 && preview.height() <= 512);
+            CHECK(preview.text(QStringLiteral("soleview/previewKind"))
+                  == QLatin1String("jpeg-scaled"));
+            CHECK(preview.text(QStringLiteral("soleview/sourceWidth")).toInt() == W);
+            CHECK(preview.text(QStringLiteral("soleview/sourceHeight")).toInt() == H);
+            // 早帧不能是纯色：缩解出来的必须是真画面。
+            CHECK(preview.pixelColor(0, 0) != preview.pixelColor(preview.width() - 1,
+                                                                 preview.height() - 1));
+            // 主句柄状态未被扰动：早帧之后仍能从头读满全图。
+            std::vector<uchar> band(size_t(W) * 3 * 256);
+            int rows = 0;
+            while (rows < H) {
+                const int n = pump.readRows(256, band.data(), &err);
+                if (n <= 0) {
+                    break;
+                }
+                rows += n;
+            }
+            CHECK(rows == H);
+        }
+
+        const QString bmp = makeBmp(tmp.path(), QStringLiteral("early.bmp"), img, 24, false);
+        CHECK(!bmp.isEmpty());
+        if (!bmp.isEmpty()) {
+            TileRowPump::BmpRowPump pump(bmp);
+            QString err;
+            CHECK(pump.open(&err));
+            QImage preview;
+            CHECK(pump.buildEarlyFrame(512, 320, nullptr, &preview, &err));
+            CHECK(!preview.isNull());
+            CHECK(preview.text(QStringLiteral("soleview/previewKind"))
+                  == QLatin1String("bmp-sparse"));
+            CHECK(preview.text(QStringLiteral("soleview/sourceWidth")).toInt() == W);
+            // 抽样口径：第 j 行取源行 j*(H-1)/(outH-1)，列方向按块盒式平均。
+            const int outW = preview.width();
+            const int outH = preview.height();
+            int worst = 0;
+            for (int j = 0; j < outH; j += 37) {
+                const int srcY = int(qint64(j) * (H - 1) / (outH - 1));
+                for (int x = 0; x < outW; x += 41) {
+                    const int sx0 = int(qint64(x) * W / outW);
+                    int sx1 = int(qint64(x + 1) * W / outW);
+                    if (sx1 <= sx0) {
+                        sx1 = sx0 + 1;
+                    }
+                    sx1 = qMin(sx1, W);
+                    quint64 r = 0, g = 0, b = 0, n = 0;
+                    for (int sx = sx0; sx < sx1; ++sx) {
+                        const QColor c = img.pixelColor(sx, srcY);
+                        r += c.red();
+                        g += c.green();
+                        b += c.blue();
+                        ++n;
+                    }
+                    const QColor got = preview.pixelColor(x, j);
+                    worst = qMax(worst, qAbs(got.red() - int((r + n / 2) / n)));
+                    worst = qMax(worst, qAbs(got.green() - int((g + n / 2) / n)));
+                    worst = qMax(worst, qAbs(got.blue() - int((b + n / 2) / n)));
+                }
+            }
+            std::printf("early.bmp preview vs source max diff = %d\n", worst);
+            CHECK(worst <= 1);
+            std::vector<uchar> band(size_t(W) * 3 * 256);
+            int rows = 0;
+            while (rows < H) {
+                const int n = pump.readRows(256, band.data(), &err);
+                if (n <= 0) {
+                    break;
+                }
+                rows += n;
+            }
+            CHECK(rows == H);
+        }
+
+        // 端到端：建层回投的第一张必须是早帧，最后一张是没有 previewKind 的真全览。
+        for (const QString &path : {jpg, bmp}) {
+            if (path.isEmpty()) {
+                continue;
+            }
+            QVector<QString> kinds;
+            QString err;
+            CHECK(TileBuilder::build(path, nullptr, &err,
+                                      [&kinds](const QImage &ov) {
+                                          kinds.append(ov.text(QStringLiteral(
+                                              "soleview/previewKind")));
+                                      },
+                                      true, QSize(512, 512)));
+            CHECK(kinds.size() >= 2);
+            if (kinds.size() >= 2) {
+                CHECK(!kinds.first().isEmpty());
+                CHECK(kinds.last().isEmpty());
+            }
         }
     }
 
