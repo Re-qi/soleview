@@ -19,6 +19,8 @@ enum class LoadErrorCategory {
     TooLarge,         // 尺寸超出解码门限（DecodeLimits）：没去申请内存，不是文件坏
     ShortMemory,      // 门限内但当前可用物理内存不足：解码前就跳过，防止换页把整机冻死。
                       // 与 TooLarge 分开：文件本身没超尺寸，也不是文件损坏，换台机器/关点程序就能开。
+    CompressedRaw,    // 压缩版哈苏 3FR/FFF：全尺寸主图是 Compression=7 JPEG 条带，
+                      // 开源解码器（LibRaw/Rawspeed）都不支持；文件没坏，只是解不出全尺寸。
 };
 
 Q_DECLARE_METATYPE(LoadErrorCategory)
