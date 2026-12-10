@@ -200,6 +200,7 @@ struct PngRowPump::Impl
     QFile file;
     QSize size;
     int channels = 3;
+    QColorSpace colorSpace;   // iCCP 可解析且 != sRGB 时才有效
     bool alphaSeen = false;
 #ifdef HAS_LIBPNG
     png_structp png = nullptr;
@@ -259,6 +260,25 @@ bool PngRowPump::open(QString *err)
     }
     png_set_read_fn(d->png, &d->io, pngReadCallback);
     png_read_info(d->png, d->info);
+
+    // #93-b ICC 透传：iCCP 在 IDAT 之前，read_info 之后即可取。只保留可解析且
+    // 非 sRGB 的 profile；解析失败按无 ICC 处理（像素原样），绝不阻断解码。
+    {
+        png_charp iccName = nullptr;
+        int iccComp = 0;
+        png_bytep iccProfile = nullptr;
+        png_uint_32 iccLen = 0;
+        if (png_get_iCCP(d->png, d->info, &iccName, &iccComp, &iccProfile, &iccLen)
+                == PNG_INFO_iCCP
+            && iccProfile && iccLen > 0
+            && iccLen <= (1u << 24)) {
+            const QColorSpace cs = QColorSpace::fromIccProfile(
+                QByteArray(reinterpret_cast<const char *>(iccProfile), int(iccLen)));
+            if (cs.isValid() && cs != QColorSpace::SRgb) {
+                d->colorSpace = cs;
+            }
+        }
+    }
 
     const png_uint_32 width = png_get_image_width(d->png, d->info);
     const png_uint_32 height = png_get_image_height(d->png, d->info);
@@ -327,9 +347,9 @@ QSize PngRowPump::size() const
 
 QColorSpace PngRowPump::colorSpace() const
 {
-    // M1 的 PNG 瓦片仍排除 ICC（tileEligible !hasIcc），这里保持无效 = sRGB 直通，
-    // 不改变已发版的全览/瓦片像素口径。
-    return QColorSpace();
+    // #93-b：有可用 iCCP 就交给上层按带转换（与 JPEG/TIFF 同口径：只透传，
+    // 是否转换成 sRGB 由 useIcc 决定）。
+    return m_impl->colorSpace;
 }
 
 int PngRowPump::channels() const
@@ -1408,10 +1428,10 @@ bool TiffStripRowPump::open(QString *err)
     TIFFGetFieldDefaulted(d->tif, TIFFTAG_PLANARCONFIG, &planar);
     TIFFGetFieldDefaulted(d->tif, TIFFTAG_SAMPLEFORMAT, &sampleFormat);
     TIFFGetFieldDefaulted(d->tif, TIFFTAG_ROWSPERSTRIP, &rowsPerStrip);
-    // 兜底：条带流式路径用 TIFFReadScanline 原样读、不做旋转，任何非 TOPLEFT(1) 一律拒绝，
-    // 与 QImageReader 的自动转向口径保持一致（覆盖 TileBuilder::build 直连路径）。
+    // 条带流式路径用 TIFFReadScanline 原样读、不做旋转：2/3/4 由显示层项目变换
+    // 表达（像素不动），5..8 含 90° 转置无法流式，交回整图路径（QImageReader 会转向）。
     TIFFGetFieldDefaulted(d->tif, TIFFTAG_ORIENTATION, &orient);
-    if (orient != 1) {
+    if (orient < 1 || orient > 4) {
         d->failed = true;
         if (err) *err = QStringLiteral("tiff-orientation");
         return false;
@@ -1805,17 +1825,100 @@ bool TiffStripRowPump::buildSparsePreview(int maxDim, int maxStrips, qint64 maxC
     const qint64 stripBytes = qint64(rps) * qint64(rowBytes);
 
     int maxOutRows = maxStrips;
-    if (!d->bypass) {
-        // 压缩条带：缓存上限决定最多缓存多少条；单条带本身就超限额时直接不做预览，
-        // 绝不为了 preview 预申请整条带/整图。
-        constexpr qint64 kMaxSingleStripDecode = qint64(8) << 20;
-        if (stripBytes <= 0 || stripBytes > kMaxSingleStripDecode
-            || maxCacheBytes <= 0) {
+    // 大条带（单条带解码尺寸 > 8 MiB）：整条缓存放不进预算，改走「条带首行抽样」——
+    // 均匀挑若干条带，每条只解第一行；libtiff 读扫描线时只驻留该条带的**压缩**数据，
+    // 解码后几十/几百 MiB 的整条带从不进内存。
+    // 单条带文件例外：采样要覆盖到图底就得顺序解完整条带，和全量遍同价，
+    // 提前解一遍只会让冷开总时长翻倍，故仍不做预览。
+    constexpr qint64 kMaxCachedStripBytes = qint64(8) << 20;
+    const bool headSample = !d->bypass && stripBytes > kMaxCachedStripBytes;
+    if (headSample) {
+        if (stripCount < 2) {
+            return false;
+        }
+    } else if (!d->bypass) {
+        // 压缩条带：缓存上限决定最多缓存多少条。
+        if (stripBytes <= 0 || maxCacheBytes <= 0) {
             return false;
         }
         maxOutRows = int(qMin<qint64>(maxOutRows,
                                       qMin<qint64>(stripCount, maxCacheBytes / stripBytes)));
         maxOutRows = qMax(1, maxOutRows);
+    }
+
+    // 压缩条带：第二把 TIFF 句柄只读独立条带；绝不动主句柄的扫描线状态。
+    QFile *previewFile = nullptr;
+    QByteArray previewName;
+    TIFF *ptif = nullptr;
+    struct TiffCloser
+    {
+        TIFF *tif = nullptr;
+        QFile *file = nullptr;
+        ~TiffCloser()
+        {
+            if (tif) {
+                TIFFClose(tif);
+            }
+            delete file;
+        }
+    } closer;
+    uint32_t fileRps = 0;
+    int fileStrips = 0;
+    QVector<int> headStrips;
+    if (!d->bypass) {
+        QString openErr;
+        ptif = TiffIo::open(d->path, &previewFile, &previewName, &openErr);
+        if (!ptif) {
+            return false;
+        }
+        closer.tif = ptif;
+        closer.file = previewFile;
+        TIFFGetFieldDefaulted(ptif, TIFFTAG_ROWSPERSTRIP, &fileRps);
+        if (fileRps == 0) {
+            fileRps = uint32_t(H);
+        }
+        fileStrips = int(TIFFNumberOfStrips(ptif));
+        if (fileStrips <= 0) {
+            return false;
+        }
+        if (headSample) {
+            // 条带首行抽样：均匀挑条带，按**压缩后**字节数设双重上限（单带 24 MiB、
+            // 合计 64 MiB）；超了就采样数减半重选，绝不为了预览把大块压缩数据整段
+            // 读爆。
+            auto evenPick = [fileStrips](int count) {
+                QVector<int> picks;
+                picks.reserve(count);
+                for (int i = 0; i < count; ++i) {
+                    picks.append(int(qint64(i) * fileStrips / count));
+                }
+                return picks;
+            };
+            constexpr qint64 kHeadSampleTotalCap = qint64(64) << 20;
+            constexpr qint64 kHeadSampleStripCap = qint64(24) << 20;
+            for (int sampleCount = qMin(maxOutRows, fileStrips); sampleCount >= 2;
+                 sampleCount /= 2) {
+                const QVector<int> picks = evenPick(sampleCount);
+                qint64 total = 0;
+                bool fits = true;
+                for (int strip : picks) {
+                    const tmsize_t raw = TIFFRawStripSize(ptif, uint32_t(strip));
+                    if (raw <= 0 || raw > kHeadSampleStripCap
+                        || total > kHeadSampleTotalCap - qint64(raw)) {
+                        fits = false;
+                        break;
+                    }
+                    total += qint64(raw);
+                }
+                if (fits) {
+                    headStrips = picks;
+                    break;
+                }
+            }
+            if (headStrips.size() < 2) {
+                return false;
+            }
+            maxOutRows = int(headStrips.size());
+        }
     }
 
     const QSize outSize = sparsePreviewSize(d->size, maxDim, maxOutRows);
@@ -1888,37 +1991,6 @@ bool TiffStripRowPump::buildSparsePreview(int maxDim, int maxStrips, qint64 maxC
         return finalizePreview();
     }
 
-    // 压缩条带：第二把 TIFF 句柄只读独立条带；绝不动主句柄的扫描线状态。
-    QFile *previewFile = nullptr;
-    QByteArray previewName;
-    QString openErr;
-    TIFF *ptif = TiffIo::open(d->path, &previewFile, &previewName, &openErr);
-    if (!ptif) {
-        return false;
-    }
-    struct TiffCloser
-    {
-        TIFF *tif = nullptr;
-        QFile *file = nullptr;
-        ~TiffCloser()
-        {
-            if (tif) {
-                TIFFClose(tif);
-            }
-            delete file;
-        }
-    } closer{ptif, previewFile};
-
-    uint32_t fileRps = 0;
-    TIFFGetFieldDefaulted(ptif, TIFFTAG_ROWSPERSTRIP, &fileRps);
-    if (fileRps == 0) {
-        fileRps = uint32_t(H);
-    }
-    const int fileStrips = int(TIFFNumberOfStrips(ptif));
-    if (fileStrips <= 0) {
-        return false;
-    }
-
     int decodedStrips = 0;
     qint64 cachedBytes = 0;
 
@@ -1927,7 +1999,8 @@ bool TiffStripRowPump::buildSparsePreview(int maxDim, int maxStrips, qint64 maxC
     // 独占只读句柄并行解（条带之间在文件里彼此独立，零冲突）。
     // 先按采样行算出**确切**要用的条带集合与总字节，再一次性并行解完，
     // 之后的采样循环只读缓存 —— 结果与串行版逐字节一致，超预算仍同样 bail。
-    {
+    // 条带首行抽样不缓存整条带（那正是大条带场景要避免的），跳过这一段。
+    if (!headSample) {
         QVector<int> needStrips;
         QSet<int> seen;
         for (int j = 0; j < outSize.height(); ++j) {
@@ -2015,10 +2088,35 @@ bool TiffStripRowPump::buildSparsePreview(int maxDim, int maxStrips, qint64 maxC
         }
     }
 
+    std::vector<uchar> headRow;
+    if (headSample) {
+        headRow.resize(size_t(rowBytes), uchar(0));
+    }
     for (int j = 0; j < outSize.height(); ++j) {
         if (cancel && cancel->load()) {
             d->clearPreviewCache();
             return false;
+        }
+        if (headSample) {
+            // 每条带只解第一行：均匀挑中的条带 → 均匀的纵向覆盖；libtiff 只会把
+            // 该条带的压缩数据读进内存，解码后整条带从不驻留。
+            const int idx = int(qint64(j) * int(headStrips.size())
+                                / qMax(1, outSize.height()));
+            const int strip = headStrips.at(qBound(0, idx, int(headStrips.size()) - 1));
+            if (TIFFReadScanline(ptif, headRow.data(),
+                                 uint32_t(strip * int(fileRps))) < 0) {
+                if (j == 0) {
+                    d->clearPreviewCache();
+                    return false;
+                }
+                // 单条带解不出：沿用上一行，预览允许这一行糊掉。
+                std::memcpy(preview.scanLine(j), preview.constScanLine(j - 1),
+                            size_t(outSize.width()) * sizeof(QRgb));
+                continue;
+            }
+            fillSparsePreviewRow(preview, j, headRow.data(), 1, int(rowBytes), W, channels);
+            ++decodedStrips;
+            continue;
         }
         const int srcY = outSize.height() > 1
                              ? int(qint64(j) * (H - 1) / (outSize.height() - 1))
@@ -2101,8 +2199,8 @@ bool jpegTileEligible(const JpegFacts &facts, bool useIcc)
     if (facts.components != 1 && facts.components != 3) {
         return false;   // CMYK / YCCK
     }
-    if (facts.orientation != 1) {
-        return false;   // 90°/180° 无法流式，旋转属于显示层另一刀
+    if (facts.orientation < 1 || facts.orientation > 4) {
+        return false;   // 5..8 含 90° 转置，无法流式；2/3/4 由显示层项目变换处理
     }
     // 带非 sRGB ICC 的图只在用户开启 ICC 时进瓦片：关闭 ICC 的视图必须回落
     // 整图，绝不能命中按 sRGB 转换过的瓦片缓存。
@@ -2278,7 +2376,7 @@ SourceInfo probe(const QString &path, bool useIcc)
         info.height = f.h;
         info.pngColorType = f.colorType;
         info.requiredChannels = 0;   // 首遍实测 alpha 后才定 3/4
-        info.eligible = f.valid && RegionProvider::tileEligible(f);
+        info.eligible = f.valid && RegionProvider::tileEligible(f, !useIcc);
         if (!info.eligible) {
             info.reason = QStringLiteral("png-not-eligible");
         }
@@ -2294,6 +2392,7 @@ SourceInfo probe(const QString &path, bool useIcc)
         info.requiredChannels = 3;
         info.hasNonSrgbIcc = f.hasIcc;
         info.colorSpace = f.icc;
+        info.orientation = f.orientation;
         info.eligible = jpegTileEligible(f, useIcc);
         if (!info.eligible) {
             if (!f.valid) {
@@ -2304,7 +2403,7 @@ SourceInfo probe(const QString &path, bool useIcc)
                 info.reason = QStringLiteral("jpeg-arithmetic");
             } else if (f.components != 1 && f.components != 3) {
                 info.reason = QStringLiteral("jpeg-cmyk");
-            } else if (f.orientation != 1) {
+            } else if (f.orientation < 1 || f.orientation > 4) {
                 info.reason = QStringLiteral("jpeg-orientation");
             } else if (f.hasIcc && !useIcc) {
                 info.reason = QStringLiteral("jpeg-icc-disabled");
@@ -2341,6 +2440,7 @@ SourceInfo probe(const QString &path, bool useIcc)
         info.height = pi.height;
         info.requiredChannels = pi.samplesPerPixel == 4 ? 4 : 3;
         info.multiPage = pi.multiPage;
+        info.orientation = int(pi.orientation);
         info.eligible = PyramidMath::stripTileEligible(pi, useIcc);
         if (!info.eligible) {
             if (pi.tiled) {

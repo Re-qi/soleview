@@ -37,6 +37,32 @@ QRectF TiledImageItem::boundingRect() const
     return QRectF(0.0, 0.0, qreal(m_sourceSize.width()), qreal(m_sourceSize.height()));
 }
 
+void TiledImageItem::setOrientation(int orientation)
+{
+    m_orientation = (orientation >= 2 && orientation <= 4) ? orientation : 1;
+    const qreal w = qreal(m_sourceSize.width());
+    const qreal h = qreal(m_sourceSize.height());
+    QTransform t;
+    switch (m_orientation) {
+    case 2:
+        t.translate(w, 0.0);
+        t.scale(-1.0, 1.0);
+        break;
+    case 3:
+        t.translate(w, h);
+        t.scale(-1.0, -1.0);
+        break;
+    case 4:
+        t.translate(0.0, h);
+        t.scale(1.0, -1.0);
+        break;
+    default:
+        break;   // 单位变换
+    }
+    setTransform(t);
+    update();
+}
+
 void TiledImageItem::onTileReady(int level)
 {
     if (level == m_markedLevel) {
@@ -181,9 +207,10 @@ void TiledImageItem::paint(QPainter *painter, const QStyleOptionGraphicsItem *op
     }
 
     // 2) 复用共享的可见瓦片收集（与 D3D11 画布同一份真源）。
-    // QGraphicsView 的 painter 世界变换 m11 即场景→视口倍率。
+    // QGraphicsView 的 painter 世界变换 m11 即场景→视口倍率；方向 2/3/4 的项目
+    // 变换会把它变成负值（镜像/180°），倍率本身取绝对值。
     QVector<TileDraw> draws;
-    collectVisibleTiles(exposed, painter->worldTransform().m11(), &draws);
+    collectVisibleTiles(exposed, qAbs(painter->worldTransform().m11()), &draws);
     for (const TileDraw &d : draws) {
         painter->drawImage(d.sceneRect, d.tile, d.tile.rect());
     }

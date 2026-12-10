@@ -16,6 +16,7 @@
 #include <QFile>
 #include <QGuiApplication>
 #include <QImage>
+#include <QPainter>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QVector>
@@ -351,6 +352,50 @@ int main(int argc, char **argv)
             }
         }
         TileRowPump::TiffStripRowPump::setTestMtMinPixels(0);
+    }
+
+    // —— 5. buildOverview 网格抽样读块：多句柄并行与串行主句柄逐字节一致 ——
+    {
+        const QImage ov = engine->buildOverview(1024);
+        CHECK(!ov.isNull());
+        std::printf("overview %dx%d\n", ov.width(), ov.height());
+
+        // 参考：用主句柄串行按同一网格算法拼一遍（夹具无缩略层 → 抽样路径）。
+        const PyramidLevel &lv = info.levels.first();
+        const int tilesX = (lv.width + lv.tileW - 1) / lv.tileW;
+        const int tilesY = (lv.height + lv.tileH - 1) / lv.tileH;
+        const int gridX = qMin(tilesX, 10);
+        const int gridY = qMin(tilesY, qMax(1, 100 / gridX));
+        const QSize refSize = PyramidMath::overviewTargetSize(
+            QSize(lv.width, lv.height), 1024);
+        QImage ref(refSize, QImage::Format_RGBA8888);
+        CHECK(!ref.isNull());
+        ref.fill(Qt::black);
+        {
+            QPainter p(&ref);
+            for (int gy = 0; gy < gridY; ++gy) {
+                for (int gx = 0; gx < gridX; ++gx) {
+                    const int tx = qMin(tilesX - 1, (gx * tilesX) / gridX);
+                    const int ty = qMin(tilesY - 1, (gy * tilesY) / gridY);
+                    const QImage tile = engine->readTile(0, tx, ty);
+                    if (tile.isNull()) {
+                        continue;
+                    }
+                    const QRectF target(gx * double(ref.width()) / gridX,
+                                        gy * double(ref.height()) / gridY,
+                                        double(ref.width()) / gridX + 0.5,
+                                        double(ref.height()) / gridY + 0.5);
+                    p.drawImage(target, tile, tile.rect());
+                }
+            }
+        }
+        const bool same = samePixels(ov, ref);
+        std::printf("overview parallel==serial: %d\n", int(same));
+        CHECK(same);
+        // 再构建一次：池化句柄归还后必须可复用，结果不变且不残留 inUse。
+        const QImage again = engine->buildOverview(1024);
+        CHECK(samePixels(again, ov));
+        CHECK(!engine->readTile(0, 0, 0).isNull());
     }
 
     engine.reset();

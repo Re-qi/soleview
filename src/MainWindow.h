@@ -912,6 +912,9 @@ private:
     // 都不是全分辨率；此路径非空时像素动作必须走 guardPreviewPixels()。
     QString m_tilePreviewPath;
     QSize m_previewSourceSize;   // 早帧显示态的真实源尺寸（状态栏/缩放标尺用）
+    // 当前瓦片图的 EXIF/TIFF 方向（1..4）：2/3/4 由画布项目变换表达；装源前
+    // 走普通位图的瓦片帧（JPEG/BMP 早帧、末尾总览）在这里按同一方向翻好再上屏。
+    int m_tileOrientation = 1;
     // #96 轨道一：整图直出期间的在飞预留令牌。整图从解码预留 → 上屏 → 被瓦片源
     // 替换（或失败丢弃）全程必须在账，绝不能出现「已还额度但整图仍驻留」的无账窗口。
     // 令牌由 shared_ptr 删除器兜底释放，窗口关闭 / 切图时同样恰好一次。

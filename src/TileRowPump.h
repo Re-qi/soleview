@@ -135,6 +135,9 @@ struct SourceInfo
     bool hasNonSrgbIcc = false;
     QColorSpace colorSpace;    // JPEG 的 ICC；PNG/BMP 无效
     bool multiPage = false;    // 仅 TIFF：目录链上存在多页/基准非目录 0
+    // EXIF/TIFF 方向（1..8）：2/3/4 仅水平镜像/180°/垂直镜像，可在显示层用
+    // 项目变换表达（像素不动）；5..8 含 90° 转置，仍回落整图路径。
+    int orientation = 1;
     QString reason;            // eligible=false 时的短原因（调试/探针）
 
     QSize size() const { return QSize(width, height); }

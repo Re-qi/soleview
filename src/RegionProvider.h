@@ -67,10 +67,13 @@ void setTestWholeImageAllocFail(bool fail);
 //
 // onProgress（#96 冷开进度条）：解到一定行数时回调 0..100（按源行计，单调不减）。
 // 回调在解码线程执行，只允许做 queued 回投；为空时零开销。
+//
+// useIcc（#93-b）：true 时带 iCCP 的 PNG 在行级转换成 sRGB 再交给带/全览/整图；
+// false 时像素原样输出，只在返回值上标注源色彩空间（交由显示层按开关转换）。
 QImage readOverview(const QString &path, const QSize &maxSize,
                     QString *errOut = nullptr, TileSink *sink = nullptr,
                     bool *hasAlphaOut = nullptr, QImage *wholeOut = nullptr,
-                    std::function<void(int)> onProgress = {});
+                    std::function<void(int)> onProgress = {}, bool useIcc = false);
 
 // —— #25 阶段二（第一刀 PNG）专用 ——
 
@@ -90,7 +93,8 @@ struct PngFacts
 
 PngFacts probeFacts(const QString &path);
 
-// 是否可走瓦片路径。sdrOnly=true 时排除带 ICC 的图（瓦片层不做 ICC 转换）。
+// 是否可走瓦片路径。sdrOnly=true 时排除带 ICC 的图（调用方不做 ICC 转换）；
+// sdrOnly=false 时允许 iCCP（行源会透传 profile，由建层/显示按开关转换）。
 // 允许 colorType 6，但瓦片存 RGB、alpha 会被丢弃（与全览路径同口径，
 // 半透明区域会显示为原色而非背景混合，属第一刀已知边界）。
 bool tileEligible(const PngFacts &facts, bool sdrOnly = true);

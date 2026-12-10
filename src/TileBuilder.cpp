@@ -1165,7 +1165,7 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
         // 余下的切块落盘在 commitBuild 之后补 100%，避免进度条提前「满格」。
         const QImage overview = RegionProvider::readOverview(
             path, QSize(2048, 2048), &ovErr, &asyncSink, nullptr, wholePtr,
-            [&progress](int pct) { progress.report(pct * 95 / 100); });
+            [&progress](int pct) { progress.report(pct * 95 / 100); }, useIcc);
         if (overview.isNull()) {
             // 全览为空 = 这一遍没走完。停手原因必须按「写盘失败 → 取消 → 其他」的
             // 顺序判：写盘失败一旦被当成取消，上层会静默不回落、删掉缓存目录，

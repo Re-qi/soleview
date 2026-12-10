@@ -56,10 +56,14 @@ public:
     bool vectorRasterPending() const { return m_vectorRasterPending; }
     // S3a：把下一次 setPixmap/setPixmapPreservingView 装成瓦片项而不是整图位图。
     // 只由 MainWindow 在原生分块 TIFF 打开路径调用；普通图不触碰。
-    void setPendingTiled(const std::shared_ptr<ITileSource> &engine, const QSize &sourceSize);
+    // orientation：EXIF/TIFF 方向 1..4（2/3/4 用项目变换表达，像素不动）。
+    void setPendingTiled(const std::shared_ptr<ITileSource> &engine, const QSize &sourceSize,
+                         int orientation = 1);
+    // 有挂着未消费的 pending 瓦片源（下一次 setPixmap 会装成瓦片项）。
+    bool pendingTiledActive() const { return bool(m_pendingTiled); }
     // 直接安装（内部使用；pending 路径也会走这里）。overview 只做垫底总览。
     void setTiledImage(const QPixmap &overview, const std::shared_ptr<ITileSource> &engine,
-                       const QSize &sourceSize, bool fitAfter = true);
+                       const QSize &sourceSize, bool fitAfter = true, int orientation = 1);
     void setTileRequestsEnabled(bool enabled);
     // 「翻页效果」：从当前 pixmap 过渡到新 pixmap。mode 0 无 / 1 淡入淡出 /
     // 2 Alpha 滑动 / 3 滑动；时长固定 140ms。只在翻页路径调用，滑块跟手预览
@@ -361,9 +365,10 @@ private:
     quint64 m_tiledSourceSeq = 0;
     std::shared_ptr<ITileSource> m_pendingTiled;
     QSize m_pendingTiledSize;
+    int m_pendingTiledOrientation = 1;
     QMetaObject::Connection m_tileConn;
     void installTiled(const QPixmap &overview, const std::shared_ptr<ITileSource> &engine,
-                      const QSize &sourceSize, bool fitAfter);
+                      const QSize &sourceSize, bool fitAfter, int orientation);
     // §12.2：捕获/检测/恢复视口。restoreViewport 只赋回 transform + centerOn，
     // 绝不调用 fitInView；口径不一致或 centerNorm 取不到时保持当前比例与中心。
     ViewportSnapshot captureViewport() const;

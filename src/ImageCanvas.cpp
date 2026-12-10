@@ -134,6 +134,29 @@ struct SamplingLaneSlot
     ~SamplingLaneSlot() { DecodeService::instance().release(DecodeService::Lane::InteractiveFast); }
 };
 
+// 把位图按 EXIF/TIFF 方向 2/3/4 翻转/镜像成「屏幕上应看到的样子」。
+// 方向 1 或越界原样返回（隐式共享，不复制像素）。
+QPixmap orientationAppliedPixmap(const QPixmap &pm, int orientation)
+{
+    if (pm.isNull() || orientation < 2 || orientation > 4) {
+        return pm;
+    }
+    QTransform t;
+    const qreal w = qreal(pm.width());
+    const qreal h = qreal(pm.height());
+    if (orientation == 2) {
+        t.translate(w, 0.0);
+        t.scale(-1.0, 1.0);
+    } else if (orientation == 3) {
+        t.translate(w, h);
+        t.scale(-1.0, -1.0);
+    } else {
+        t.translate(0.0, h);
+        t.scale(1.0, -1.0);
+    }
+    return pm.transformed(t);
+}
+
 } // namespace
 
 // 分离式 Lanczos3 重采样：先水平后垂直，两个方向各 3-lobe 窗口。
@@ -1046,10 +1069,19 @@ void ImageCanvas::updateMinimap()
         return;
     }
     const QSizeF isz = imageDisplaySize();
-    const QRectF visScene = mapToScene(viewport()->rect()).boundingRect();
+    QRectF visScene = mapToScene(viewport()->rect()).boundingRect();
+    // 瓦片方向 2/3/4 在画布上由项目变换镜像；小地图位图与视口指示框必须同步镜像，
+    // 否则框会指在画面上相反的一侧。
+    const int tileOrient = m_tiledItem ? m_tiledItem->orientation() : 1;
+    if (tileOrient == 2 || tileOrient == 3) {
+        visScene.moveLeft(isz.width() - visScene.right());
+    }
+    if (tileOrient == 3 || tileOrient == 4) {
+        visScene.moveTop(isz.height() - visScene.bottom());
+    }
     const MinimapMath::MinimapLayout layout =
         MinimapMath::computeLayout(isz, visScene, m_zoom, QSizeF(viewport()->size()));
-    m_minimap->updateLayout(layout, m_sourcePixmap);
+    m_minimap->updateLayout(layout, orientationAppliedPixmap(m_sourcePixmap, tileOrient));
     if (!layout.visible) {
         m_minimap->hide();
         return;
@@ -1164,7 +1196,10 @@ bool ImageCanvas::syncGpuCanvas()
     const QTransform vt = viewportTransform();
     // 瓦片模式只有「纯平移 + 等比缩放」才能把场景矩形映射成轴对齐的视口矩形；
     // 旋转/剪切（例如底栏旋转）必须回落 QPainter 路径。
+    // 方向 2/3/4 的项目变换（镜像/180°）不在 vt 上体现，GPU 路径按无方向渲染，
+    // 必须直接回落 QPainter，让 QGraphicsView 带着项目变换绘制。
     const bool axisAligned = m_tiledItem && !m_sourcePixmap.isNull()
+                             && m_tiledItem->orientation() == 1
                              && (vt.type() <= QTransform::TxScale)
                              && vt.m11() > 0.0 && vt.m22() > 0.0;
     const bool hasPlane = m_tiledItem ? axisAligned : (m_item && !m_item->pixmap().isNull());
@@ -1612,9 +1647,11 @@ void ImageCanvas::setPixmap(const QPixmap &pixmap, bool fitAfter, bool fitAllowU
     if (m_pendingTiled) {
         const std::shared_ptr<ITileSource> engine = m_pendingTiled;
         const QSize sourceSize = m_pendingTiledSize;
+        const int orientation = m_pendingTiledOrientation;
         m_pendingTiled.reset();
         m_pendingTiledSize = QSize();
-        installTiled(pixmap, engine, sourceSize, fitAfter);
+        m_pendingTiledOrientation = 1;
+        installTiled(pixmap, engine, sourceSize, fitAfter, orientation);
         return;
     }
     if (m_tileConn) {
@@ -1653,10 +1690,11 @@ void ImageCanvas::setPixmap(const QPixmap &pixmap, bool fitAfter, bool fitAllowU
 }
 
 void ImageCanvas::setPendingTiled(const std::shared_ptr<ITileSource> &engine,
-                                  const QSize &sourceSize)
+                                  const QSize &sourceSize, int orientation)
 {
     m_pendingTiled = engine;
     m_pendingTiledSize = sourceSize;
+    m_pendingTiledOrientation = (orientation >= 2 && orientation <= 4) ? orientation : 1;
 }
 
 void ImageCanvas::setTileRequestsEnabled(bool enabled)
@@ -1671,16 +1709,16 @@ void ImageCanvas::setTileRequestsEnabled(bool enabled)
 
 void ImageCanvas::setTiledImage(const QPixmap &overview,
                                 const std::shared_ptr<ITileSource> &engine,
-                                const QSize &sourceSize, bool fitAfter)
+                                const QSize &sourceSize, bool fitAfter, int orientation)
 {
-    installTiled(overview, engine, sourceSize, fitAfter);
+    installTiled(overview, engine, sourceSize, fitAfter, orientation);
 }
 
 // S3a 瓦片安装：场景坐标 = 原图像素，与普通 pixmap 路径共用 fit/100%/平移。
 // m_sourcePixmap 只保存总览（最小图，约 1–2 MP），不参与 SampleTask 重采样。
 void ImageCanvas::installTiled(const QPixmap &overview,
                                const std::shared_ptr<ITileSource> &engine,
-                               const QSize &sourceSize, bool fitAfter)
+                               const QSize &sourceSize, bool fitAfter, int orientation)
 {
     ++m_tiledSourceSeq;   // 换源即换 GPU 瓦片缓存 token（跨 0 正常回绕）
     stopZoomAnimation();
@@ -1699,6 +1737,8 @@ void ImageCanvas::installTiled(const QPixmap &overview,
     auto *item = new TiledImageItem(engine, sourceSize, PerfProbe::currentSeq());
     scene()->addItem(item);
     item->setOverview(overview.toImage());
+    // 方向 2/3/4：像素不动，项目变换负责镜像/180°；总览垫底与瓦片同一变换。
+    item->setOrientation(orientation);
     m_item = item;
     m_tiledItem = item;
     m_sourcePixmap = overview;
@@ -1764,9 +1804,11 @@ void ImageCanvas::setPixmapPreservingView(const QPixmap &pixmap, const QPointF &
     if (m_pendingTiled) {
         const std::shared_ptr<ITileSource> engine = m_pendingTiled;
         const QSize sourceSize = m_pendingTiledSize;
+        const int orientation = m_pendingTiledOrientation;
         m_pendingTiled.reset();
         m_pendingTiledSize = QSize();
-        installTiled(pixmap, engine, sourceSize, /*fitAfter=*/false);
+        m_pendingTiledOrientation = 1;
+        installTiled(pixmap, engine, sourceSize, /*fitAfter=*/false, orientation);
     } else {
         if (m_tileConn) {
             QObject::disconnect(m_tileConn);
@@ -2021,6 +2063,7 @@ void ImageCanvas::clear()
     m_tiledItem = nullptr;
     m_pendingTiled.reset();
     m_pendingTiledSize = QSize();
+    m_pendingTiledOrientation = 1;
     m_rubber = nullptr;
     if (m_logo) {
         m_logo->show();

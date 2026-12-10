@@ -172,9 +172,9 @@ inline bool stripTileEligible(const PyramidInfo &info, bool useIcc)
     if (info.sampleFormat != 1) {       // SAMPLEFORMAT_UINT
         return false;
     }
-    if (info.orientation != 1) {        // ORIENTATION_TOPLEFT；2..8 需回落整图
-        // libtiff 的 TIFFReadScanline 不转向，而普通解码走 QImageReader 自动旋转；
-        // 两边方向不一致会拼出错误画面，故任何旋转/镜像一律交回整图路径。
+    if (info.orientation < 1 || info.orientation > 4) {
+        // ORIENTATION_TOPLEFT；2/3/4 是纯镜像/180°，显示层用项目变换表达，像素照旧
+        // 原样流式；5..8 含 90° 转置（读扫描线无法产生转置），仍交回整图路径。
         return false;
     }
     // 压缩白名单：NONE(1) / LZW(5) / ADOBE_DEFLATE(8) / PACKBITS(32773) / DEFLATE(32946)

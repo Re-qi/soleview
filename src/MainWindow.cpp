@@ -5378,6 +5378,7 @@ void MainWindow::startPyramidProbe(const QString &path, const QSize &previewSize
                 sinfo.width = pInfo.width;
                 sinfo.height = pInfo.height;
                 sinfo.requiredChannels = pInfo.samplesPerPixel == 4 ? 4 : 3;
+                sinfo.orientation = int(pInfo.orientation);
                 openTiledStore(path, previewSize, preempt, deferFull, sinfo, useIcc,
                                token);
                 return;
@@ -5415,6 +5416,9 @@ void MainWindow::startPyramidLoad(const QString &path,
     m_pyramid = engine;
     m_pyramidPath = path;
     const QSize sourceSize = engine->info().size();
+    // 分块 TIFF 金字塔只接管 ORIENTATION_TOPLEFT（isEligibleInfo 已拒绝其余），
+    // 这里显式归位，防止上一张图的瓦片方向残留到这张。
+    m_tileOrientation = 1;
     const int seq = PerfProbe::currentSeq();
     PerfProbe::mark(seq, "pyramid-open",
                     QStringLiteral("%1x%2 levels=%3").arg(sourceSize.width())
@@ -5575,10 +5579,33 @@ void MainWindow::discardResidualWholeImage(const QString &path)
         reserve);
 }
 
+// 瓦片冷开期间那些「还没装成瓦片项、按普通位图上屏」的帧（JPEG/BMP 早帧、
+// 建层末尾 2048 总览）：按 EXIF/TIFF 方向 2/3/4 翻好再上屏。瓦片项本身用
+// 项目变换表达方向、像素不动；普通 QPixmap 没有这层变换，只能翻位图副本。
+static QImage orientationAdjustedFrame(const QImage &image, int orientation)
+{
+    if (image.isNull() || orientation < 2 || orientation > 4) {
+        return image;
+    }
+    QTransform t;
+    const qreal w = qreal(image.width());
+    const qreal h = qreal(image.height());
+    if (orientation == 2) {
+        t.translate(w, 0.0);
+        t.scale(-1.0, 1.0);
+    } else if (orientation == 3) {
+        t.translate(w, h);
+        t.scale(-1.0, -1.0);
+    } else {
+        t.translate(0.0, h);
+        t.scale(1.0, -1.0);
+    }
+    return image.transformed(t);
+}
+
 // #96：把「性能预算档位 + 当前可用物理内存」折成整图直出的字节预算。
 // 返回 0 = 本次不直出，一律走单遍流式（不会报错拒开）。
-static qint64 wholeImageBudgetFor(const QSize &src)
-{
+static qint64 wholeImageBudgetFor(const QSize &src){
     const int stored = Config::instance().perfBudgetTier();
     const PerfBudget::Tier tier = stored < 0
         ? PerfBudget::autoTierFor(DecodeService::instance().ledger().totalPhysBytes())
@@ -5628,6 +5655,9 @@ void MainWindow::openTiledStore(const QString &path, const QSize &previewSize,
     // 都不是全分辨率；登记为像素动作待完成态。
     m_tilePreviewPath = path;
     m_previewSourceSize = info.size();
+    // EXIF/TIFF 方向 2/3/4：像素照旧原样建瓦片，显示层用项目变换镜像/180°。
+    m_tileOrientation = (info.orientation >= 2 && info.orientation <= 4)
+                            ? info.orientation : 1;
     m_provisionalTilePath.clear();
     m_provisionalTile.reset();
     m_loadFailed = false;
@@ -6063,7 +6093,7 @@ bool MainWindow::installProvisionalTile(const QString &path, const TileStore::Ke
         m_loadWaitTimer->stop();
     }
     hideLoadStatus();
-    m_canvas->setPendingTiled(src, info.size());
+    m_canvas->setPendingTiled(src, info.size(), m_tileOrientation);
     showImage(preview, path, /*preview=*/true);
     // 预览分支不写视口基线；commit 时要靠它判断「用户在 provisional 期手动调过视口」。
     m_canvas->noteFitBaseline();
@@ -6099,7 +6129,7 @@ void MainWindow::installPngTile(const QString &path, const TileStore::Key &key,
                 m_tileOnDemandL0 = manifest.minDiskLevel > 0;
                 // provisional 期用户手动缩放/平移过：装源时按快照还原，绝不先 fit 再跳。
                 const bool adjusted = m_canvas->armViewportRestoreIfAdjusted();
-                m_canvas->setPendingTiled(prov, manifest.source);
+                m_canvas->setPendingTiled(prov, manifest.source, m_tileOrientation);
                 // 非预览分支：m_displayedPyramid 为真 → clearTilePreviewState()，
                 // 像素动作正是在这个 commit 点放开（早帧「仅显示」语义到此结束）。
                 showImage(builtOverview, path, /*preview=*/false, /*fitAfter=*/!adjusted);
@@ -6203,7 +6233,7 @@ void MainWindow::installPngTile(const QString &path, const TileStore::Key &key,
             gate->timer->deleteLater();
             gate->timer = nullptr;
         }
-        m_canvas->setPendingTiled(src, sourceSize);
+        m_canvas->setPendingTiled(src, sourceSize, m_tileOrientation);
         showImage(overview, path, /*preview=*/false, /*fitAfter=*/!adjusted);
         // 瓦片源已装好，画布上换成 overview + 瓦片：整图直出那份 1:1 位图此刻被
         // 替换掉，额度才能还。早还（build 返回时）会留下无账窗口，晚还会多占一份。
@@ -7270,6 +7300,13 @@ bool MainWindow::guardPreviewPixels(const QString &action)
 void MainWindow::showImage(const QImage &image, const QString &path, bool preview,
                            bool fitAfter)
 {
+    // 瓦片冷开的方向帧：装成瓦片项之前的早帧/2048 总览走普通位图上屏，这里按
+    // EXIF/TIFF 方向 2/3/4 翻副本；已挂 pending 瓦片源的帧由项目变换处理，绝不双翻。
+    QImage frame = image;
+    if (!path.isEmpty() && path == m_tilePreviewPath && m_tileOrientation != 1
+        && m_canvas && !m_canvas->pendingTiledActive()) {
+        frame = orientationAdjustedFrame(image, m_tileOrientation);
+    }
     // Issue #56：SVG 的「100%」= intrinsic size，不是按视口栅格化后的位图尺寸。
     // intrinsic size 由 SvgLoader 随 QImage 元数据带出来（缓存命中也不丢）。
     // 必须在任何 setPixmap/fit 之前下发，非 SVG 传空恢复位图原有语义。
@@ -7308,7 +7345,7 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
         // fitAllowUpscale=true：快帧只是全图的临时替身，按视口铺满上屏。否则
         // RAW 内嵌缩略图等比视口小时会被「拉伸小图像」的 100% 上限钳住，先显示
         // 小一圈、全图到达再弹大（全屏/大窗口下必现）。
-        m_canvas->setPixmap(QPixmap::fromImage(image), /*fitAfter=*/true,
+        m_canvas->setPixmap(QPixmap::fromImage(frame), /*fitAfter=*/true,
                             /*fitAllowUpscale=*/true);
         setWindowTitle(ArchiveStore::displayName(path) + QStringLiteral(" - SoleView"));
         m_topBar->setTitle(ArchiveStore::displayName(path));
@@ -7331,7 +7368,7 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
             m_cache->requestFull(upgradePath, m_lastPreviewSize, false, false);
         });
         m_zoomSaveGuard = false;
-        m_lastShownPixelSize = image.size();   // #73：快帧也记尺寸
+        m_lastShownPixelSize = frame.size();   // #73：快帧也记尺寸
         return;
     }
     // HDR 色调映射通用口：loader 内部的高位深在解码层就映射完（到这里已是
@@ -7353,7 +7390,7 @@ void MainWindow::showImage(const QImage &image, const QString &path, bool previe
     }
     // P0-a：image 已是后台解码链路产出的显示就绪帧（ICC→sRGB / HDR tone map 已在
     // worker 线程完成，顺序与旧路径一致）；主线程这里只剩双页合成与上屏，不再整图转换。
-    QImage base = image;
+    QImage base = frame;
     // S3a：瓦片页首版按单页显示，不把第二页拼进总览坐标（否则瓦片会按错位覆盖）。
     if (!pyramidActive() && isSpreadMode() && path == m_currentPath) {
         const QString secondPath = spreadSecondPath();

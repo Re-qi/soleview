@@ -48,7 +48,7 @@ QSize clampTarget(const QSize &src, const QSize &maxSize)
 QImage readPngOverview(const QString &path, const QSize &maxSize,
                        QString *errOut, RegionProvider::TileSink *sink,
                        bool *hasAlphaOut, QImage *wholeOut,
-                       std::function<void(int)> onProgress = {})
+                       std::function<void(int)> onProgress = {}, bool useIcc = false)
 {
     if (hasAlphaOut) {
         *hasAlphaOut = false;
@@ -90,6 +90,41 @@ QImage readPngOverview(const QString &path, const QSize &maxSize,
     }
 
     std::vector<uchar> row(size_t(width) * size_t(channels));
+    // #93-b：iCCP 透传。useIcc 时每行先转 sRGB 再交给带/全览/整图，保证瓦片、
+    // overview.png 与首帧三条出口像素口径一致；否则像素原样，只标注源色彩空间，
+    // 由显示层（DisplayFrame）按 ICC 开关转换。
+    const QColorSpace srcCs = pump.colorSpace();
+    const QImage::Format rowFormat = channels == 4 ? QImage::Format_RGBA8888
+                                                   : QImage::Format_RGB888;
+    const bool convertRows = useIcc && srcCs.isValid() && srcCs != QColorSpace::SRgb;
+    QImage rowScratch;
+    if (convertRows) {
+        rowScratch = QImage(width, 1, rowFormat);
+        if (rowScratch.isNull()) {
+            if (errOut) *errOut = QStringLiteral("icc scratch alloc failed");
+            return QImage();
+        }
+        rowScratch.setColorSpace(srcCs);
+    }
+    auto convertRow = [&](uchar *pix) -> bool {
+        if (!convertRows) {
+            return true;
+        }
+        std::memcpy(rowScratch.bits(), pix, size_t(width) * size_t(channels));
+        QImage conv = rowScratch;   // 隐式共享；转换时就地分离，不动 scratch
+        conv.convertToColorSpace(QColorSpace::SRgb);
+        if (conv.isNull()) {
+            return false;
+        }
+        if (conv.format() != rowFormat) {
+            conv = conv.convertToFormat(rowFormat);
+        }
+        if (conv.isNull()) {
+            return false;
+        }
+        std::memcpy(pix, conv.constScanLine(0), size_t(width) * size_t(channels));
+        return true;
+    };
     // #25 K2b：流式建层用的行带（仅 sink 非空时分配），每像素 channels 字节。
     std::vector<uchar> band;
     int bandRows = 0;
@@ -122,6 +157,10 @@ QImage readPngOverview(const QString &path, const QSize &maxSize,
             if (errOut) {
                 *errOut = rowErr.isEmpty() ? QStringLiteral("read short") : rowErr;
             }
+            return QImage();
+        }
+        if (!convertRow(row.data())) {
+            if (errOut) *errOut = QStringLiteral("icc-convert-failed");
             return QImage();
         }
         // #96 冷开进度：每 64 源行回报一次 0..100（按已解行数，单调不减）。
@@ -186,12 +225,22 @@ QImage readPngOverview(const QString &path, const QSize &maxSize,
     // 2046×578，用户会以为文件被改小了。
     out.setText(QStringLiteral("soleview/sourceWidth"), QString::number(width));
     out.setText(QStringLiteral("soleview/sourceHeight"), QString::number(height));
+    if (convertRows) {
+        out.setColorSpace(QColorSpace::SRgb);
+    } else if (srcCs.isValid() && srcCs != QColorSpace::SRgb) {
+        out.setColorSpace(srcCs);
+    }
     if (hasAlphaOut) *hasAlphaOut = pump.alphaSeen();
     if (wholeOut && !whole.isNull()) {
         // 只有整遍解完才交整图：中途失败/取消时 wholeOut 保持空图，调用方不得拿到半张。
         // 整图分配失败时 wholeOut 同样是空图（前面已清），单遍流式照旧交全览。
         whole.setText(QStringLiteral("soleview/sourceWidth"), QString::number(width));
         whole.setText(QStringLiteral("soleview/sourceHeight"), QString::number(height));
+        if (convertRows) {
+            whole.setColorSpace(QColorSpace::SRgb);
+        } else if (srcCs.isValid() && srcCs != QColorSpace::SRgb) {
+            whole.setColorSpace(srcCs);
+        }
         *wholeOut = whole;
     }
     return out;
@@ -359,7 +408,7 @@ bool wantsOverview(const QSize &src, const QSize &viewport)
 
 QImage readOverview(const QString &path, const QSize &maxSize,
                     QString *errOut, TileSink *sink, bool *hasAlphaOut, QImage *wholeOut,
-                    std::function<void(int)> onProgress)
+                    std::function<void(int)> onProgress, bool useIcc)
 {
     if (errOut) {
         errOut->clear();
@@ -376,12 +425,13 @@ QImage readOverview(const QString &path, const QSize &maxSize,
         return QImage();
     }
     return readPngOverview(path, maxSize, errOut, sink, hasAlphaOut, wholeOut,
-                           std::move(onProgress));
+                           std::move(onProgress), useIcc);
 #else
     Q_UNUSED(path);
     Q_UNUSED(maxSize);
     Q_UNUSED(sink);
     Q_UNUSED(wholeOut);
+    Q_UNUSED(useIcc);
     if (errOut) *errOut = QStringLiteral("libpng not compiled in");
     return QImage();
 #endif

@@ -46,6 +46,12 @@ public:
     ITileSource *engine() const { return m_engine.get(); }
     const QImage &overview() const { return m_overview; }
 
+    // EXIF/TIFF 方向 2/3/4（水平镜像 / 180° / 垂直镜像）：只用项目变换表达，
+    // 像素与场景矩形都不动——fit/缩放/滚动条/状态尺寸全部沿用原口径。
+    // 1 = 原样。调用方保证传入 1..4。
+    void setOrientation(int orientation);
+    int orientation() const { return m_orientation; }
+
     // 收集视口内可见瓦片（单真源）：
     //   exposedScene —— 暴露区域（场景=原图像素坐标）
     //   viewScale    —— 场景→视口倍率（QTransform::m11）
@@ -60,6 +66,7 @@ private:
     QSize m_sourceSize;
     QImage m_overview;
     int m_perfSeq = 0;
+    int m_orientation = 1;
     int m_markedLevel = -1;
     bool m_markedFirstTile = false;
     bool m_markedComplete = false;

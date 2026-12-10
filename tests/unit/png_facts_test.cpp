@@ -5,6 +5,7 @@
 
 #include "RegionProvider.h"
 
+#include <QColorSpace>
 #include <QGuiApplication>
 #include <QImage>
 #include <QTemporaryDir>
@@ -132,6 +133,41 @@ int main(int argc, char **argv)
         CHECK(!RegionProvider::tileEligible(f));
         f.hasTrns = false;
         CHECK(RegionProvider::tileEligible(f));
+    }
+
+    // 5. 真 iCCP PNG（#93-b）：头部识别 hasIcc；useIcc=true 才进瓦片；
+    //    readOverview(useIcc=true) 行级转 sRGB，useIcc=false 像素原样只标注空间。
+    {
+        QImage img(120, 80, QImage::Format_RGB888);
+        img.fill(QColor(200, 30, 40));
+        const QColorSpace cs(QColorSpace::AdobeRgb);
+        img.setColorSpace(cs);
+        const QString p = tmp.path() + QStringLiteral("/icc.png");
+        CHECK(img.save(p));
+
+        const auto f = RegionProvider::probeFacts(p);
+        CHECK(f.valid);
+        CHECK(f.hasIcc);
+        CHECK(!RegionProvider::tileEligible(f, true));
+        CHECK(RegionProvider::tileEligible(f, false));
+
+        QImage expected = img;
+        expected.convertToColorSpace(QColorSpace::SRgb);
+        const QColor want = expected.pixelColor(60, 40);
+        CHECK(want != QColor(200, 30, 40));   // AdobeRGB→sRGB 必须真的变色
+
+        const QImage ov = RegionProvider::readOverview(p, QSize(120, 80), nullptr, nullptr,
+                                                       nullptr, nullptr, {}, true);
+        CHECK(!ov.isNull());
+        const QColor got = ov.pixelColor(60, 40);
+        CHECK(qAbs(got.red() - want.red()) <= 2);
+        CHECK(qAbs(got.green() - want.green()) <= 2);
+        CHECK(qAbs(got.blue() - want.blue()) <= 2);
+
+        const QImage raw = RegionProvider::readOverview(p, QSize(120, 80));
+        CHECK(!raw.isNull());
+        CHECK(raw.pixelColor(60, 40) == QColor(200, 30, 40));
+        CHECK(raw.colorSpace().isValid());   // 交给显示层按开关转换
     }
 
     if (g_failures == 0) {

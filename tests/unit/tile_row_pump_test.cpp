@@ -215,7 +215,8 @@ bool writeAll(const QString &path, const QByteArray &data)
 }
 
 // 在 SOI 之后插入一个 APP1/EXIF 段（Orientation=6，顺时针 90°）。
-QString makeOrientedJpeg(const QString &dir, const QString &name, const QByteArray &baseline)
+QString makeOrientedJpeg(const QString &dir, const QString &name, const QByteArray &baseline,
+                         int orientation = 6)
 {
     QByteArray tiff;
     tiff.append('I');
@@ -226,7 +227,7 @@ QString makeOrientedJpeg(const QString &dir, const QString &name, const QByteArr
     put16(tiff, 0x0112);         // Orientation
     put16(tiff, 3);              // SHORT
     put32(tiff, 1);
-    put16(tiff, 6);              // 6 = rotate 90 CW
+    put16(tiff, quint16(orientation));
     put16(tiff, 0);
     put32(tiff, 0);              // next IFD
 
@@ -484,19 +485,53 @@ int main(int argc, char **argv)
         }
     }
 
-    // ---------- 4. EXIF Orientation=6 JPEG：probe 拒绝 ----------
+    // ---------- 4. EXIF Orientation：2/3/4 走瓦片（显示层镜像），5..8 回落 ----------
     {
         const QImage img = makePattern(640, 480);
         const QString base = makeJpeg(tmp.path(), QStringLiteral("plain.jpg"), img, false);
         CHECK(!base.isEmpty());
         if (!base.isEmpty()) {
-            const QString path = makeOrientedJpeg(tmp.path(), QStringLiteral("oriented.jpg"),
-                                                  readAll(base));
-            CHECK(!path.isEmpty());
-            const TileRowPump::JpegFacts facts = TileRowPump::probeJpeg(path);
-            CHECK(facts.valid);
-            CHECK(facts.orientation == 6);
-            CHECK(!TileRowPump::jpegTileEligible(facts, true));
+            const QByteArray bytes = readAll(base);
+            QImageReader reader(base);
+            const QImage decoded = reader.read();
+            CHECK(!decoded.isNull());
+            const int forTiles[] = {2, 3, 4};
+            for (int orient : forTiles) {
+                const QString name = QStringLiteral("orient%1.jpg").arg(orient);
+                const QString path = makeOrientedJpeg(tmp.path(), name, bytes, orient);
+                CHECK(!path.isEmpty());
+                if (path.isEmpty()) {
+                    continue;
+                }
+                const TileRowPump::JpegFacts facts = TileRowPump::probeJpeg(path);
+                CHECK(facts.valid);
+                CHECK(facts.orientation == orient);
+                CHECK(TileRowPump::jpegTileEligible(facts, true));
+                const TileRowPump::SourceInfo info = TileRowPump::probe(path, true);
+                CHECK(info.eligible);
+                CHECK(info.orientation == orient);
+                // 像素原样流式建层（方向只在显示层）：L0 必须与未旋转源逐像素一致。
+                QString err;
+                CHECK(TileBuilder::build(path, nullptr, &err));
+                CHECK(err.isEmpty());
+                TileStore::Manifest m;
+                CHECK(TileStore::load(keyFor(path), &m));
+                CHECK(m.complete);
+                CHECK(maxTileDiff(m, decoded) <= 3);
+            }
+            // 5..8（含 90° 转置）无法流式：probe 拒绝。
+            const QString rot = makeOrientedJpeg(tmp.path(), QStringLiteral("orient6.jpg"),
+                                                 bytes, 6);
+            CHECK(!rot.isEmpty());
+            if (!rot.isEmpty()) {
+                const TileRowPump::JpegFacts facts = TileRowPump::probeJpeg(rot);
+                CHECK(facts.valid);
+                CHECK(facts.orientation == 6);
+                CHECK(!TileRowPump::jpegTileEligible(facts, true));
+                const TileRowPump::SourceInfo info = TileRowPump::probe(rot, true);
+                CHECK(!info.eligible);
+                CHECK(info.reason == QLatin1String("jpeg-orientation"));
+            }
         }
     }
 

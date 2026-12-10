@@ -11,6 +11,7 @@
 #include <QPainter>
 #include <QScopeGuard>
 #include <QThread>
+#include <QtConcurrent>
 #include <QtGlobal>
 
 #include <algorithm>
@@ -376,8 +377,9 @@ QImage PyramidEngine::readTile(int level, int tx, int ty) const
     if (!m_tif || level < 0 || level >= m_info.levels.size()) {
         return {};
     }
-    // 主句柄路径：buildOverview / cachedTile 同步读 / 单测都用这一条。
-    // 多核并发读块走 readTileWith + 池化句柄，不与这里抢同一把锁。
+    // main handle path: fallback when no pooled handle is available (buildOverview
+    // batch reads, cachedTile synchronous reads, unit tests). Concurrent tile reads
+    // go through readTileWith + pooled handles and never contend on this lock.
     QMutexLocker lock(&m_ioMutex);
     return readTileWith(m_tif, &m_currentDir, level, tx, ty);
 }
@@ -479,6 +481,56 @@ QImage PyramidEngine::buildOverview(int maxDim, int seq) const
                         .toUtf8().constData());
 
     QImage overview;
+    // 同一层的一组瓦片并行读：每个 worker 借一把池化只读句柄（互不共享 TIFF*），
+    // 结果按下标回填；借不满两把就退回主句柄串行（仍正确，只是慢）。
+    // buildOverview 是 const：句柄池只是读缓存状态，逻辑上不改变引擎内容。
+    auto readTiles = [this](int level, const QVector<QPoint> &cells) {
+        QVector<QImage> tiles(cells.size());
+        if (cells.isEmpty()) {
+            return tiles;
+        }
+        auto *self = const_cast<PyramidEngine *>(this);
+        const int want = qMin(qBound(2, QThread::idealThreadCount() - 1, 6),
+                              int(cells.size()));
+        QVector<ReadHandle> handles;
+        handles.reserve(want);
+        for (int i = 0; i < want; ++i) {
+            ReadHandle h;
+            if (!self->acquireReadHandle(&h)) {
+                break;
+            }
+            handles.append(h);
+        }
+        const auto returnAll = qScopeGuard([self, &handles]() {
+            for (const ReadHandle &h : handles) {
+                self->releaseReadHandle(h);
+            }
+        });
+        if (handles.size() >= 2) {
+            // 每把句柄负责一段连续区间；区间互不重叠，tiles 元素互不共享。
+            QVector<int> ids(handles.size());
+            for (int i = 0; i < ids.size(); ++i) {
+                ids[i] = i;
+            }
+            const int n = int(cells.size());
+            const int parts = int(handles.size());
+            QtConcurrent::blockingMap(ids, [&](int &k) {
+                const int begin = n * k / parts;
+                const int end = n * (k + 1) / parts;
+                ReadHandle &h = handles[k];
+                for (int i = begin; i < end; ++i) {
+                    tiles[i] = self->readTileWith(h.tif, &h.dir, level,
+                                                  cells.at(i).x(), cells.at(i).y());
+                }
+            });
+        } else {
+            for (int i = 0; i < cells.size(); ++i) {
+                tiles[i] = self->readTile(level, cells.at(i).x(), cells.at(i).y());
+            }
+        }
+        return tiles;
+    };
+
     // 无缩略层（或缩略层仍大于目标尺寸）时，按网格抽样 L0 瓦片拼一张粗总览：
     // 只读 ~10×10 块，不展开整图。总览会略呈马赛克，这是「无缩略层」样本
     // 的已知边界（细节靠放大后的 L0 瓦片补齐）。
@@ -498,25 +550,32 @@ QImage PyramidEngine::buildOverview(int maxDim, int seq) const
             return QImage();
         }
         composed.fill(Qt::black);
+        QVector<QPoint> cells;
+        cells.reserve(gridX * gridY);
+        for (int gy = 0; gy < gridY; ++gy) {
+            for (int gx = 0; gx < gridX; ++gx) {
+                cells.append(QPoint(qMin(tilesX - 1, (gx * tilesX) / gridX),
+                                    qMin(tilesY - 1, (gy * tilesY) / gridY)));
+            }
+        }
+        const QVector<QImage> tiles = readTiles(0, cells);
         QPainter painter(&composed);
         int ok = 0;
         int fail = 0;
-        for (int gy = 0; gy < gridY; ++gy) {
-            for (int gx = 0; gx < gridX; ++gx) {
-                const int tx = qMin(tilesX - 1, (gx * tilesX) / gridX);
-                const int ty = qMin(tilesY - 1, (gy * tilesY) / gridY);
-                const QImage tile = readTile(0, tx, ty);
-                if (tile.isNull()) {
-                    ++fail;
-                    continue;
-                }
-                ++ok;
-                const QRectF target(gx * double(outW) / gridX,
-                                    gy * double(outH) / gridY,
-                                    double(outW) / gridX + 0.5,
-                                    double(outH) / gridY + 0.5);
-                painter.drawImage(target, tile, tile.rect());
+        for (int i = 0; i < cells.size(); ++i) {
+            const QImage &tile = tiles.at(i);
+            if (tile.isNull()) {
+                ++fail;
+                continue;
             }
+            ++ok;
+            const int gx = i % gridX;
+            const int gy = i / gridX;
+            const QRectF target(gx * double(outW) / gridX,
+                                gy * double(outH) / gridY,
+                                double(outW) / gridX + 0.5,
+                                double(outH) / gridY + 0.5);
+            painter.drawImage(target, tile, tile.rect());
         }
         painter.end();
         // 过半抽样块解不出来 = 该 TIFF 的编码/光度学不受支持，不能假装能开。
@@ -542,21 +601,27 @@ QImage PyramidEngine::buildOverview(int maxDim, int seq) const
             return {};
         }
         composed.fill(Qt::black);
-        QPainter painter(&composed);
         const int tilesX = (lv.width + lv.tileW - 1) / lv.tileW;
         const int tilesY = (lv.height + lv.tileH - 1) / lv.tileH;
-        int ok = 0;
-        int fail = 0;
+        QVector<QPoint> cells;
+        cells.reserve(tilesX * tilesY);
         for (int ty = 0; ty < tilesY; ++ty) {
             for (int tx = 0; tx < tilesX; ++tx) {
-                const QImage tile = readTile(best, tx, ty);
-                if (tile.isNull()) {
-                    ++fail;
-                    continue;
-                }
-                ++ok;
-                painter.drawImage(tx * lv.tileW, ty * lv.tileH, tile);
+                cells.append(QPoint(tx, ty));
             }
+        }
+        const QVector<QImage> tiles = readTiles(best, cells);
+        QPainter painter(&composed);
+        int ok = 0;
+        int fail = 0;
+        for (int i = 0; i < cells.size(); ++i) {
+            const QImage &tile = tiles.at(i);
+            if (tile.isNull()) {
+                ++fail;
+                continue;
+            }
+            ++ok;
+            painter.drawImage(cells.at(i).x() * lv.tileW, cells.at(i).y() * lv.tileH, tile);
         }
         painter.end();
         if (ok == 0 || fail > ok) {
