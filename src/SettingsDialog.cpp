@@ -1433,7 +1433,8 @@ protected:
 // 那条限制不成立，手绘分支随之删除，只保留语义映射，避免两套真源。
 // 颜色仍由调用方给（底板上的白色 / 禁用态半透明），与文字间距保持 9px。
 // ---------------------------------------------------------------------------
-enum class NavGlyph { Gear, Eye, Image, Doc, Link, Keyboard, Mouse, Bookmark, ContextMenu, Menu, More, Globe, Info };
+enum class NavGlyph { Gear, Eye, Image, Dock, Picture, Doc, Cache, Link, Keyboard, Mouse,
+                     Bookmark, ContextMenu, Menu, More, Globe, Info };
 
 // 语义 → AppIcon id。顺序沿用历史枚举，避免调用点大改。
 const char *navGlyphId(NavGlyph glyph)
@@ -1441,8 +1442,11 @@ const char *navGlyphId(NavGlyph glyph)
     switch (glyph) {
     case NavGlyph::Gear:        return "settings";        // 一般
     case NavGlyph::Eye:         return "apps";            // 浏览
-    case NavGlyph::Image:       return "color";           // 外观：配色/主题
-    case NavGlyph::Doc:         return "image-edit";      // 图像处理
+    case NavGlyph::Image:       return "color";           // 主题与材质：配色/主题
+    case NavGlyph::Dock:        return "list";            // 底栏与工具栏：底岛/工具条
+    case NavGlyph::Picture:     return "eye";             // 画面信息：画面上的浮层与提示
+    case NavGlyph::Doc:         return "image-edit";      // 渲染与画质
+    case NavGlyph::Cache:       return "stack";           // 缓存与载入：缓存层
     case NavGlyph::Link:        return "link";            // 格式关联
     case NavGlyph::Keyboard:    return "keyboard";        // 键盘
     case NavGlyph::Mouse:       return "cursor";          // 鼠标
@@ -1734,14 +1738,17 @@ private:
     bool m_wasEditing = false;
 };
 
-// 10 个页签的图标（顺序必须与 addPage 调用顺序一致；漏项会让其后全部错一格）
-// 通用 / 浏览 / 外观与显示 / 图像处理 / 键盘 / 鼠标与滚轮 / 查看器右键菜单 /
-// Windows 集成 / 扩展 / 关于。
+// 13 个页签的图标（顺序必须与 addPage 调用顺序一致；漏项会让其后全部错一格）
+// 通用 / 浏览 / 主题与材质 / 底栏与工具栏 / 画面信息 / 渲染与画质 / 缓存与载入 /
+// 键盘 / 鼠标与滚轮 / 查看器右键菜单 / Windows 集成 / 扩展 / 关于。
 NavGlyph navGlyphFor(int index)
 {
-    static const NavGlyph glyphs[] = { NavGlyph::Gear, NavGlyph::Eye, NavGlyph::Image,
-                                       NavGlyph::Doc, NavGlyph::Keyboard, NavGlyph::Mouse,
-                                       NavGlyph::ContextMenu, NavGlyph::Link, NavGlyph::More,
+    static const NavGlyph glyphs[] = { NavGlyph::Gear,        NavGlyph::Eye,
+                                       NavGlyph::Image,       NavGlyph::Dock,
+                                       NavGlyph::Picture,     NavGlyph::Doc,
+                                       NavGlyph::Cache,       NavGlyph::Keyboard,
+                                       NavGlyph::Mouse,       NavGlyph::ContextMenu,
+                                       NavGlyph::Link,        NavGlyph::More,
                                        NavGlyph::Info };
     return (index >= 0 && index < int(sizeof(glyphs) / sizeof(glyphs[0])))
                ? glyphs[index]
@@ -2414,18 +2421,24 @@ SettingsDialog::SettingsDialog(QWidget *parent)
     root->addWidget(body, 1);
 
     // —— 页面（每页一个 QScrollArea，内容 widget 存 m_pages）——
-    // 九页重组（2026-11-21）：通用 / 浏览 / 外观与显示 / 图像处理 / 键盘 /
-    // 鼠标与滚轮 / 查看器右键菜单 / Windows 集成 / 扩展。
+    // 十三页（2026-12-10 左侧分类拆分）：通用 / 浏览 / 主题与材质 / 底栏与工具栏 /
+    // 画面信息 / 渲染与画质 / 缓存与载入 / 键盘 / 鼠标与滚轮 / 查看器右键菜单 /
+    // Windows 集成 / 扩展 / 关于。配置键一律不变，只改页归属。
     // 首屏只建「通用」页：其余页登记构建器，首次进入（或首次搜索）时才构建。
-    // 2026-11-16 实测：旧 12 页同步构建占开窗 169ms 中约 160ms，延后后首屏回到个位数毫秒；
-    // 九页重组（2026-11-21）沿用同一策略，只建第 0 页。
     buildGeneralPage(addPage(tr("通用"), QString()));
     m_pageBuilt[0] = true;
     addLazyPage(tr("浏览"), QString(), &SettingsDialog::buildViewPage);
-    addLazyPage(tr("外观与显示"), QString(), &SettingsDialog::buildAppearancePage);
-    addLazyPage(tr("图像处理"), QString(), &SettingsDialog::buildImageProcPage);
+    // 原「外观与显示」拆三页：主题与材质 / 底栏与工具栏 / 画面信息。
+    m_themePageIndex = m_pages.size();
+    addLazyPage(tr("主题与材质"), QString(), &SettingsDialog::buildThemeMaterialPage);
+    addLazyPage(tr("底栏与工具栏"), QString(), &SettingsDialog::buildDockToolbarPage);
+    addLazyPage(tr("画面信息"), QString(), &SettingsDialog::buildPictureInfoPage);
+    // 原「图像处理」拆两页：渲染与画质 / 缓存与载入。
+    addLazyPage(tr("渲染与画质"), QString(), &SettingsDialog::buildRenderQualityPage);
+    addLazyPage(tr("缓存与载入"), QString(), &SettingsDialog::buildCacheLoadPage);
     // 键盘页不显示 pageDesc：页首说明由 m_keyHint 承担（默认/录入两态切换），
     // 避免标题下出现两条近似文案（设计图 04/05 只有一行）。
+    m_keyboardPageIndex = m_pages.size();
     addLazyPage(tr("键盘"), QString(), &SettingsDialog::buildKeyboardPage);
     addLazyPage(tr("鼠标与滚轮"), QString(), &SettingsDialog::buildMousePage);
     // 查看器右键菜单：SoleView 内的右键菜单，独立一页，与 Windows 侧集成分开。
@@ -2625,7 +2638,9 @@ void SettingsDialog::finishPageLayout(int index)
 {
     if (index < 0 || index >= m_pages.size())
         return;
-    if (index == 4)
+    // 键盘页例外：热键表自带滚动区，尾部弹簧会把表压成半屏（2026-11-16）。
+    // 拆页后下标会漂移，统一按构造期登记的 m_keyboardPageIndex 判断。
+    if (index == m_keyboardPageIndex)
         return;
     // 查看器右键菜单页同理：大纲列表自己是一个滚动区，要 stretch 吃满高度；
     // 尾部再加弹簧会与它平分剩余空间，列表只占半屏、下面空一截（2026-11-16）。
@@ -2739,7 +2754,13 @@ void SettingsDialog::updateContentColumnWidth()
     m_navRail->setFixedWidth(navW);
     m_titleBar->setFixedHeight(m_compact ? kGenCompactTitleH : kTitleBarH);
     m_footer->setFixedHeight(m_compact ? kGenCompactFooterH : kFooterH);
-    const bool shortNav = m_compact || height() < 720;
+    // 侧栏行数会随拆页增长（10 → 13）：标准档（行高 36 / 行距 4）放不下时切紧凑档，
+    // 否则导航项溢出或被底部弹簧挤掉。chrome = 标题栏 + 底栏 + 侧栏内边距 + 搜索框 + 标题。
+    const int navRows = m_tabs.size();
+    constexpr int kNavChromeH = 190;
+    const int stdNeed = navRows * kGenNavRowH + qMax(0, navRows - 1) * kGenNavSpacing
+                        + kNavChromeH;
+    const bool shortNav = m_compact || height() < qMax(720, stdNeed);
     const int navRowH = shortNav ? kGenCompactNavRowH : kGenNavRowH;
     m_navLayout->setSpacing(shortNav ? kGenCompactNavSpacing : kGenNavSpacing);
     for (QAbstractButton *button : m_tabs) {
@@ -3959,10 +3980,10 @@ void SettingsDialog::buildViewPage(QWidget *page)
 // 2.5 外观（第 18 期：主题三档 + 磨砂材质）
 // ===========================================================================
 
-void SettingsDialog::buildAppearancePage(QWidget *page)
+void SettingsDialog::buildDockToolbarPage(QWidget *page)
 {
-    // 九页重组（2026-11-21）：主题与材质（原样）+ 画面信息（原浏览页视觉项）
-    // + 画布与透明背景（原图像处理画布组）。键与即时下发链路全部不变。
+    // 2026-12-10 拆分：原「外观与显示」的底栏与工具栏两组独立成页。
+    // 键与即时下发链路全部不变；dock/style 仍是 m_liveCombos 链路。
     // —— DOCK-2 底栏自定义：三张预览卡（两套悬浮 + 一套贴底）——
     // 即时预览：点卡即改运行态并写盘，取消/关闭由 rollbackImgProcBaseline
     // 回到进入设置时的值；重启按已保存的选择构建。隐藏下拉是数据孪生，
@@ -4075,10 +4096,9 @@ void SettingsDialog::buildAppearancePage(QWidget *page)
         if (toolLay)
             toolLay->addWidget(toolHost);
 
-        QWidget *palSec = beginSection(page, tr("可用按钮"));
-        QWidget *palCard = groupCard(palSec);
-        auto *palLay = qobject_cast<QVBoxLayout *>(palCard->layout());
-        auto *grid = new DockPaletteGrid(palCard);
+        // 可用按钮区并入同一张「工具栏按钮」卡（2026-12-10 拆页后本页保持两个
+        // section：底栏自定义 + 工具栏按钮），预览条在上、可用区在下，语义不变。
+        auto *grid = new DockPaletteGrid(toolCard);
         grid->preview = static_cast<DockPreviewBar *>(m_dockPreview);
         auto *gridRootLay = new QVBoxLayout(grid);
         gridRootLay->setContentsMargins(kGenRowPadX, 8, kGenRowPadX, 10);
@@ -4170,8 +4190,8 @@ void SettingsDialog::buildAppearancePage(QWidget *page)
             }
         };
         m_rebuildDockPalette = std::move(rebuildPalette);
-        if (palLay)
-            palLay->addWidget(grid);
+        if (toolLay)
+            toolLay->addWidget(grid);
 
         static_cast<DockPreviewBar *>(m_dockPreview)->onChanged = [this](const QStringList &keys) {
             applyDockLayout(keys, true);
@@ -4190,6 +4210,16 @@ void SettingsDialog::buildAppearancePage(QWidget *page)
         static_cast<DockPreviewBar *>(m_dockPreview)->setKeys(m_dockKeys);
         m_rebuildDockPalette();
     }
+
+    // 本页即时项（dock/style）的状态行，贴在页首。
+    m_dockLiveNote = addLiveNote(page);
+    applyPageRhythm(page);
+}
+
+void SettingsDialog::buildThemeMaterialPage(QWidget *page)
+{
+    // 2026-12-10 拆分：原「外观与显示」的主题与材质两组独立成页。
+    // 键、默认值与主题即时下发链路（applyThemePreview）全部不变。
 
     // —— 主题 ——
     QWidget *sec = beginSection(page, tr("主题"));
@@ -4247,6 +4277,15 @@ void SettingsDialog::buildAppearancePage(QWidget *page)
     }
 #endif
     addHint(sec, tr("磨砂材质在 Windows 10 上降级为半透明。"));
+
+    applyPageRhythm(page);
+}
+
+void SettingsDialog::buildPictureInfoPage(QWidget *page)
+{
+    // 2026-12-10 拆分：原「外观与显示」的画面信息 + 画布与透明背景独立成页。
+    // 键、默认值与即时下发链路（m_liveChecks / m_liveCombos）全部不变。
+    QWidget *sec = nullptr;
 
     // —— 画面信息（原浏览页视觉项整体搬入）——
     sec = beginSection(page, tr("画面信息"));
@@ -4483,10 +4522,9 @@ void SettingsDialog::flushPendingTheme()
 // 3. 图像处理
 // ===========================================================================
 
-void SettingsDialog::buildImageProcPage(QWidget *page)
+void SettingsDialog::buildRenderQualityPage(QWidget *page)
 {
-    // 九页重组（2026-11-21）：渲染 / 自动保存 / 缓存与载入 / RAW / 色彩管理。
-    // 画布与 GIF 背景移入「外观与显示」，翻页效果与大图对齐移入「浏览」；
+    // 2026-12-10 拆分：原「图像处理」的渲染 / 旋转保存 / 色彩管理独立成「渲染与画质」页。
     // 键、默认值、即时链路保持原样。
     QWidget *sec = beginSection(page, tr("渲染"));
     // 批次05 #29：默认值与运行态对齐——首装无 key 时 Config::interpolation() 是
@@ -4514,7 +4552,27 @@ void SettingsDialog::buildImageProcPage(QWidget *page)
                 { { "0", tr("仅预览") }, { "1", tr("手动保存") },
                   { "2", tr("自动保存") } });
 
-    sec = beginSection(page, tr("缓存与载入"));
+    // —— 色彩管理（随本页：与渲染 / 画质同属显示链路）——
+    sec = beginSection(page, tr("色彩管理"));
+    auto *iccFile = addSwitchRow(sec, tr("使用图片文件的 ICC 设置"), QString(),
+                 "imageproc/image_icc", false, true);
+    descToRowTip(iccFile, tr("打开带非 sRGB ICC 的图片时按配置转换上屏"));
+    auto *iccMonitor = addSwitchRow(sec, tr("使用监视器的 ICC 设置"),
+                                    tr("SDR 验证版：显示出口把 sRGB 转到当前屏幕关联配置；"
+                                       "已开 Windows 自动颜色管理的屏幕跳过，跨屏自动重估"),
+                                    "imageproc/monitor_icc", false, false);
+    descToRowTip(iccMonitor, tr("无有效配置或转换失败时保持 sRGB 显示，原因见临时目录日志"));
+
+    // 本页即时项（插值算法 / 强锐化）的状态行，贴在页首。
+    m_imageProcLiveNote = addLiveNote(page);
+    applyPageRhythm(page);
+}
+
+void SettingsDialog::buildCacheLoadPage(QWidget *page)
+{
+    // 2026-12-10 拆分：原「图像处理」的缓存与载入 + RAW 图片独立成页。
+    // 键、默认值、即时下发链路保持原样。
+    QWidget *sec = beginSection(page, tr("缓存与载入"));
     // #96：四档性能预算。首次默认「自动」——按本机物理内存落档（<7 / 7~28 / ≥28 GiB）。
     // 切档会同步刷新下方「缓存大小」的建议上限；用户之后手改数值框则以手改值为准。
     {
@@ -4640,18 +4698,8 @@ void SettingsDialog::buildImageProcPage(QWidget *page)
     // 本页即时项的状态行：批次05 起统一由 addLiveNote(page) 贴在页首
     // （批次21 原来的「贴在本页中段」标签已并入同一条，避免一页两条）。
 
-    sec = beginSection(page, tr("色彩管理"));
-    auto *iccFile = addSwitchRow(sec, tr("使用图片文件的 ICC 设置"), QString(),
-                 "imageproc/image_icc", false, true);
-    descToRowTip(iccFile, tr("打开带非 sRGB ICC 的图片时按配置转换上屏"));
-    auto *iccMonitor = addSwitchRow(sec, tr("使用监视器的 ICC 设置"),
-                                    tr("SDR 验证版：显示出口把 sRGB 转到当前屏幕关联配置；"
-                                       "已开 Windows 自动颜色管理的屏幕跳过，跨屏自动重估"),
-                                    "imageproc/monitor_icc", false, false);
-    descToRowTip(iccMonitor, tr("无有效配置或转换失败时保持 sRGB 显示，原因见临时目录日志"));
-    // 图像处理页共用状态行（批次21 建立，批次04/05 复用同一条，避免各说一半）：
-    // 位置在 RAW 组下方、色彩管理上方；切完缓存/渲染项后无需滚动即可读到。
-    m_imageProcLiveNote = addLiveNote(page);
+    // 本页即时项（缓存下一张 / 瓦片缓存 / 预读快帧 / RAW 三项）的状态行，贴在页首。
+    m_cacheLiveNote = addLiveNote(page);
     applyPageRhythm(page);
 }
 
@@ -7212,10 +7260,11 @@ void SettingsDialog::probeWheelMargins(const QString &outDir)
                  .arg(avail.x()).arg(avail.y()).arg(avail.width()).arg(avail.height())
                  .arg(x()).arg(y()));
 
-        // 找一页在当前高度下确实能滚的长页（外观 → 键盘 → 图像处理 → 通用 → 浏览）。
+        // 找一页在当前高度下确实能滚的长页（画面信息 → 底栏与工具栏 → 键盘 →
+        // 缓存与载入 → 通用 → 浏览；下标随 2026-12-10 拆页更新）。
         QScrollArea *page = nullptr;
         int pageIndex = -1;
-        for (int idx : {2, 4, 3, 0, 1}) {
+        for (int idx : {4, 3, 7, 6, 0, 1}) {
             selectPage(idx);
             QApplication::processEvents();
             if (auto *sa = qobject_cast<QScrollArea *>(m_stack->currentWidget())) {
@@ -9164,17 +9213,44 @@ QLabel *SettingsDialog::addLiveNote(QWidget *page)
         box->insertWidget(0, note);
     else
         page->layout()->addWidget(note);
+    m_liveNotes.append(note);   // 拆页后按控件归属定位状态行用
     return note;
+}
+
+// 状态行跟着控件所在页走：按祖先关系找「这一页确实是该控件祖先」的那条。
+QLabel *SettingsDialog::noteForWidget(QWidget *w) const
+{
+    if (!w)
+        return nullptr;
+    for (QLabel *note : m_liveNotes) {
+        if (note && note->parentWidget() && note->parentWidget()->isAncestorOf(w))
+            return note;
+    }
+    return nullptr;
 }
 
 QLabel *SettingsDialog::liveNoteFor(const QString &key) const
 {
-    if (key == QLatin1String("imageproc/interpolate")
-        || key == QLatin1String("imageproc/preview_mode"))
-        return m_imageProcLiveNote;
-    if (key == QLatin1String("imageproc/pageturn_fx"))
-        return m_viewLiveNote;
-    return m_browseLiveNote;   // GIF 透明背景 / 画布背景在「外观与显示」页
+    // 拆页后同一个 key 的归属页可能变（插值在「渲染与画质」、快帧在「缓存与载入」、
+    // GIF / 画布在「画面信息」、底栏样式在「底栏与工具栏」），一律按控件归属定位。
+    QWidget *w = nullptr;
+    for (const LiveCombo &item : m_liveCombos) {
+        if (item.key == key) {
+            w = item.combo;
+            break;
+        }
+    }
+    if (!w) {
+        for (const LiveCheck &item : m_liveChecks) {
+            if (key == QString::fromLatin1(item.key)) {
+                w = item.cb;
+                break;
+            }
+        }
+    }
+    if (QLabel *note = noteForWidget(w))
+        return note;
+    return m_browseLiveNote;   // 兜底：控件还没建出来时沿用旧口径
 }
 
 void SettingsDialog::updateLiveNote(const QString &key, const QVariant &value)
@@ -9328,11 +9404,15 @@ void SettingsDialog::rollbackImgProcBaseline()
         s.remove(QStringLiteral("config/dock/buttons"));
         s.sync();
     }
-    if (m_imageProcLiveNote) {
-        m_imageProcLiveNote->setText(
-            revert.isEmpty() ? tr("已关闭设置，图像处理页未保留即时改动。")
-                             : tr("已放弃本次改动：图像处理页的即时项已回到进入设置时的状态。"));
-        m_imageProcLiveNote->show();
+    // 拆页后这批即时项分居「渲染与画质 / 缓存与载入 / 画面信息 / 底栏与工具栏」：
+    // 回滚结论贴到全部相关页的状态行，浏览页那条保持自己的翻页口径。
+    for (QLabel *note : m_liveNotes) {
+        if (!note || note == m_viewLiveNote)
+            continue;
+        note->setText(revert.isEmpty()
+                          ? tr("已关闭设置，图像处理页未保留即时改动。")
+                          : tr("已放弃本次改动：图像处理页的即时项已回到进入设置时的状态。"));
+        note->show();
     }
     if (m_viewLiveNote) {
         m_viewLiveNote->setText(
@@ -9357,15 +9437,8 @@ void SettingsDialog::updateBrowseLiveNote(const QString &key, bool value)
             continue;
         itemName = item.cb->accessibleName().isEmpty() ? item.cb->text()
                                                       : item.cb->accessibleName();
-        // 状态行跟着控件所在页走：浏览 / 图像处理 / 外观三页各有一条，
-        // 取「这页确实是该控件祖先」的那条；都没有才退回外观页那条。
-        note = nullptr;
-        for (QLabel *cand : { m_viewLiveNote, m_imageProcLiveNote, m_browseLiveNote }) {
-            if (cand && cand->parentWidget() && cand->parentWidget()->isAncestorOf(item.cb)) {
-                note = cand;
-                break;
-            }
-        }
+        // 状态行跟着控件所在页走（拆页后每页各有一条），按祖先关系定位。
+        note = noteForWidget(item.cb);
         break;
     }
     if (itemName.isEmpty() || !note)
@@ -9535,38 +9608,47 @@ void SettingsDialog::rollbackImageProcLiveBaseline()
     }
     if (!revert.isEmpty())
         commitValues(revert);
-    if (m_imageProcLiveNote && anyChanged) {
-        m_imageProcLiveNote->setText(
-            tr("已放弃本次改动：图像处理页即时项已回到进入设置时的状态。"));
-        m_imageProcLiveNote->show();
+    // 这批四项（强锐化 / 缓存下一张 / 缓存大小 / 性能预算）拆页后分居
+    // 「渲染与画质」与「缓存与载入」两页：两页的状态行都要给回滚结论。
+    if (anyChanged) {
+        for (QLabel *note : { m_imageProcLiveNote, m_cacheLiveNote }) {
+            if (!note)
+                continue;
+            note->setText(
+                tr("已放弃本次改动：图像处理页即时项已回到进入设置时的状态。"));
+            note->show();
+        }
     }
 }
 
 void SettingsDialog::updateImageProcLiveNote(const QString &key, const QString &valueText)
 {
-    if (!m_imageProcLiveNote)
-        return;
-    // 只有本页三项说话（#23 大图对齐属浏览页，由浏览页状态行负责）。
+    // 拆页后这几项分居「渲染与画质」（强锐化）与「缓存与载入」（缓存 / 预读）：
+    // 状态行按控件归属定位，不再写死原图像处理页那一条。
     QString itemName;
+    QLabel *note = nullptr;
     for (const LiveCheck &item : m_liveChecks) {
         if (key != QString::fromLatin1(item.key))
             continue;
         itemName = item.cb->accessibleName().isEmpty() ? item.cb->text()
                                                       : item.cb->accessibleName();
+        note = noteForWidget(item.cb);
         break;
     }
-    if (key == QLatin1String("imageproc/cache_size_mb"))
+    if (key == QLatin1String("imageproc/cache_size_mb")) {
         itemName = tr("缓存大小");
-    if (itemName.isEmpty())
+        note = noteForWidget(m_cacheSize);
+    }
+    if (itemName.isEmpty() || !note)
         return;
     QString runtime;
     if (MainWindow *host = qobject_cast<MainWindow *>(parentWidget()))
         runtime = host->imageProcLiveStateDump();
-    m_imageProcLiveNote->setText(
+    note->setText(
         tr("「%1」已即时生效：%2 · 无需保存；按「取消」/ Esc 会回到进入设置时的状态。\n"
            "运行态：%3")
             .arg(itemName, valueText, runtime));
-    m_imageProcLiveNote->show();
+    note->show();
 }
 
 void SettingsDialog::applyCacheSizeLive(int mb)
@@ -10028,12 +10110,11 @@ QString SettingsDialog::keyboardConflicts()
 // —— 主题切换验收探针（--smoke settheme:<mode>）——
 void SettingsDialog::probeTheme(const QString &theme)
 {
-    // 外观页自 2026-11-16 起改为延后构建（首次进入才建），而设置页默认停在「通用」。
-    // 探针若直接读 m_themeCombo 会是空指针、静默不执行；这里先按用户真实路径把外观页
-    // 建出来（序号 2 见构造期 addPage 顺序），也让探针只承担「一般 + 外观」两页的树，
-    // 与真实使用者打开设置页后切主题时的现场一致。
-    if (!m_themeCombo)
-        ensurePageBuilt(2);
+    // 「主题与材质」页自 2026-11-16 起改为延后构建（首次进入才建），而设置页默认停在
+    // 「通用」。探针若直接读 m_themeCombo 会是空指针、静默不执行；这里先按用户真实路径
+    // 把该页建出来（下标取构造期登记的 m_themePageIndex，拆页后不再写死序号）。
+    if (!m_themeCombo && m_themePageIndex >= 0)
+        ensurePageBuilt(m_themePageIndex);
     if (!m_themeCombo)
         return;
     const int idx = m_themeCombo->findData(theme);
@@ -10044,8 +10125,8 @@ void SettingsDialog::probeTheme(const QString &theme)
 // —— 验收探针（--smoke keyconflict）——
 void SettingsDialog::probeKeyConflict()
 {
-    // 切到键盘页（导航第 5 项，0=通用），让冲突行高亮进截图
-    selectPage(4);
+    // 切到键盘页，让冲突行高亮进截图（下标取构造期登记值，拆页后不再写死序号）
+    selectPage(m_keyboardPageIndex);
     // 把「删除」行热键改成 Ctrl+P（固定动作「打印」的主键），走真实保存链路：
     // 应弹「Ctrl+P 已被『打印』占用」、冲突行高亮、config 不落盘。
     for (const KeyRow &r : m_keyRows) {
@@ -10073,7 +10154,7 @@ void SettingsDialog::probeKeyConflict()
 // 完全同一条关闭链路；三选一框的排版顺序、角色、默认钮、初始焦点落盘，供回执取证。
 void SettingsDialog::probeSavePrompt(const QString &out)
 {
-    selectPage(4);   // 键盘页：背景有真实热键行，待保存草稿可见
+    selectPage(m_keyboardPageIndex);   // 键盘页：背景有真实热键行，待保存草稿可见
     for (const KeyRow &r : m_keyRows) {
         if (r.action == QLatin1String("del")) {
             // 不冲突的键位，避免先弹「占用」框把三选一挡掉
@@ -10357,8 +10438,8 @@ void SettingsDialog::probeEtcLive(const QString &spec)
     };
 
     QTimer::singleShot(400, this, [this, spec, dump]() {
-        // 九页重组后三个探针开关分居两页：先建「通用」（按图调窗 / 禁用屏保），
-        // 再进「图像处理」（RAW 缩略图）；延后构建页首次进入才建控件。
+        // 十三页拆分后三个探针开关分居两页：先建「通用」（按图调窗 / 禁用屏保），
+        // 再进「缓存与载入」（RAW 缩略图）；延后构建页首次进入才建控件。
         const auto navs = findChildren<QPushButton *>(QStringLiteral("navItem"));
         for (QPushButton *b : navs) {
             if (b->text().contains(tr("通用"))) { b->click(); break; }
@@ -10366,7 +10447,7 @@ void SettingsDialog::probeEtcLive(const QString &spec)
         QTimer::singleShot(350, this, [this, spec, dump]() {
         const auto navs2 = findChildren<QPushButton *>(QStringLiteral("navItem"));
         for (QPushButton *b : navs2) {
-            if (b->text().contains(tr("图像处理"))) { b->click(); break; }
+            if (b->text().contains(tr("缓存与载入"))) { b->click(); break; }
         }
         QTimer::singleShot(500, this, [this, spec, dump]() {
             QFile::remove(QStringLiteral("Temp/etc-live-probe.txt"));
@@ -10899,7 +10980,7 @@ void SettingsDialog::probeBatch21(const QString &spec)
         steps << Step{ 900, [dump]() { dump(QStringLiteral("g81-muted")); } };
         steps << Step{ 200, [shot]() { shot(QStringLiteral("g81-off")); } };
     } else if (mode == QLatin1String("g82")) {
-        steps << Step{ 500, [navTo]() { navTo(tr("图像处理")); } };
+        steps << Step{ 500, [navTo]() { navTo(tr("缓存与载入")); } };
         steps << Step{ 600, [dump]() { dump(QStringLiteral("g82-before")); } };
         steps << Step{ 300, [clickToggle, dump]() {
             clickToggle(QStringLiteral("etc/no_raw_load"), true);
@@ -10925,7 +11006,7 @@ void SettingsDialog::probeBatch21(const QString &spec)
         steps << Step{ 2500, [dump]() { dump(QStringLiteral("g82-open-raw-allowed")); } };
         steps << Step{ 300, [shot]() { shot(QStringLiteral("g82-off")); } };
     } else if (mode == QLatin1String("g83")) {
-        steps << Step{ 500, [navTo]() { navTo(tr("图像处理")); } };
+        steps << Step{ 500, [navTo]() { navTo(tr("缓存与载入")); } };
         steps << Step{ 600, [dump]() { dump(QStringLiteral("g83-before")); } };
         steps << Step{ 300, [clickToggle, dump]() {
             clickToggle(QStringLiteral("etc/skip_raw_when_jpg"), false);
@@ -10944,7 +11025,7 @@ void SettingsDialog::probeBatch21(const QString &spec)
         steps << Step{ 500, [clickToggle]() {
             clickToggle(QStringLiteral("etc/pageturn_wav"), true);
         } };
-        steps << Step{ 400, [navTo]() { navTo(tr("图像处理")); } };
+        steps << Step{ 400, [navTo]() { navTo(tr("缓存与载入")); } };
         steps << Step{ 500, [clickToggle, dump]() {
             clickToggle(QStringLiteral("etc/no_raw_load"), true);
             clickToggle(QStringLiteral("etc/skip_raw_when_jpg"), false);
@@ -11080,10 +11161,10 @@ void SettingsDialog::probeViewLive(const QString &spec, int closeMode, bool then
     };
 
     QTimer::singleShot(400, this, [this, spec, closeMode, thenSave, dump, clickToggle, autoOk]() {
-        // 「外观与显示」是延后构建页：先进页把视觉开关建出来（与用户点导航同一路径）。
+        // 「画面信息」是延后构建页：先进页把视觉开关建出来（与用户点导航同一路径）。
         const auto navs = findChildren<QPushButton *>(QStringLiteral("navItem"));
         for (QPushButton *b : navs) {
-            if (b->text().contains(tr("外观与显示"))) { b->click(); break; }
+            if (b->text().contains(tr("画面信息"))) { b->click(); break; }
         }
         QTimer::singleShot(500, this, [this, spec, closeMode, thenSave, dump, clickToggle, autoOk]() {
             QFile::remove(QStringLiteral("Temp/view-live-probe.txt"));
@@ -11208,12 +11289,12 @@ void SettingsDialog::probeImageProcLive(const QString &spec, int closeMode, bool
     };
 
     QTimer::singleShot(400, this, [this, spec, closeMode, thenSave, dump, autoOk]() {
-        // 四项分居「图像处理」（#20/#21/#22）与「浏览」（#23）两页：先补齐全部页
-        // 再切到图像处理，保证 status line 截图与所有控件都已在位。
+        // 四项分居「渲染与画质」（#20）与「缓存与载入」（#21/#22）、「浏览」（#23）：
+        // 先补齐全部页再切到「缓存与载入」，保证 status line 截图与所有控件都已在位。
         ensureAllPagesBuilt();
         int pageIdx = -1;
         for (int i = 0; i < m_pageTitles.size(); ++i) {
-            if (m_pageTitles.at(i).contains(tr("图像处理"))) {
+            if (m_pageTitles.at(i).contains(tr("缓存与载入"))) {
                 pageIdx = i;
                 break;
             }
@@ -11365,7 +11446,7 @@ void SettingsDialog::probePerfBudget(const QString &spec)
         ensureAllPagesBuilt();
         int pageIdx = -1;
         for (int i = 0; i < m_pageTitles.size(); ++i) {
-            if (m_pageTitles.at(i).contains(tr("图像处理"))) {
+            if (m_pageTitles.at(i).contains(tr("缓存与载入"))) {
                 pageIdx = i;
                 break;
             }
@@ -11453,8 +11534,15 @@ void SettingsDialog::probeImgProcApply(const QString &spec)
             return tr("浏览");
         if (key == QLatin1String("imageproc/gif_transparent")
             || key == QLatin1String("imageproc/canvas_bg"))
-            return tr("外观与显示");
-        return tr("图像处理");
+            return tr("画面信息");
+        if (key == QLatin1String("dock/style"))
+            return tr("底栏与工具栏");
+        // 拆页后原「图像处理」分两页：插值 / 强锐化在「渲染与画质」，
+        // 预读 / 缓存 / 性能预算在「缓存与载入」。
+        if (key == QLatin1String("imageproc/interpolate")
+            || key == QLatin1String("imageproc/strong_sharpen"))
+            return tr("渲染与画质");
+        return tr("缓存与载入");
     };
     // 涉及的页先点开（延后构建页与用户点导航同一条路径）。
     QStringList pages;
@@ -11624,7 +11712,7 @@ void SettingsDialog::probeCfgLive(const QString &spec)
     QTimer::singleShot(400, this, [this, key, want]() {
         const auto navs = findChildren<QPushButton *>(QStringLiteral("navItem"));
         for (QPushButton *b : navs) {
-            if (b->text().contains(tr("图像处理"))) {
+            if (b->text().contains(tr("渲染与画质"))) {
                 b->click();
                 break;
             }

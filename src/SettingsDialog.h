@@ -281,11 +281,16 @@ private:
     // 只把紧凑/标准档的组间距与行高落到单页（延后构建的页建完时补一次）。
     void applyCompactMetricsToPage(QWidget *page);
 
-    // —— 十个页面 ——
+    // —— 十三个页面（2026-12-10 左侧分类拆分：10 → 13）——
+    // 原「外观与显示」拆成 主题与材质 / 底栏与工具栏 / 画面信息；
+    // 原「图像处理」拆成 渲染与画质 / 缓存与载入。其余八页不动。
     void buildGeneralPage(QWidget *page);
     void buildViewPage(QWidget *page);
-    void buildAppearancePage(QWidget *page);
-    void buildImageProcPage(QWidget *page);
+    void buildThemeMaterialPage(QWidget *page);
+    void buildDockToolbarPage(QWidget *page);
+    void buildPictureInfoPage(QWidget *page);
+    void buildRenderQualityPage(QWidget *page);
+    void buildCacheLoadPage(QWidget *page);
     void buildKeyboardPage(QWidget *page);
     void buildMousePage(QWidget *page);
     void buildWindowsPage(QWidget *page);
@@ -482,11 +487,12 @@ private:
     void captureImgProcBaseline();
     void rollbackImgProcBaseline();
     QHash<QString, QVariant> m_imgProcBaseline;   // key → 进入设置时的档位（字符串/布尔）
-    // 页内联「已即时生效」状态行：图像处理页 / 浏览页各一行（外观页沿用
-    // m_browseLiveNote）。三项独立，切页时各自说话，不互相覆盖。
-    // 具体标签复用下方 m_viewLiveNote / m_imageProcLiveNote（批次21 建立），
-    // 批次05 改为统一由 addLiveNote(page) 贴到页首。
+    // 页内联「已即时生效」状态行：拆页后每个含即时项的页各一条，统一登记进
+    // m_liveNotes；状态行跟着控件所在页走（noteForWidget 按祖先关系定位），
+    // 切页时各自说话、不互相覆盖。
     QLabel *addLiveNote(QWidget *page);
+    // 按控件归属找它所在页的状态行（找不到返回 nullptr）。
+    QLabel *noteForWidget(QWidget *w) const;
     QLabel *liveNoteFor(const QString &key) const;
     void updateLiveNote(const QString &key, const QVariant &value);
 
@@ -497,9 +503,12 @@ private:
     void rollbackBrowseLiveBaseline();
     void updateBrowseLiveNote(const QString &key, bool value);
     QHash<QString, bool> m_browseLiveBaseline;   // key → 进入设置时的值
-    QLabel *m_browseLiveNote = nullptr;          // 浏览页内联「已即时生效」状态行
+    QLabel *m_browseLiveNote = nullptr;          // 「画面信息」页状态行（原外观页那条）
     QLabel *m_viewLiveNote = nullptr;            // 浏览页「翻页」组内的状态行（批次21 #81）
-    QLabel *m_imageProcLiveNote = nullptr;       // 图像处理页同款状态行（批次21 #82/#83）
+    QLabel *m_imageProcLiveNote = nullptr;       // 「渲染与画质」页状态行（批次21 #82/#83）
+    QLabel *m_dockLiveNote = nullptr;            // 「底栏与工具栏」页状态行（dock/style 即时项）
+    QLabel *m_cacheLiveNote = nullptr;           // 「缓存与载入」页状态行（预读 / 瓦片 / RAW）
+    QList<QLabel *> m_liveNotes;                 // 全部页内状态行（按控件归属定位用）
 
     // —— 批次04 图像处理页四项：快照回滚 + 页内状态行（#20/#21/#22 及浏览页 #23）——
     // 与批次03 同一口径：取消 / Esc / ✕ 把配置值与运行态一起还原到进入设置前，
@@ -588,6 +597,10 @@ private:
     QString m_liveExtLastStatusText;
     int m_extPageIndex = -1;               // 扩展页下标（2026-11-22 起「关于」排在它后面）
     int m_aboutPageIndex = -1;             // 关于页下标（验收探针定位用）
+    // 拆页后不再用字面量下标：键盘页（finishPageLayout 例外 / 冲突探针）与
+    // 主题页（settheme 探针）在构造期登记真实下标。
+    int m_keyboardPageIndex = -1;
+    int m_themePageIndex = -1;
     std::function<void(int)> m_layoutAppMenuOutline;
     std::function<std::function<void()>()> m_saveAppMenuScroll;
     std::function<void()> m_refreshAppMenuStyle;
