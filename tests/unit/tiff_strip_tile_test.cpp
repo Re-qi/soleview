@@ -601,8 +601,14 @@ int main(int argc, char **argv)
             p.samplesPerPixel = 1;
             CHECK(!stripTileEligible(p, true));
         }
-        // Orientation != 1（旋转/镜像）→ false：必须回落整图，避免与 QImageReader 自动转向不一致
-        for (uint16_t orient : {2, 3, 4, 5, 6, 7, 8}) {
+        // Orientation 2/3/4（镜像/180°，不转置）→ 可流式建层，方向在显示层表达
+        for (uint16_t orient : {2, 3, 4}) {
+            PyramidInfo p = base;
+            p.orientation = orient;
+            CHECK(stripTileEligible(p, true));
+        }
+        // Orientation 5..8（含 90° 转置）→ false：必须回落整图
+        for (uint16_t orient : {5, 6, 7, 8}) {
             PyramidInfo p = base;
             p.orientation = orient;
             CHECK(!stripTileEligible(p, true));
@@ -927,6 +933,87 @@ int main(int argc, char **argv)
         }
     }
 
+    {
+        // 大条带（单条带解码 > 8 MiB）但有多条带：整条缓存放不进预算，改走「条带
+        // 首行抽样」——只解每条带的第一行，libtiff 只驻留该条带的压缩数据，
+        // 解码后十几 MiB 的整条带从不进内存。首帧照回；本图灰度随 y 单调，
+        // 可直接核对预览两行确实来自各条带首行。
+        // 4000×2048 RGB、deflate、每带 1024 行 → 单条带 11.7 MiB > 8 MiB，共 2 条。
+        QImage img(4000, 2048, QImage::Format_RGB888);
+        for (int y = 0; y < img.height(); ++y) {
+            std::memset(img.scanLine(y), uchar(y * 255 / (img.height() - 1)),
+                        size_t(img.width()) * 3);
+        }
+        const QString path = writeStripTiff(tmp.path(), QStringLiteral("preview-bigstrip.tif"),
+                                            img, 8, 1024, 3, -1);
+        CHECK(!path.isEmpty());
+        if (!path.isEmpty()) {
+            PreviewCapture cap;
+            QString err;
+            const bool ok = TileBuilder::build(
+                path, nullptr, &err,
+                [&cap](const QImage &preview) { cap.add(preview); },
+                true, QSize(1024, 768));
+            cap.buildReturned = true;
+            CHECK(ok);
+            CHECK(err.isEmpty());
+            CHECK(cap.sawEarly);
+            CHECK(!cap.first.isNull());
+            CHECK(cap.first.text(QStringLiteral("soleview/previewKind"))
+                  == QLatin1String("tiff-sparse"));
+            CHECK(cap.first.text(QStringLiteral("soleview/previewStrips"))
+                  == QLatin1String("2"));
+            // 首行抽样不缓存整条带，缓存字节必须是 0。
+            CHECK(cap.first.text(QStringLiteral("soleview/previewCacheMiB"))
+                  == QLatin1String("0.0"));
+            CHECK(cap.first.height() == 2);   // 每条带一行
+            const int midX = cap.first.width() / 2;
+            const int top = cap.first.pixelColor(midX, 0).red();
+            const int bot = cap.first.pixelColor(midX, 1).red();
+            std::printf("bigstrip preview %dx%d top=%d bot=%d\n",
+                        cap.first.width(), cap.first.height(), top, bot);
+            CHECK(qAbs(top - 0) <= 2);       // 源第 0 行
+            CHECK(qAbs(bot - 127) <= 2);     // 源第 1024 行 = 255*1024/2047
+            CHECK(maxPreviewDiff(cap.first, img) <= 10);
+
+            TileStore::Manifest m;
+            CHECK(TileStore::load(keyFor(path), &m));
+            CHECK(m.complete);
+            const int diff = maxTileDiff(m, img, 0);
+            std::printf("preview-bigstrip L0 diff = %d\n", diff);
+            CHECK(diff == 0);
+        }
+    }
+
+    {
+        // 单条带 + 大解码（deflate 一整条 24.6 MiB）：采样要覆盖到图底就得顺序解完
+        // 整条带 = 全量遍同价，提前解只会让冷开翻倍 → 不做早帧。全量遍与末尾总览照常。
+        QImage img(4000, 2048, QImage::Format_RGB888);
+        for (int y = 0; y < img.height(); ++y) {
+            std::memset(img.scanLine(y), uchar(y * 255 / (img.height() - 1)),
+                        size_t(img.width()) * 3);
+        }
+        const QString path = writeStripTiff(tmp.path(),
+                                            QStringLiteral("preview-bigstrip-single.tif"),
+                                            img, 8, 2048, 3, -1);
+        CHECK(!path.isEmpty());
+        if (!path.isEmpty()) {
+            PreviewCapture cap;
+            QString err;
+            const bool ok = TileBuilder::build(
+                path, nullptr, &err,
+                [&cap](const QImage &preview) { cap.add(preview); },
+                true, QSize(1024, 768));
+            cap.buildReturned = true;
+            CHECK(ok);
+            CHECK(err.isEmpty());
+            // 末尾总览本身就在 build 返回前回投，不能用 sawEarly 判早帧；
+            // 这里只能是「仅一次回投，且不是稀疏预览」。
+            CHECK(cap.calls == 1);
+            CHECK(cap.first.text(QStringLiteral("soleview/previewKind")).isEmpty());
+        }
+    }
+
     // ---------- 5. 分块 TIFF：PyramidEngine 接管、stripTileEligible 拒绝 ----------
     {
         const QString path = writeTiledTiff(tmp.path(), QStringLiteral("tiled8192.tif"),
@@ -1020,6 +1107,34 @@ int main(int argc, char **argv)
             TileStore::Manifest m;
             CHECK(!TileStore::load(keyFor(path), &m) || !m.complete);
             CHECK(!QFileInfo::exists(TileStore::storeDir(keyFor(path))));
+        }
+    }
+
+    // ---------- 8b. ORIENTATION 2/3/4 的条带 TIFF：像素原样建瓦片（显示层镜像） ----------
+    {
+        const QImage img = makePattern(400, 300);
+        for (int orient : { 2, 3, 4 }) {
+            const QString name = QStringLiteral("orient%1.tif").arg(orient);
+            const QString path = writeStripTiff(tmp.path(), name, img, 5, 32, 3, -1, 8,
+                                                QByteArray(), orient);
+            CHECK(!path.isEmpty());
+            if (path.isEmpty()) {
+                continue;
+            }
+            const TileRowPump::SourceInfo info = TileRowPump::probe(path, true);
+            CHECK(info.valid);
+            CHECK(info.format == TileRowPump::Format::Tiff);
+            CHECK(info.orientation == orient);
+            CHECK(info.eligible);   // 2/3/4 由显示层项目变换表达
+            QString err;
+            CHECK(TileBuilder::build(path, nullptr, &err));
+            CHECK(err.isEmpty());
+            TileStore::Manifest m;
+            CHECK(TileStore::load(keyFor(path), &m));
+            CHECK(m.complete);
+            const int diff = maxTileDiff(m, img, 0);
+            std::printf("orient%d L0 diff = %d\n", orient, diff);
+            CHECK(diff == 0);   // 存储层不做方向，逐字节等于源
         }
     }
 

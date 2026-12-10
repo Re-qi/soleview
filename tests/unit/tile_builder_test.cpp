@@ -10,6 +10,7 @@
 #include "TileStoreSource.h"
 #include "WholeImageGuard.h"
 
+#include <QColorSpace>
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
@@ -1500,6 +1501,45 @@ int main(int argc, char **argv)
             CHECK(ledger.inFlightBytes() == baseInFlight);
             CHECK(ledger.underflowCount() == baseUnderflow);
         }
+        TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/v1"));
+    }
+
+    // #93-b：带 iCCP 的 PNG 只在 useIcc=true 时走瓦片，且 L0 像素按行转成 sRGB。
+    {
+        QTemporaryDir iccDir;
+        CHECK(iccDir.isValid());
+        TileStore::setRootOverride(iccDir.path() + QStringLiteral("/tiles/icc"));
+        QImage iccSrc(600, 400, QImage::Format_RGB888);
+        iccSrc.fill(QColor(200, 30, 40));
+        iccSrc.setColorSpace(QColorSpace(QColorSpace::AdobeRgb));
+        const QString iccPath = iccDir.path() + QStringLiteral("/icc.png");
+        CHECK(iccSrc.save(iccPath));
+        QImage iccExpected = iccSrc;
+        iccExpected.convertToColorSpace(QColorSpace::SRgb);
+        const QColor iccWant = iccExpected.pixelColor(100, 100);
+        CHECK(iccWant != QColor(200, 30, 40));   // 样本必须真的发生过颜色转换
+
+        QString iccErr;
+        CHECK(!TileBuilder::build(iccPath, nullptr, &iccErr, {}, false, QSize()));
+        CHECK(iccErr.startsWith(QStringLiteral("not-eligible")));
+
+        CHECK(TileBuilder::build(iccPath, nullptr, &iccErr, {}, true, QSize()));
+        CHECK(iccErr.isEmpty());
+        const QFileInfo iccFi(iccPath);
+        TileStore::Key iccKey;
+        iccKey.canonicalPath = iccFi.canonicalFilePath();
+        iccKey.sizeBytes = iccFi.size();
+        iccKey.mtimeSec = iccFi.lastModified().toSecsSinceEpoch();
+        TileStore::Manifest iccM;
+        CHECK(TileStore::load(iccKey, &iccM));
+        CHECK(iccM.complete);
+        QString iccTerr;
+        const QImage iccTile = TileStore::readTile(iccM, 0, 0, 0, &iccTerr);
+        CHECK(!iccTile.isNull());
+        const QColor iccGot = iccTile.pixelColor(100, 100);
+        CHECK(qAbs(iccGot.red() - iccWant.red()) <= 2);
+        CHECK(qAbs(iccGot.green() - iccWant.green()) <= 2);
+        CHECK(qAbs(iccGot.blue() - iccWant.blue()) <= 2);
         TileStore::setRootOverride(tmp.path() + QStringLiteral("/tiles/v1"));
     }
 

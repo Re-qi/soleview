@@ -210,6 +210,34 @@ void testCollectVisibleTiles()
         item.collectVisibleTiles(QRectF(0, 0, 10000, 10000), 1.0, &draws);
         check("collect/160-request-cap", engine->m_queries >= 150 && engine->m_queries <= 161);
     }
+    // 4) EXIF 方向 2/3/4：项目变换只镜像内容，场景矩形与源尺寸口径不变。
+    {
+        auto engine = std::make_shared<MockTileSource>();
+        engine->m_info.valid = true;
+        engine->m_info.levels.append(mkLevel(1000, 800, 100, 100));
+        TiledImageItem item(engine, QSize(1000, 800), 0);
+        const QRectF sceneRect = item.mapRectToScene(item.boundingRect());
+        item.setOrientation(2);   // 水平镜像
+        check("orient/2-scene-unchanged",
+              item.orientation() == 2
+                  && qFuzzyCompare(item.mapRectToScene(item.boundingRect()).width(), sceneRect.width())
+                  && qFuzzyCompare(item.mapRectToScene(item.boundingRect()).height(),
+                                   sceneRect.height())
+                  && qFuzzyCompare(item.mapRectToScene(item.boundingRect()).left(), 0.0)
+                  && qFuzzyCompare(item.mapRectToScene(item.boundingRect()).top(), 0.0));
+        const QPointF p2 = item.mapToScene(QPointF(0.0, 0.0));
+        check("orient/2-corner", qFuzzyCompare(p2.x(), 1000.0) && qFuzzyCompare(p2.y(), 0.0));
+        item.setOrientation(3);   // 180°
+        const QPointF p3 = item.mapToScene(QPointF(0.0, 0.0));
+        check("orient/3-corner", qFuzzyCompare(p3.x(), 1000.0) && qFuzzyCompare(p3.y(), 800.0));
+        item.setOrientation(4);   // 垂直镜像
+        const QPointF p4 = item.mapToScene(QPointF(0.0, 0.0));
+        check("orient/4-corner", qFuzzyCompare(p4.x(), 0.0) && qFuzzyCompare(p4.y(), 800.0));
+        item.setOrientation(6);   // 5..8 不支持：回落原样
+        const QPointF p6 = item.mapToScene(QPointF(0.0, 0.0));
+        check("orient/6-fallback", item.orientation() == 1 && qFuzzyCompare(p6.x(), 0.0)
+                                       && qFuzzyCompare(p6.y(), 0.0));
+    }
 }
 
 // ---- C. 真实 D3D11 离屏回读 ----------------------------------------------
