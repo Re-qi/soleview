@@ -132,6 +132,7 @@ struct SourceInfo
     int height = 0;
     int requiredChannels = 3;  // 0=PNG 动态判定；JPEG/BMP 静态 3；TIFF 按 spp 定 3/4
     int pngColorType = 0;      // 仅 PNG
+    int bmpBitsPerPixel = 0;   // 仅 BMP（1/4/8/24/32）
     bool hasNonSrgbIcc = false;
     QColorSpace colorSpace;    // JPEG 的 ICC；PNG/BMP 无效
     bool multiPage = false;    // 仅 TIFF：目录链上存在多页/基准非目录 0

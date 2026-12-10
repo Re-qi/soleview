@@ -984,12 +984,18 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
     }
 
     const QSize src = info.size();
-    // 分派层已用 DecodeLimits 拦截过；这里再兜一层，保证任何调用方都不会把
-    // 32768×32768 1-bit BMP（10.7 亿像素）送进建层。
-    // 条带 TIFF 走瓦片管线：任一时刻只持有一条带缓冲，内存与源图总像素无关，
-    // 因此按 exceedsTilePipeline() 放行巨图；PNG/JPEG/BMP 仍是整图口径。
-    const bool tilePipeline = (info.format == TileRowPump::Format::Tiff);
-    if (tilePipeline ? DecodeLimits::exceedsTilePipeline(src) : DecodeLimits::exceeds(src)) {
+    // 行泵流式建层，任一时刻只持一条带，内存与源图总像素无关。但门限不能一律
+    // 放宽到瓦片口径：24/32-bit BMP 与 PNG/JPEG 展开态瓦片可能顶满 1 GiB 单图
+    // 磁盘上限，L0 末段被截断后没有按需重读（supportsOnDemand=false），100%
+    // 查看会缺块。因此只有「条带 TIFF」与「低色深 BMP（1/4/8-bit）」按瓦片门限
+    // 准入：低色深内容落盘压缩率极高（实测 32768² 1-bit 仅 20 MB），不会触发截断。
+    // #38：此前 32768×32768 1-bit BMP（10.7 亿像素）被整图门限直接拒开。
+    const bool supportsOnDemand = (info.format == TileRowPump::Format::Tiff);
+    const bool widenLimits = supportsOnDemand
+        || (info.format == TileRowPump::Format::Bmp && info.bmpBitsPerPixel > 0
+            && info.bmpBitsPerPixel <= 8);
+    if (widenLimits ? DecodeLimits::exceedsTilePipeline(src)
+                    : DecodeLimits::exceeds(src)) {
         if (err) *err = QStringLiteral("too-large");
         return false;
     }
@@ -1290,7 +1296,8 @@ bool build(const QString &path, const std::atomic<bool> *cancel, QString *err,
 
     // 巨图按需层：L0 与比 minDiskLevel 更细的层不落盘，只建 >= minDiskLevel 的层，
     // 其余层由 TileStoreSource 在需要时从源条带流式解码（磁盘/预算双重受控）。
-    const int minDiskLevel = chooseMinDiskLevel(src, levels, channels, imageCap, tilePipeline);
+    const int minDiskLevel = chooseMinDiskLevel(src, levels, channels, imageCap,
+                                                supportsOnDemand);
     Sink sink(key, src, levels, cancel, channels, minDiskLevel);
     std::vector<uchar> band(size_t(width) * size_t(TileRowPump::kBandRows) * size_t(channels));
     int rowsRead = 0;

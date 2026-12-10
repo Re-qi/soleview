@@ -2420,6 +2420,7 @@ SourceInfo probe(const QString &path, bool useIcc)
         info.width = f.width;
         info.height = f.height;
         info.requiredChannels = 3;
+        info.bmpBitsPerPixel = f.bitsPerPixel;
         info.eligible = bmpTileEligible(f);
         if (!info.eligible) {
             info.reason = f.valid ? QStringLiteral("bmp-not-eligible")
