@@ -1,5 +1,7 @@
 #include "MainWindow.h"
 
+#include "EdgeResizer.h"
+
 #include "ArchiveKinds.h"
 #include "CommandCatalog.h"
 #include "CompareWindow.h"
@@ -436,6 +438,10 @@ MainWindow::MainWindow(QWidget *parent, bool gpuCanvas)
     setAcceptDrops(true);
     qApp->installEventFilter(this);
     setMouseTracking(true);
+#ifndef Q_OS_WIN
+    // 无边框窗口在 Windows 上由系统给边框（WM_NCHITTEST）；其它平台得自己判命中。
+    m_edgeResizer = new EdgeResizer(this);
+#endif
 
 #ifdef Q_OS_WIN
     if (gpuCanvas) {
@@ -2217,6 +2223,18 @@ void MainWindow::applyNativeFrameStyles()
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
                  SWP_FRAMECHANGED);
 }
+#else
+// 非 Windows：没有 DWM 帧可补，也没有 WM_NCHITTEST 可拦；
+// 无边框窗口的拖动改大小交给窗口管理器（QWindow::startSystemResize 路径）。
+bool MainWindow::nativeEvent(const QByteArray &eventType, void *message, qint64 *result)
+{
+    return QMainWindow::nativeEvent(eventType, message,
+                                    reinterpret_cast<qintptr *>(result));
+}
+
+void MainWindow::applyNativeFrameStyles() {}
+#endif
+
 
 // 置顶真值只认原生 WS_EX_TOPMOST。运行期的置顶切换走 applyTopmost 的原生切带，
 // Qt 的 windowFlags() 缓存不随之回写；若再读 flags 就会出现「UI 勾着、窗口没置顶」。
@@ -2304,7 +2322,6 @@ void MainWindow::changeEvent(QEvent *event)
         applyWindowSizeLock();
     }
 }
-#endif
 
 // ---------------------------------------------------------------------------
 // 动作系统
@@ -9962,6 +9979,7 @@ void MainWindow::runSmokeCommand(const QString &cmd)
             const Qt::KeyboardModifiers mods =
                 Qt::KeyboardModifiers(code & Qt::KeyboardModifierMask);
             const int baseKey = code & ~Qt::KeyboardModifierMask;
+#ifdef Q_OS_WIN
             // Qt 键码 → Windows 虚拟键：字母/数字用大写字符码，其余按同名常量。
             quint32 vk = 0;
             if (baseKey >= Qt::Key_A && baseKey <= Qt::Key_Z)
@@ -9979,10 +9997,15 @@ void MainWindow::runSmokeCommand(const QString &cmd)
             else if (baseKey == Qt::Key_F9) vk = VK_F1 + 8;
             else if (baseKey == Qt::Key_F10) vk = VK_F1 + 9;
             else if (baseKey == Qt::Key_Space) vk = VK_SPACE;
+#else
+            // 没有虚拟键码：用 Qt 键码本身当标识（只用于落盘取证，不参与分发）。
+            const quint32 vk = quint32(baseKey);
+#endif
             if (vk) {
                 QWidget *target = QApplication::focusWidget();
                 if (!target)
                     target = this;
+#ifdef Q_OS_WIN
                 HWND hw = reinterpret_cast<HWND>(target->window()->winId());
                 // 修饰键先按下再抬起，与真实组合键顺序一致。
                 QList<quint32> modVks;
@@ -9995,6 +10018,22 @@ void MainWindow::runSmokeCommand(const QString &cmd)
                 PostMessageW(hw, WM_KEYUP, WPARAM(vk), LPARAM(0xC0000001));
                 for (quint32 mvk : modVks)
                     PostMessageW(hw, WM_KEYUP, WPARAM(mvk), LPARAM(0xC0000001));
+#else
+                // 非 Windows 没有 WM_KEYDOWN 可投；直接投 Qt 键盘事件，
+                // 走的是同一条 QApplication 分发链（快捷表同样按真实键位匹配）。
+                QWindow *win = target->window()->windowHandle();
+                if (win) {
+                    QCoreApplication::postEvent(
+                        win, new QKeyEvent(QEvent::KeyPress, baseKey, mods));
+                    QCoreApplication::postEvent(
+                        win, new QKeyEvent(QEvent::KeyRelease, baseKey, mods));
+                } else {
+                    QKeyEvent press(QEvent::KeyPress, baseKey, mods);
+                    QCoreApplication::sendEvent(target, &press);
+                    QKeyEvent release(QEvent::KeyRelease, baseKey, mods);
+                    QCoreApplication::sendEvent(target, &release);
+                }
+#endif
                 QTimer::singleShot(400, this, [this, out, seqText, vk]() {
                     QFile f(out);
                     if (f.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
@@ -14366,11 +14405,36 @@ void MainWindow::onOpen(OpenSource source)
         archivePatterns << QStringLiteral("*.") + suffix;
     }
 
+#ifdef Q_OS_WIN
     const OpenPicker::Result res = OpenPicker::showNativeDialog(
         reinterpret_cast<void *>(winId()), startDir,
         DirectoryLoader::imageExtensions(),
         archivePatterns,
         tr("打开文件夹"), tr("打开图片或文件夹"));
+#else
+    // 非 Windows 没有 IFileOpenDialog 的「双确认」能力，改用本项目自带的 Qt 选择器
+    // （makeOpenPickerDialog，与 openpicker 探针同一份语义）：确认 = 打开文件，
+    // 「打开文件夹」按钮 = 把目标目录写回 folderTarget 后 reject。
+    (void) archivePatterns;   // Qt 选择器只用图片过滤器；归档后缀已并入 imageFilter
+    OpenPicker::Result res;
+    QString folderTarget;
+    {
+        QFileDialog *dlg = makeOpenPickerDialog(&folderTarget);
+        if (dlg->directory().absolutePath().isEmpty() && !startDir.isEmpty()) {
+            dlg->setDirectory(startDir);
+        }
+        const int code = dlg->exec();
+        const QStringList picked = dlg->selectedFiles();
+        dlg->deleteLater();
+        if (!folderTarget.isEmpty()) {
+            res.outcome = OpenPicker::Outcome::Folder;
+            res.folder = folderTarget;
+        } else if (code == QDialog::Accepted && !picked.isEmpty()) {
+            res.outcome = OpenPicker::Outcome::File;
+            res.file = picked.first();
+        }
+    }
+#endif
 
     // 对话框生命周期结束（确认选图 / 确认打开文件夹 / 取消 / Esc / 右上角关闭 / 早退）：
     // 发起按钮一律恢复线性。复位放在业务分支之前，任何 return 都不会留下常亮。
@@ -16952,6 +17016,7 @@ void cleanupTempDir(const QString &dirPath, const QString &prefix,
 bool MainWindow::eventFilter(QObject *watched, QEvent *event)
 {
     const QEvent::Type type = event->type();
+
     // 「不显示鼠标悬浮工具提示」：原生 QToolTip（setToolTip 的控件）由这里统一拦。
     // 铬件自绘的 400ms 悬停提示在 TooltipHint::hover 里读同一个键，两处一个口径。
     if (type == QEvent::ToolTip && !Config::instance().showTooltip()) {

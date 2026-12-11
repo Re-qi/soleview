@@ -13,8 +13,13 @@
 #include <QSet>
 #include <QThread>
 
+#ifdef Q_OS_WIN
 #include <io.h>
 #include <windows.h>
+#else
+// POSIX：fsync 走 unistd，原子替换用 ::rename（同目录 rename 是原子操作）
+#include <unistd.h>
+#endif
 
 #include <array>
 
@@ -1219,7 +1224,12 @@ bool writeOrientation(const QString &path, int newOrientation, QString &err)
             err = QStringLiteral("临时文件写入失败");
             return false;
         }
-        if (!f.flush() || _commit(f.handle()) != 0) {
+#ifdef Q_OS_WIN
+        const bool synced = f.flush() && _commit(f.handle()) == 0;
+#else
+        const bool synced = f.flush() && ::fsync(int(f.handle())) == 0;
+#endif
+        if (!synced) {
             f.close();
             QFile::remove(tmp);
             err = QStringLiteral("临时文件落盘失败");
@@ -1228,15 +1238,27 @@ bool writeOrientation(const QString &path, int newOrientation, QString &err)
         f.close();
     }
 
+    bool replaced = false;
+#ifdef Q_OS_WIN
     const std::wstring tmpW = tmp.toStdWString();
     const std::wstring dstW = path.toStdWString();
-    bool replaced = false;
     for (int i = 0; i < 10 && !replaced; ++i) {
         if (i)
             QThread::msleep(150);
         replaced = MoveFileExW(tmpW.c_str(), dstW.c_str(),
                                 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
     }
+#else
+    // POSIX rename(2) 语义本身就覆盖已存在的目标，且是原子替换（等价 MOVEFILE_REPLACE_EXISTING）。
+    // 文件名用 QFile::encodeName 转本地编码，避免非 UTF-8 locale 下路径错位。
+    const QByteArray tmpB = QFile::encodeName(tmp);
+    const QByteArray dstB = QFile::encodeName(path);
+    for (int i = 0; i < 10 && !replaced; ++i) {
+        if (i)
+            QThread::msleep(150);
+        replaced = ::rename(tmpB.constData(), dstB.constData()) == 0;
+    }
+#endif
     if (!replaced) {
         QFile::remove(tmp);
         err = QStringLiteral("替换原文件失败");

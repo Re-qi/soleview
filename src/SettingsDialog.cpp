@@ -1,6 +1,8 @@
 #include "PopupComboBox.h"
 #include "SettingsDialog.h"
 
+#include "EdgeResizer.h"
+
 #include "AppMenuPreview.h"
 #include "Chrome.h"
 #include "CommandCatalog.h"
@@ -86,7 +88,9 @@
 #include <algorithm>
 #include <memory>
 #include <cmath>
-#include <shobjidl.h>
+#ifdef Q_OS_WIN
+#  include <shobjidl.h>
+#endif
 #ifdef Q_OS_WIN
 #  ifndef NOMINMAX
 #    define NOMINMAX
@@ -1748,7 +1752,10 @@ NavGlyph navGlyphFor(int index)
                                        NavGlyph::Picture,     NavGlyph::Doc,
                                        NavGlyph::Cache,       NavGlyph::Keyboard,
                                        NavGlyph::Mouse,       NavGlyph::ContextMenu,
-                                       NavGlyph::Link,        NavGlyph::More,
+#ifdef Q_OS_WIN
+                                       NavGlyph::Link,
+#endif
+                                       NavGlyph::More,
                                        NavGlyph::Info };
     return (index >= 0 && index < int(sizeof(glyphs) / sizeof(glyphs[0])))
                ? glyphs[index]
@@ -2134,7 +2141,7 @@ QComboBox[fluent="v2"]:pressed { background: @fbPress@; border-color: @GenDesc@;
 QComboBox[fluent="v2"][kbFocus="true"]:focus {
     border: 2px solid @GenAccent@; padding: 0 25px 0 8px; }
 /* 菜单展开不画焦点环：字段保持普通描边，环只在键盘导航进入时出现。 */
-QComboBox[fluent="v2"]:open { background: @GenCtrlBg@; border-color: @GenControlLine@; }
+QComboBox[fluent="v2"]:open { background: @GenCtrlBg@; border-color: @GenCtrlLine@; }
 /* 箭头由 PopupComboBox::paintEvent 自绘，QSS 不再画一份 */
 QComboBox[fluent="v2"]::drop-down { border: 0; width: 26px; }
 QComboBox[fluent="v2"]::down-arrow { image: none; width: 0; height: 0; }
@@ -2271,6 +2278,10 @@ SettingsDialog::SettingsDialog(QWidget *parent)
     setMinimumSize(kDlgMinW, kDlgMinH);
     setFont(UiStyle::font(12));
     setStyleSheet(UiStyle::dialogQss() + extraQss());
+#ifndef Q_OS_WIN
+    // 无边框对话框在 Windows 上靠原生 WM_NCHITTEST 缩放，其它平台要自己判命中。
+    m_edgeResizer = new EdgeResizer(this);
+#endif
 
     // Qt's Windows geometry check consults height-for-width even with SetNoConstraint.
     // Scrollable pages can fit in the configured minimum without growing the window.
@@ -2447,7 +2458,10 @@ SettingsDialog::SettingsDialog(QWidget *parent)
     // 索引在构造期就定位：列宽/页头动作位等判断不依赖该页是否已构建。
     m_appMenuPageIndex = m_pages.indexOf(m_appMenuPage);
     // Windows 集成页要查资源管理器注册状态（四次注册表探测），放首屏最不划算。
+    // 非 Windows 平台没有资源管理器/注册表集成，整页不注册（图标表同步少一项）。
+#ifdef Q_OS_WIN
     addLazyPage(tr("Windows 集成"), QString(), &SettingsDialog::buildWindowsPage);
+#endif
     addLazyPage(tr("扩展"), QString(), &SettingsDialog::buildExtensionsPage);
     m_extPageIndex = m_pages.size() - 1;
     // 关于（2026-11-22 派单）：原侧栏底部的「关于 SoleView」弹窗入口改为普通
@@ -7668,6 +7682,7 @@ void SettingsDialog::buildWindowsPage(QWidget *page)
                                       tr("打开系统设置，再按扩展名选择默认应用"));
     partsDefault.controls->addWidget(btnDefault, 0, Qt::AlignVCenter);
     connect(btnDefault, &QPushButton::clicked, this, [this]() {
+#ifdef Q_OS_WIN
         const HINSTANCE r = ShellExecuteW(nullptr, L"open",
                                           L"ms-settings:defaultapps?registeredAppMachine=SoleView",
                                           nullptr, nullptr, SW_SHOWNORMAL);
@@ -7675,6 +7690,16 @@ void SettingsDialog::buildWindowsPage(QWidget *page)
             QMessageBox::warning(this, tr("格式关联"),
                                  tr("无法打开 Windows 默认应用，请从 Windows 设置手动打开。"));
         }
+#else
+        // Linux 没有统一「默认应用」面板：MIME 关联由 desktop 文件 + xdg-mime 决定，
+        // 这里给出可直接执行的命令，比打开一个不存在的面板更有用。
+        const QString cmd = QStringLiteral(
+            "xdg-mime default soleview.desktop image/png image/jpeg image/webp image/tiff");
+        QMessageBox::information(
+            this, tr("格式关联"),
+            tr("Linux 的默认应用由 MIME 关联决定，可用下面的命令把图片类型指向 SoleView：\n\n%1")
+                .arg(cmd));
+#endif
     });
     addHint(secWin, tr("默认打开方式由 Windows 管理，SoleView 不能直接改写；"
                        "找不到 SoleView 时先运行安装包注册。"));
@@ -12368,6 +12393,7 @@ void SettingsDialog::mouseReleaseEvent(QMouseEvent *event)
 
 bool SettingsDialog::nativeEvent(const QByteArray &eventType, void *message, qintptr *result)
 {
+#ifdef Q_OS_WIN
     // 无边框窗口没有系统边框，靠 WM_NCHITTEST 把四边/四角交回系统处理：
     // 光标形状与拖动改大小都由 Windows 原生完成，Qt 只接收 WM_SIZE 重排布局。
     // 6px 以内算边框（含四角），其余仍走客户区，标题栏拖动不受影响。
@@ -12423,6 +12449,12 @@ bool SettingsDialog::nativeEvent(const QByteArray &eventType, void *message, qin
             }
         }
     }
+#else
+    // 非 Windows：无边框窗口的改大小/拖动由窗口管理器接管，不需要介入原生事件。
+    (void) eventType;
+    (void) message;
+    (void) result;
+#endif
     return QDialog::nativeEvent(eventType, message, result);
 }
 

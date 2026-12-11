@@ -10,6 +10,7 @@
 #include <QVariantMap>
 #include <functional>
 
+class EdgeResizer;
 class QAbstractButton;
 class QCheckBox;
 class QComboBox;
@@ -730,4 +731,6 @@ private:
     // 三选一确认框执行中：主窗口 closeEvent 与 Qt 自动关闭子窗口可能
     // 在同一次退出里各调一次 reject()，此标志保证只弹一次。
     bool m_prompting = false;
+    // 非 Windows：无边框对话框的边框缩放（Windows 走 WM_NCHITTEST）。
+    EdgeResizer *m_edgeResizer = nullptr;
 };

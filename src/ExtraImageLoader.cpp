@@ -40,6 +40,11 @@
 
 #ifdef HAS_LIBJXL
 #include <jxl/decode.h>
+#include <jxl/version.h>
+// libjxl 0.9 起三个颜色查询接口去掉了 JxlPixelFormat 参数。
+#if defined(JPEGXL_MAJOR_VERSION) && (JPEGXL_MAJOR_VERSION == 0) && (JPEGXL_MINOR_VERSION < 9)
+#define SOLEVIEW_JXL_COLOR_NEEDS_FORMAT 1
+#endif
 #include <jxl/decode_cxx.h>
 #include <jxl/thread_parallel_runner.h>
 #include <jxl/thread_parallel_runner_cxx.h>
@@ -2618,11 +2623,19 @@ QColorSpace colorSpaceFromJxlEncoding(const JxlColorEncoding &enc)
 // 只在 JXL_DEC_BASIC_INFO 之后调用——那之前解码器还没有颜色头信息。
 QColorSpace jxlFrameColorSpace(JxlDecoder *dec)
 {
+    // libjxl < 0.9 的三个颜色查询接口还带 const JxlPixelFormat*（0.9 起移除）。
+    // 这里按版本宏适配，两套 API 都能编。
+#ifdef SOLEVIEW_JXL_COLOR_NEEDS_FORMAT
+    const JxlPixelFormat probeFormat{4, JXL_TYPE_UINT8, JXL_LITTLE_ENDIAN, 0};
+#define SV_JXL_FMT_ARGS , &probeFormat
+#else
+#define SV_JXL_FMT_ARGS
+#endif
     size_t iccSize = 0;
-    if (JxlDecoderGetICCProfileSize(dec, JXL_COLOR_PROFILE_TARGET_DATA, &iccSize) == JXL_DEC_SUCCESS
+    if (JxlDecoderGetICCProfileSize(dec SV_JXL_FMT_ARGS, JXL_COLOR_PROFILE_TARGET_DATA, &iccSize) == JXL_DEC_SUCCESS
         && iccSize > 0 && iccSize <= 4u * 1024u * 1024u) {
         QByteArray icc(int(iccSize), Qt::Uninitialized);
-        if (JxlDecoderGetColorAsICCProfile(dec, JXL_COLOR_PROFILE_TARGET_DATA,
+        if (JxlDecoderGetColorAsICCProfile(dec SV_JXL_FMT_ARGS, JXL_COLOR_PROFILE_TARGET_DATA,
                                            reinterpret_cast<uint8_t *>(icc.data()), iccSize)
             == JXL_DEC_SUCCESS) {
             const QColorSpace cs = QColorSpace::fromIccProfile(icc);
@@ -2632,10 +2645,11 @@ QColorSpace jxlFrameColorSpace(JxlDecoder *dec)
         }
     }
     JxlColorEncoding enc{};
-    if (JxlDecoderGetColorAsEncodedProfile(dec, JXL_COLOR_PROFILE_TARGET_DATA, &enc)
+    if (JxlDecoderGetColorAsEncodedProfile(dec SV_JXL_FMT_ARGS, JXL_COLOR_PROFILE_TARGET_DATA, &enc)
         == JXL_DEC_SUCCESS) {
         return colorSpaceFromJxlEncoding(enc);
     }
+#undef SV_JXL_FMT_ARGS
     return QColorSpace();
 }
 

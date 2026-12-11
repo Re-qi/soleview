@@ -5,7 +5,12 @@
 
 #ifdef HAS_LIBHEIF
 #include <libheif/heif.h>
+// heif_sequences.h / heif_track_* 是 libheif 1.19 才引入的序列 API。
+// 发行版常见 1.17（Ubuntu 24.04），低于此版本时整段动画 HEIC 路径编成 stub。
+#if LIBHEIF_HAVE_VERSION(1, 19, 0)
 #include <libheif/heif_sequences.h>
+#define SOLEVIEW_HEIF_SEQUENCES 1
+#endif
 #endif
 
 #include "DecodeLimits.h"
@@ -253,6 +258,7 @@ QImage decodeHeifContext(heif_context *ctx, const QString &sequenceFallbackPath,
             handle = nullptr;
         }
         // 纯图像序列容器（部分 .avifs / .heics 无主项 pitm，只有序列轨道）：回退取第一帧视觉轨道。
+#ifdef SOLEVIEW_HEIF_SEQUENCES
         if (heif_context_has_sequence(ctx) && !sequenceFallbackPath.isEmpty()) {
             QVector<QImage> seqFrames;
             QVector<int> seqDelays;
@@ -264,6 +270,7 @@ QImage decodeHeifContext(heif_context *ctx, const QString &sequenceFallbackPath,
             if (categoryOut) *categoryOut = LoadErrorCategory::Corrupt;
             return QImage();
         }
+#endif
         if (errorOut) *errorOut = QCoreApplication::translate("HeifLoader", "libheif 获取主图像失败：%1").arg(QString::fromUtf8(err.message));
         if (categoryOut) *categoryOut = LoadErrorCategory::Corrupt;
         heif_context_free(ctx);
@@ -332,7 +339,14 @@ QImage decodeHeifContext(heif_context *ctx, const QString &sequenceFallbackPath,
     }
 
     size_t stride = 0;
+#if LIBHEIF_HAVE_VERSION(1, 19, 0)
     const uint8_t *data = heif_image_get_plane_readonly2(img, heif_channel_interleaved, &stride);
+#else
+    // libheif 1.17 只有 readonly1（readonly2 是 1.19 起带位深语义的新接口）。
+    int strideI = 0;
+    const uint8_t *data = heif_image_get_plane_readonly(img, heif_channel_interleaved, &strideI);
+    stride = size_t(strideI > 0 ? strideI : 0);
+#endif
     const int w = heif_image_get_width(img, heif_channel_interleaved);
     const int h = heif_image_get_height(img, heif_channel_interleaved);
     const size_t minStride = (w > 0) ? static_cast<size_t>(w) * (highDepth ? 6u : 3u) : 0u;
@@ -451,6 +465,7 @@ QImage loadHeifImageFromData(const QByteArray &bytes, QString *errorOut, bool to
     return decodeHeifContext(ctx, QString(), errorOut, toneMapSdr, categoryOut);
 }
 
+#ifdef SOLEVIEW_HEIF_SEQUENCES
 bool hasHeifAnimation(const QString &path)
 {
     const QByteArray local = QFileInfo(path).absoluteFilePath().toUtf8();
@@ -526,7 +541,14 @@ bool loadHeifAnimationFrames(const QString &path, QVector<QImage> &frames,
             break;
         }
         size_t stride = 0;
-        const uint8_t *data = heif_image_get_plane_readonly2(img, heif_channel_interleaved, &stride);
+    #if LIBHEIF_HAVE_VERSION(1, 19, 0)
+    const uint8_t *data = heif_image_get_plane_readonly2(img, heif_channel_interleaved, &stride);
+#else
+    // libheif 1.17 只有 readonly1（readonly2 是 1.19 起带位深语义的新接口）。
+    int strideI = 0;
+    const uint8_t *data = heif_image_get_plane_readonly(img, heif_channel_interleaved, &strideI);
+    stride = size_t(strideI > 0 ? strideI : 0);
+#endif
         const int w = heif_image_get_width(img, heif_channel_interleaved);
         const int h = heif_image_get_height(img, heif_channel_interleaved);
         // 序列帧统一落地 RGBA8888：按 4 B/px 过尺寸/内存门限，避免低内存机器
@@ -560,6 +582,18 @@ bool loadHeifAnimationFrames(const QString &path, QVector<QImage> &frames,
     heif_context_free(ctx);
     return !frames.isEmpty();
 }
+#else
+// libheif < 1.19：没有序列/轨道 API，动画 HEIC 退化为「无动画」。
+bool hasHeifAnimation(const QString &)
+{
+    return false;
+}
+
+bool loadHeifAnimationFrames(const QString &, QVector<QImage> &, QVector<int> &, QString *)
+{
+    return false;
+}
+#endif
 #else
 QImage loadHeifImage(const QString &, QString *errorOut, bool, LoadErrorCategory *categoryOut)
 {

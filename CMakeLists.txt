@@ -7,12 +7,24 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 set(CMAKE_AUTOUIC ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Widgets Concurrent PrintSupport Network Svg LinguistTools)
+find_package(Qt6 REQUIRED COMPONENTS Widgets Concurrent PrintSupport Network Svg)
+# LinguistTools（lrelease）不是所有 Qt 发行渠道都随包提供：Qt 官方 linux_arm64
+# 官方二进制包就不带它。这里降级为可选——有则用 qt_add_translations，无则用
+# 系统 lrelease 手工产出 .qm 再打进同一套 :/i18n 资源，界面行为保持一致。
+find_package(Qt6 QUIET COMPONENTS LinguistTools)
 
 # PSD 图层解析：MolecularMatters/psd_sdk（BSD-2-Clause，与本项目 MIT 兼容）。
 # 自带 miniz，覆盖 RAW/RLE/ZIP/ZIP+Prediction、8/16/32bit、分组/蒙版/智能对象。
 # 只用它做二进制解析，渲染与可见性合成仍由本项目负责。
 add_subdirectory(third_party/psd_sdk)
+
+# 平台系统导入库（dwmapi/psapi/ole32/shell32/uuid/imm32/winmm/...）只在 Windows
+# 存在。集中成变量，主程序与测试目标共用；Linux/macOS 上留空，不产生 -l 项目。
+if(WIN32)
+    set(SOLEVIEW_WIN_LIBS dwmapi psapi ole32 shell32 uuid imm32)
+else()
+    set(SOLEVIEW_WIN_LIBS "")
+endif()
 
 # 图标资源脚本（win32）：exe 里必须有 RT_GROUP_ICON，否则安装后快捷方式/任务栏全白板
 if(WIN32)
@@ -276,6 +288,8 @@ add_executable(soleview WIN32
     src/PillToggle.h
     src/Chrome.cpp
     src/Chrome.h
+    src/EdgeResizer.cpp
+    src/EdgeResizer.h
     src/CtxMenu.cpp
     src/StyledMenu.cpp
     src/CtxMenu.h
@@ -362,9 +376,45 @@ set(QUIKVIEW_VERSION_RC "${SOLEVIEW_VERSION_RC}")
 message(STATUS "SoleView version ${PROJECT_VERSION} (installed as ${SOLEVIEW_VERSION_RC})")
 
 # 翻译：.ts → .qm，嵌入资源 :/i18n
-qt_add_translations(soleview
-    TS_FILES translations/soleview_en_US.ts translations/soleview_ko_KR.ts translations/soleview_ja_JP.ts translations/soleview_fr_FR.ts translations/soleview_de_DE.ts translations/soleview_es_ES.ts translations/soleview_ru_RU.ts translations/soleview_zh_TW.ts
-)
+set(SOLEVIEW_TS_FILES
+    translations/soleview_en_US.ts
+    translations/soleview_ko_KR.ts
+    translations/soleview_ja_JP.ts
+    translations/soleview_fr_FR.ts
+    translations/soleview_de_DE.ts
+    translations/soleview_es_ES.ts
+    translations/soleview_ru_RU.ts
+    translations/soleview_zh_TW.ts)
+
+if(Qt6LinguistTools_FOUND)
+    qt_add_translations(soleview TS_FILES ${SOLEVIEW_TS_FILES})
+else()
+    # 兜底路径：.qm 二进制格式跨 Qt 版本稳定，系统的 lrelease 编 6.x 的 .ts 没问题。
+    find_program(SOLEVIEW_LRELEASE NAMES lrelease6 lrelease
+                 HINTS "${Qt6_DIR}/../../../bin" /usr/lib/qt6/bin /usr/lib/qt6/libexec)
+    if(NOT SOLEVIEW_LRELEASE)
+        message(WARNING "既没有 Qt6 LinguistTools，也没有系统 lrelease：翻译将不会打包")
+    else()
+        set(SOLEVIEW_QM_FILES "")
+        set(SOLEVIEW_QM_DIR "${CMAKE_CURRENT_BINARY_DIR}/i18n")
+        file(MAKE_DIRECTORY "${SOLEVIEW_QM_DIR}")
+        foreach(_ts IN LISTS SOLEVIEW_TS_FILES)
+            get_filename_component(_stem "${_ts}" NAME_WE)
+            set(_qm "${SOLEVIEW_QM_DIR}/${_stem}.qm")
+            add_custom_command(OUTPUT "${_qm}"
+                COMMAND "${SOLEVIEW_LRELEASE}" "${CMAKE_CURRENT_SOURCE_DIR}/${_ts}" -qm "${_qm}"
+                DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${_ts}"
+                COMMENT "lrelease ${_stem}.ts")
+            list(APPEND SOLEVIEW_QM_FILES "${_qm}")
+        endforeach()
+        # LanguageRuntime 从 :/i18n/<name>.qm 装载，前缀与 qt_add_translations 一致。
+        qt_add_resources(soleview soleview_i18n
+            PREFIX "/i18n"
+            BASE "${SOLEVIEW_QM_DIR}"
+            FILES ${SOLEVIEW_QM_FILES})
+        message(STATUS "翻译由系统 lrelease 生成：${SOLEVIEW_LRELEASE}")
+    endif()
+endif()
 
 target_include_directories(soleview PRIVATE third_party/psd_sdk)
 if(LIBPNG_FOUND)
@@ -384,16 +434,23 @@ target_link_libraries(soleview PRIVATE
     # AppIcon::available() 为 false，界面回退无图标（不黑块、不崩溃）。
     Qt6::Svg
     Psd
-    dwmapi
-    # archreport 的进程峰值工作集（GetProcessMemoryInfo）走 psapi
-    psapi
-    # 原生 IFileOpenDialog / IFileDialogCustomize（2026-11-25 原生对话框替换单）
-    ole32
-    shell32
-    uuid
-    # 主窗口断开 IME（BUG-20261129-09 / #55）：ImmAssociateContext 在 imm32
-    imm32
 )
+
+# Windows 系统导入库。非 Windows 平台没有这些库，必须按平台条件链接，
+# 否则 Linux/macOS 会在链接阶段报「找不到 -ldwmapi」。
+if(WIN32)
+    target_link_libraries(soleview PRIVATE
+        dwmapi
+        # archreport 的进程峰值工作集（GetProcessMemoryInfo）走 psapi
+        psapi
+        # 原生 IFileOpenDialog / IFileDialogCustomize（2026-11-25 原生对话框替换单）
+        ole32
+        shell32
+        uuid
+        # 主窗口断开 IME（BUG-20261129-09 / #55）：ImmAssociateContext 在 imm32
+        imm32
+    )
+endif()
 
 soleview_reset_integrity_label(soleview)
 soleview_enable_rar(soleview)
@@ -1152,7 +1209,7 @@ if(BUILD_TESTING)
         src/AppIcon.cpp)
     target_include_directories(soleview-ctxmenu-mouse-click-test PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR}/shared)
     # UiStyle::polishMenu 走 DwmSetWindowAttribute（磨砂材质），必须链 dwmapi。
-    target_link_libraries(soleview-ctxmenu-mouse-click-test PRIVATE Qt6::Widgets Qt6::Svg Qt6::Gui dwmapi)
+    target_link_libraries(soleview-ctxmenu-mouse-click-test PRIVATE Qt6::Widgets Qt6::Svg Qt6::Gui ${SOLEVIEW_WIN_LIBS})
     add_test(NAME ctxmenu-mouse-click.pure COMMAND soleview-ctxmenu-mouse-click-test)
     soleview_reset_integrity_label(soleview-ctxmenu-mouse-click-test)
 
@@ -1166,7 +1223,7 @@ if(BUILD_TESTING)
         src/MenuIcons.cpp
         src/AppIcon.cpp)
     target_include_directories(soleview-ctxmenu-width-test PRIVATE src ${CMAKE_CURRENT_SOURCE_DIR}/shared)
-    target_link_libraries(soleview-ctxmenu-width-test PRIVATE Qt6::Widgets Qt6::Svg Qt6::Gui dwmapi)
+    target_link_libraries(soleview-ctxmenu-width-test PRIVATE Qt6::Widgets Qt6::Svg Qt6::Gui ${SOLEVIEW_WIN_LIBS})
     add_test(NAME ctxmenu-width.pure COMMAND soleview-ctxmenu-width-test)
     soleview_reset_integrity_label(soleview-ctxmenu-width-test)
 

@@ -27,6 +27,7 @@
 #include "ImagePerf.h"
 
 class QFileDialog;
+class EdgeResizer;
 class PhotoFolderPanel;
 
 class ImageCanvas;
@@ -592,6 +593,8 @@ private:
     // 无法拖动」）。改为 show() 后主窗口保持可交互，关闭收尾走 finishSettings()。
     // QPointer 天然处理「用户点 × 已销毁」的悬空，重复 F5 也能识别已开着的实例。
     QPointer<QDialog> m_settingsDlg;
+    // 非 Windows：无边框窗口的边框缩放（Windows 由系统 WM_NCHITTEST 负责）。
+    EdgeResizer *m_edgeResizer = nullptr;
     QPointer<PhotoFolderPanel> m_photoFolderPanel;
     void finishSettings();   // 设置关闭后重放运行态（原 exec() 之后的收尾）
     // 打开设置时把运行态（有图、勾选、互斥当前值、可用性）一次性推给
