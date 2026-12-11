@@ -310,7 +310,7 @@ int main(int argc, char *argv[])
             return 2;
         }
         CompareWindow window;
-        window.resize(1280, 820);
+window.resize(1280, 820);
         window.show();
         window.loadImages(files.at(0), files.at(1));
 
@@ -342,7 +342,8 @@ int main(int argc, char *argv[])
     const bool debugRun = parser.isSet(settingsOpt) || parser.isSet(viewModeOpt)
                           || parser.isSet(smokeOpt) || parser.isSet(shotOpt)
                           || parser.isSet(shotUiOpt) || parser.isSet(shotDelayOpt)
-                          || parser.isSet(checkUpdateOpt) || parser.isSet(gpuCanvasOpt);
+                          || parser.isSet(checkUpdateOpt) || parser.isSet(gpuCanvasOpt)
+                          || !qEnvironmentVariableIsEmpty("SOLEVIEW_MENU_PROBE");
     // 单实例开关（设置页「不允许多个实例」，inverted：config/allow_multiple_instances）。
     // 默认键为 true = 允许多开（2026-11-12 定稿）；用户勾上该开关才写 false 启用单实例。
     // 关闭时 serverKey 留空，下方 `if (!serverKey.isEmpty())` 分支天然不监听、不转发。
@@ -410,6 +411,13 @@ int main(int argc, char *argv[])
     PerfProbe::mark(PerfProbe::StartupSequence, "startup-defer-paint", deferPaint ? "1" : "0");
     if (deferPaint) {
         window.setUpdatesEnabled(false);
+    }
+    // 菜单宽度探针：建窗后立即导出并退出，不进事件循环、不触发首绘。
+    if (const QString menuProbe = qEnvironmentVariable("SOLEVIEW_MENU_PROBE"); !menuProbe.isEmpty()) {
+        QFile out(menuProbe);
+        if (out.open(QIODevice::WriteOnly | QIODevice::Text))
+            out.write(window.menuProbeReport().toUtf8());
+        return 0;
     }
     window.show();
     // P1 关闭竞态验收钩子（仅显式环境变量）：在首建任务仍在飞时走真实 close()。

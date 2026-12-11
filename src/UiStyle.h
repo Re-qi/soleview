@@ -524,7 +524,7 @@ QWidget { color: #f2f2f2; }
 
 QMenu { background: @menuBg@; color: @menuText@;
         border-radius: 8px; padding: 4px; }
-QMenu::item { height: 32px; padding: 0 18px 0 26px; border-radius: 6px; font-size: 14px; }
+QMenu::item { height: 32px; padding: 0 12px 0 26px; border-radius: 6px; font-size: 14px; }
 QMenu::item:selected { background: @menuHover@; }
 QMenu::item:disabled { color: @menuDisabled@; }
 QMenu::separator { height: 1px; background: @menuSep@; margin: 4px 7px; }
@@ -640,7 +640,7 @@ QWidget { color: #1b1b1b; }
 
 QMenu { background: @menuBg@; color: @menuText@;
         border-radius: 8px; padding: 4px; }
-QMenu::item { height: 32px; padding: 0 18px 0 26px; border-radius: 6px; font-size: 14px; }
+QMenu::item { height: 32px; padding: 0 12px 0 26px; border-radius: 6px; font-size: 14px; }
 QMenu::item:selected { background: @menuHover@; color: @menuText@; }
 QMenu::item:disabled { color: @menuDisabled@; }
 QMenu::separator { height: 1px; background: @menuSep@; margin: 4px 7px; }
