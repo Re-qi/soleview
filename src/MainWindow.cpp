@@ -3533,6 +3533,26 @@ void MainWindow::openCompareWindow()
     win->loadImages(left, right);
 }
 
+QString MainWindow::menuProbeReport()
+{
+    QMenu *menu = buildHamburgerMenu();
+    QStringList lines;
+    std::function<void(QMenu *, int)> dump = [&](QMenu *m, int depth) {
+        const QString name = m->title().isEmpty() ? QStringLiteral("root") : m->title();
+        lines << QStringLiteral("%1%2: hint=%3 qt=%4")
+                     .arg(QString(depth * 2, QLatin1Char(' ')), name)
+                     .arg(m->sizeHint().width())
+                     .arg(m->QMenu::sizeHint().width());
+        for (QAction *a : m->actions()) {
+            if (QMenu *sub = a->menu())
+                dump(sub, depth + 1);
+        }
+    };
+    dump(menu, 0);
+    menu->deleteLater();
+    return lines.join(QLatin1Char('\n')) + QLatin1Char('\n');
+}
+
 // 三横菜单：完整一级信息架构。每次弹出重建，勾选态全部取真实运行态；
 // 顶栏下拉与三横菜单共用同一批 QAction / 槽，不复制业务逻辑。
 QMenu *MainWindow::buildHamburgerMenu()
@@ -3614,16 +3634,16 @@ QMenu *MainWindow::buildHamburgerMenu()
         aFirst->setProperty("appmenu.id", QLatin1String("nav_first"));
         auto *aLast = addMenuItem(view, tr("末尾图片"), QStringLiteral("End"), [this]() { onLast(); });
         aLast->setProperty("appmenu.id", QLatin1String("nav_last"));
-        auto *aNext10 = addMenuItem(view, tr("向下 10 张图片"), QStringLiteral("Ctrl+PageDown"),
+        auto *aNext10 = addMenuItem(view, tr("向下 10 张"), QStringLiteral("Ctrl+PgDn"),
                                     [this]() { onNext10(); });
         aNext10->setProperty("appmenu.id", QLatin1String("nav_next10"));
-        auto *aPrev10 = addMenuItem(view, tr("向上 10 张图片"), QStringLiteral("Ctrl+PageUp"),
+        auto *aPrev10 = addMenuItem(view, tr("向上 10 张"), QStringLiteral("Ctrl+PgUp"),
                                    [this]() { onPrev10(); });
         aPrev10->setProperty("appmenu.id", QLatin1String("nav_prev10"));
-        auto *aRandBack = addMenuItem(view, tr("向后随机转到某张图片"), QStringLiteral("Ctrl+Alt+PageDown"),
+        auto *aRandBack = addMenuItem(view, tr("随机上一张"), QStringLiteral("Ctrl+Alt+PgDn"),
                                      [this]() { onJumpRandom(true); });
         aRandBack->setProperty("appmenu.id", QLatin1String("nav_rand_back"));
-        auto *aRandFwd = addMenuItem(view, tr("向前随机转到某张图片"), QStringLiteral("Ctrl+Alt+PageUp"),
+        auto *aRandFwd = addMenuItem(view, tr("随机下一张"), QStringLiteral("Ctrl+Alt+PgUp"),
                                      [this]() { onJumpRandom(false); });
         aRandFwd->setProperty("appmenu.id", QLatin1String("nav_rand_fwd"));
         auto *aNextFolder = addMenuItem(view, tr("下一个文件夹"), QStringLiteral("]"),

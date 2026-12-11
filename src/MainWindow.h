@@ -95,6 +95,9 @@ public:
     void openFileFitting(const QString &path);
     // #16 首版：用当前图 + 另选一张打开双图对比窗口。
     void openCompareWindow();
+    // 菜单宽度探针（SOLEVIEW_MENU_PROBE）：导出汉堡菜单及各级子菜单的
+    // sizeHint / Qt 原生 sizeHint，用于定位宽度是被内容还是被 Qt 口径撑开。
+    QString menuProbeReport();
     // 冷开首绘策略：当前目标是否有「快速视口预览」通道（JPEG/PNG/WebP 等）。
     // true 时 main() 才在 show() 期间暂停重绘等首帧；其它格式保持原节奏。
     bool startupPaintDeferralWanted() const
