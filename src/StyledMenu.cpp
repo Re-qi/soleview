@@ -163,20 +163,22 @@ QString StyledMenu::actionToolTip(const QAction *a, const QRect &row,
     }
     qreal shortcutRight = arrowRight > 0 ? arrowRight - kArrowW - 6
                                          : menuRight - kIconPadX;
+    // #105：无快捷键行不再让出快捷键列，标签可用到右缘（或箭头左侧）。
+    const bool hasShortcut = shortcutCol && !shortcut.isEmpty();
     qreal shortcutLeft = 0;
-    if (shortcutCol) {
+    if (hasShortcut) {
         const int sw = qMax(kMinShortcutW, fmS.horizontalAdvance(shortcut) + 10);
         shortcutLeft = shortcutRight - sw;
     }
-    qreal labelRight = shortcutCol ? shortcutLeft - 6 : shortcutRight - 6;
-    if (!shortcutCol && (a->isCheckable() || hasFlag(a, kRadioProp))) {
+    qreal labelRight = hasShortcut ? shortcutLeft - 6 : shortcutRight - 6;
+    if (!hasShortcut && (a->isCheckable() || hasFlag(a, kRadioProp))) {
         labelRight -= 18;   // 勾/点列预留（与 sizeHint 的 18px 同口径）
     }
     const int labelAvail = qMax(0, int(labelRight - x));
-    const int scAvail = qMax(0, int(shortcutRight - shortcutLeft));
+    const int scAvail = hasShortcut ? qMax(0, int(shortcutRight - shortcutLeft)) : 0;
     const bool labelTrunc = labelAvail > 0
         && fmL.elidedText(label, Qt::ElideRight, labelAvail) != label;
-    const bool scTrunc = shortcutCol && !shortcut.isEmpty()
+    const bool scTrunc = hasShortcut
         && fmS.elidedText(shortcut, Qt::ElideRight, scAvail) != shortcut;
 
     QString tip;
@@ -202,8 +204,11 @@ int StyledMenu::contentWidth(const QList<QAction *> &acts, bool shortcutCol, boo
         if (a->isCheckable() || hasFlag(a, kRadioProp)) {
             w += 18;   // 勾/点列
         }
-        if (shortcutCol) {
-            w += qMax(kMinShortcutW, fmS.horizontalAdvance(displayShortcut(a)) + 10);
+        // #105：只有真正带快捷键的行才让出快捷键列。旧口径按「整张菜单含快捷键」
+        // 给每一行都加 ≥76px，长文本行被白撑宽（实测 420px vs Qt 原生 256px）。
+        const QString shortcut = displayShortcut(a);
+        if (shortcutCol && !shortcut.isEmpty()) {
+            w += qMax(kMinShortcutW, fmS.horizontalAdvance(shortcut) + 10);
         }
         if (arrowCol && a->menu()) {
             w += kArrowW + 6;
@@ -380,8 +385,10 @@ void StyledMenu::paintRows(QPainter &p)
             arrowRight = menuRight - kIconPadX;
         }
         qreal shortcutRight = arrowRight > 0 ? arrowRight - kArrowW - 6 : menuRight - kIconPadX;
+        // #105：快捷键列只属于带快捷键的行；无快捷键行把这段宽度还给标签。
+        const bool hasShortcut = shortcutCol && !shortcut.isEmpty();
         qreal shortcutLeft = 0;
-        if (shortcutCol) {
+        if (hasShortcut) {
             const int sw = qMax(kMinShortcutW, fmS.horizontalAdvance(shortcut) + 10);
             shortcutLeft = shortcutRight - sw;
         }
@@ -399,8 +406,8 @@ void StyledMenu::paintRows(QPainter &p)
         p.setPen(enabled ? colText : colDisabled);
         // 列宽预算：先扣快捷键列实占宽度；无快捷键列时给勾/点列预留。超长按右省略，
         // 完整文本由菜单原生 tooltip 通道给出（showEvent 按同口径判定后挂到 action）。
-        qreal labelRight = shortcutCol ? shortcutLeft - 6 : shortcutRight - 6;
-        if (!shortcutCol && (a->isCheckable() || hasFlag(a, kRadioProp))) {
+        qreal labelRight = hasShortcut ? shortcutLeft - 6 : shortcutRight - 6;
+        if (!hasShortcut && (a->isCheckable() || hasFlag(a, kRadioProp))) {
             labelRight -= 18;
         }
         const int labelAvail = qMax(0, int(labelRight - x));
@@ -415,14 +422,14 @@ void StyledMenu::paintRows(QPainter &p)
         // 勾 / 单选点：仅勾选中的行绘制，位置在快捷键列左侧独立列
         //（无快捷键列时贴右缘）
         if (a->isCheckable() && a->isChecked()) {
-            const qreal markX = shortcutCol && shortcutLeft > 0 ? shortcutLeft - 6 : shortcutRight - 10;
+            const qreal markX = hasShortcut && shortcutLeft > 0 ? shortcutLeft - 6 : shortcutRight - 10;
             const bool radio = context ? hasFlag(a, kRadioProp)
                                        : a->actionGroup() && a->actionGroup()->isExclusive();
             drawCheck(p, QPointF(markX, row.center().y()), enabled ? colText : colDisabled, radio);
         }
 
         // 快捷键（12px 右对齐；超长按列宽右省略，完整文本走 tooltip）
-        if (shortcutCol && !shortcut.isEmpty()) {
+        if (hasShortcut) {
             p.setFont(fShort);
             p.setPen(enabled ? shortcutColor() : colDisabled);
             const int scAvail = qMax(0, int(shortcutRight - shortcutLeft));
