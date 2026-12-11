@@ -2,6 +2,7 @@
 
 #include "ArchiveKinds.h"
 #include "CommandCatalog.h"
+#include "CompareWindow.h"
 #include "DecodeLimits.h"
 #include "DecodeService.h"
 #include "DirWatchPolicy.h"
@@ -297,7 +298,7 @@ StyledMenu *makeHamburgerMenu(QWidget *parent, int minWidth, bool nested = false
 
 StyledMenu *addHamburgerSubmenu(StyledMenu *parent, const QString &title, const char *icon)
 {
-    auto *menu = makeHamburgerMenu(parent, 238, /*nested=*/true);
+    auto *menu = makeHamburgerMenu(parent, 220, /*nested=*/true);
     menu->setTitle(title);
     parent->setActionIcon(parent->addMenu(menu), icon);
     return menu;
@@ -1666,7 +1667,7 @@ void MainWindow::showDockMoreMenu(const QPoint &globalPos)
         m_dockMoreMenu = nullptr;
     }
     const QVector<int> hidden = m_control->hiddenActionIds();
-    auto *menu = makeHamburgerMenu(this, 248);
+    auto *menu = makeHamburgerMenu(this, 232);   // #105：底岛更多菜单同步收窄
     // 底岛自己的弹层：keepVisible 只认这个标记，不被画布右键/设置页下拉误唤醒。
     menu->setProperty("dockOwnedPopup", true);
     m_dockMoreMenu = menu;
@@ -3269,7 +3270,7 @@ QMenu *MainWindow::buildBrowseMenu()
 // 幻灯片放映：停止放映 + 1~9 秒（Ctrl+1~9）+ 10/15/20/25/30/60/90 秒 + 循环 + 随机（19 项）
 QMenu *MainWindow::buildSlideshowMenu(StyledMenu *parentMenu)
 {
-    StyledMenu *styled = parentMenu ? makeHamburgerMenu(parentMenu, 238, /*nested=*/true) : nullptr;
+    StyledMenu *styled = parentMenu ? makeHamburgerMenu(parentMenu, 220, /*nested=*/true) : nullptr;
     QMenu *menu = styled ? static_cast<QMenu *>(styled) : new QMenu(this);
     auto style = [menu, styled](QAction *a, const char *icon) {
         if (styled)
@@ -3411,7 +3412,7 @@ bool MainWindow::transferCurrentToFolder(const QString &cfgKey, bool moveFile, Q
 
 QMenu *MainWindow::buildCopytoMenu(StyledMenu *parentMenu)
 {
-    StyledMenu *styled = parentMenu ? makeHamburgerMenu(parentMenu, 238, /*nested=*/true) : nullptr;
+    StyledMenu *styled = parentMenu ? makeHamburgerMenu(parentMenu, 220, /*nested=*/true) : nullptr;
     QMenu *menu = styled ? static_cast<QMenu *>(styled) : new QMenu(this);
     auto style = [styled](QAction *a, const char *icon) {
         if (styled)
@@ -3510,11 +3511,33 @@ QMenu *MainWindow::buildSystemMenu()
     return menu;
 }
 
+// #16 首版：当前图作为 A，另选一张作为 B，开独立对比窗口。
+void MainWindow::openCompareWindow()
+{
+    QString left = m_currentPath;
+    if (left.isEmpty()) {
+        left = QFileDialog::getOpenFileName(this, tr("选择左图"));
+        if (left.isEmpty())
+            return;
+    }
+    const QString right = QFileDialog::getOpenFileName(
+        this, tr("选择右图"), QFileInfo(left).absolutePath(),
+        tr("图片 (*.jpg *.jpeg *.png *.bmp *.gif *.webp *.tif *.tiff);;所有文件 (*)"));
+    if (right.isEmpty())
+        return;
+
+    auto *win = new CompareWindow(nullptr);
+    win->setAttribute(Qt::WA_DeleteOnClose);
+    win->resize(1280, 820);
+    win->show();
+    win->loadImages(left, right);
+}
+
 // 三横菜单：完整一级信息架构。每次弹出重建，勾选态全部取真实运行态；
 // 顶栏下拉与三横菜单共用同一批 QAction / 槽，不复制业务逻辑。
 QMenu *MainWindow::buildHamburgerMenu()
 {
-    auto *menu = makeHamburgerMenu(this, 256);
+    auto *menu = makeHamburgerMenu(this, 232);   // #105：汉堡主菜单 256 → 232
 
     // —— 文件 ——
     // 打印固定在汉堡菜单**根级**的文件段：三横菜单的显隐不读 config/appmenu/*
@@ -3624,6 +3647,10 @@ QMenu *MainWindow::buildHamburgerMenu()
                                        [this]() { togglePsdLayers(); });
     layers->setEnabled(m_psdDoc.valid());
     view->setActionIcon(layers, "layers");
+    // #16 首版：当前图 + 另选一张，开并排对比窗口（同步缩放/平移）。
+    QAction *compare = addMenuItem(view, tr("双图对比…"), QStringLiteral("Ctrl+Shift+D"),
+                                   [this]() { openCompareWindow(); });
+    view->setActionIcon(compare, "browse");
     // #69：与底栏/右键/底栏「更多」共用同一图标家族（全屏四角、无边框单方框）。
     QAction *viewFullscreen = addMenuItem(view, tr("全屏"), QStringLiteral("F11"),
                                           [this]() { toggleFullscreen(); });
@@ -3810,7 +3837,7 @@ QMenu *MainWindow::buildContextMenu()
     // 子菜单：先填充，非空才挂进父级（空组整个入口省略，规格 §可见性）
     auto newSub = [this, menu]() -> StyledMenu * {
         auto *m = new StyledMenu(menu);
-        m->setMinWidth(238);
+        m->setMinWidth(220);   // #105：右键子菜单 238 → 220
         return m;
     };
     // 复用既有动作（勾选/禁用/键位真实）；radio = 单选点标记；id = 探针按 id 寻址
