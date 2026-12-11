@@ -145,6 +145,38 @@ void runTooltipCase(QWidget *host)
     QApplication::processEvents();
 }
 
+// #105 回归：菜单里只要有一行带快捷键，旧口径就给每一行都加 ≥76px 快捷键列，
+// 长文本行被白撑宽。无快捷键行不再让位后，混合菜单宽度应与「同一张菜单去掉
+// 快捷键」一致（差值只允许来自 Qt 原生口径的几像素抖动）。
+void runNoShortcutInflationCase(QWidget *host)
+{
+    std::printf("\n=== #105 no-shortcut row inflation ===\n");
+    const QString longLabel = QStringLiteral("这是一个比较长的菜单项用于验证省略与右边界");
+    auto build = [&](bool withShortcut) {
+        auto *m = new StyledMenu(host);
+        addRow(m, QStringLiteral("long"), longLabel);
+        addRow(m, QStringLiteral("save"), QStringLiteral("保存"),
+               withShortcut ? QStringLiteral("Ctrl+S") : QString());
+        UiStyle::polishMenu(m);
+        m->popup(host->mapToGlobal(QPoint(40, 40)));
+        QApplication::processEvents();
+        return m;
+    };
+    StyledMenu *withSc = build(true);
+    StyledMenu *withoutSc = build(false);
+    const int wWith = withSc->sizeHint().width();
+    const int wWithout = withoutSc->sizeHint().width();
+    std::printf("mixed: withShortcut=%d withoutShortcut=%d\n", wWith, wWithout);
+    check(qAbs(wWith - wWithout) <= 4, "无快捷键行不再白留快捷键列（#105）");
+    allRowsWithinWindow(withSc, "混合菜单所有行仍在窗口内（#98 不回退）");
+
+    withSc->close();
+    withoutSc->close();
+    withSc->deleteLater();
+    withoutSc->deleteLater();
+    QApplication::processEvents();
+}
+
 QList<QAction *> makeQuick(CtxMenu *menu, int cells)
 {
     QList<QAction *> quick;
@@ -237,6 +269,7 @@ int main(int argc, char **argv)
 
     runStyledMenuCase(&host);
     runTooltipCase(&host);
+    runNoShortcutInflationCase(&host);
     runCtxMenuCase(&host, 0);
     runCtxMenuCase(&host, 1);
     runCtxMenuCase(&host, 4);

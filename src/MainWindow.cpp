@@ -297,7 +297,7 @@ StyledMenu *makeHamburgerMenu(QWidget *parent, int minWidth, bool nested = false
 
 StyledMenu *addHamburgerSubmenu(StyledMenu *parent, const QString &title, const char *icon)
 {
-    auto *menu = makeHamburgerMenu(parent, 238, /*nested=*/true);
+    auto *menu = makeHamburgerMenu(parent, 220, /*nested=*/true);
     menu->setTitle(title);
     parent->setActionIcon(parent->addMenu(menu), icon);
     return menu;
@@ -1665,7 +1665,7 @@ void MainWindow::showDockMoreMenu(const QPoint &globalPos)
         m_dockMoreMenu = nullptr;
     }
     const QVector<int> hidden = m_control->hiddenActionIds();
-    auto *menu = makeHamburgerMenu(this, 248);
+    auto *menu = makeHamburgerMenu(this, 232);   // #105：底岛更多菜单同步收窄
     // 底岛自己的弹层：keepVisible 只认这个标记，不被画布右键/设置页下拉误唤醒。
     menu->setProperty("dockOwnedPopup", true);
     m_dockMoreMenu = menu;
@@ -3268,7 +3268,7 @@ QMenu *MainWindow::buildBrowseMenu()
 // 幻灯片放映：停止放映 + 1~9 秒（Ctrl+1~9）+ 10/15/20/25/30/60/90 秒 + 循环 + 随机（19 项）
 QMenu *MainWindow::buildSlideshowMenu(StyledMenu *parentMenu)
 {
-    StyledMenu *styled = parentMenu ? makeHamburgerMenu(parentMenu, 238, /*nested=*/true) : nullptr;
+    StyledMenu *styled = parentMenu ? makeHamburgerMenu(parentMenu, 220, /*nested=*/true) : nullptr;
     QMenu *menu = styled ? static_cast<QMenu *>(styled) : new QMenu(this);
     auto style = [menu, styled](QAction *a, const char *icon) {
         if (styled)
@@ -3410,7 +3410,7 @@ bool MainWindow::transferCurrentToFolder(const QString &cfgKey, bool moveFile, Q
 
 QMenu *MainWindow::buildCopytoMenu(StyledMenu *parentMenu)
 {
-    StyledMenu *styled = parentMenu ? makeHamburgerMenu(parentMenu, 238, /*nested=*/true) : nullptr;
+    StyledMenu *styled = parentMenu ? makeHamburgerMenu(parentMenu, 220, /*nested=*/true) : nullptr;
     QMenu *menu = styled ? static_cast<QMenu *>(styled) : new QMenu(this);
     auto style = [styled](QAction *a, const char *icon) {
         if (styled)
@@ -3513,7 +3513,7 @@ QMenu *MainWindow::buildSystemMenu()
 // 顶栏下拉与三横菜单共用同一批 QAction / 槽，不复制业务逻辑。
 QMenu *MainWindow::buildHamburgerMenu()
 {
-    auto *menu = makeHamburgerMenu(this, 256);
+    auto *menu = makeHamburgerMenu(this, 232);   // #105：汉堡主菜单 256 → 232
 
     // —— 文件 ——
     // 打印固定在汉堡菜单**根级**的文件段：三横菜单的显隐不读 config/appmenu/*
@@ -3809,7 +3809,7 @@ QMenu *MainWindow::buildContextMenu()
     // 子菜单：先填充，非空才挂进父级（空组整个入口省略，规格 §可见性）
     auto newSub = [this, menu]() -> StyledMenu * {
         auto *m = new StyledMenu(menu);
-        m->setMinWidth(238);
+        m->setMinWidth(220);   // #105：右键子菜单 238 → 220
         return m;
     };
     // 复用既有动作（勾选/禁用/键位真实）；radio = 单选点标记；id = 探针按 id 寻址
