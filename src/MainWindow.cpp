@@ -2,6 +2,7 @@
 
 #include "ArchiveKinds.h"
 #include "CommandCatalog.h"
+#include "CompareWindow.h"
 #include "DecodeLimits.h"
 #include "DecodeService.h"
 #include "DirWatchPolicy.h"
@@ -3509,6 +3510,28 @@ QMenu *MainWindow::buildSystemMenu()
     return menu;
 }
 
+// #16 首版：当前图作为 A，另选一张作为 B，开独立对比窗口。
+void MainWindow::openCompareWindow()
+{
+    QString left = m_currentPath;
+    if (left.isEmpty()) {
+        left = QFileDialog::getOpenFileName(this, tr("选择左图"));
+        if (left.isEmpty())
+            return;
+    }
+    const QString right = QFileDialog::getOpenFileName(
+        this, tr("选择右图"), QFileInfo(left).absolutePath(),
+        tr("图片 (*.jpg *.jpeg *.png *.bmp *.gif *.webp *.tif *.tiff);;所有文件 (*)"));
+    if (right.isEmpty())
+        return;
+
+    auto *win = new CompareWindow(nullptr);
+    win->setAttribute(Qt::WA_DeleteOnClose);
+    win->resize(1280, 820);
+    win->show();
+    win->loadImages(left, right);
+}
+
 // 三横菜单：完整一级信息架构。每次弹出重建，勾选态全部取真实运行态；
 // 顶栏下拉与三横菜单共用同一批 QAction / 槽，不复制业务逻辑。
 QMenu *MainWindow::buildHamburgerMenu()
@@ -3623,6 +3646,10 @@ QMenu *MainWindow::buildHamburgerMenu()
                                        [this]() { togglePsdLayers(); });
     layers->setEnabled(m_psdDoc.valid());
     view->setActionIcon(layers, "layers");
+    // #16 首版：当前图 + 另选一张，开并排对比窗口（同步缩放/平移）。
+    QAction *compare = addMenuItem(view, tr("双图对比…"), QStringLiteral("Ctrl+Shift+D"),
+                                   [this]() { openCompareWindow(); });
+    view->setActionIcon(compare, "browse");
     // #69：与底栏/右键/底栏「更多」共用同一图标家族（全屏四角、无边框单方框）。
     QAction *viewFullscreen = addMenuItem(view, tr("全屏"), QStringLiteral("F11"),
                                           [this]() { toggleFullscreen(); });

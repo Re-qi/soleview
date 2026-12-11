@@ -25,6 +25,7 @@
 #include "HdrExrDecode.h"
 #include "LanguageRuntime.h"
 #include "BootPreloader.h"
+#include "CompareWindow.h"
 #include "MainWindow.h"
 #include "PyramidEngine.h"
 #include "Theme.h"
@@ -241,6 +242,10 @@ int main(int argc, char *argv[])
                                          QStringLiteral("Write version-comparison self-test to <out.txt>"),
                                          QStringLiteral("out"));
     parser.addOption(updateSelftestOpt);
+    // #16 首版：双图并排对比（--compare A B），不建主窗口。
+    QCommandLineOption compareOpt(QStringLiteral("compare"),
+                                  QStringLiteral("Open side-by-side compare window with two files"));
+    parser.addOption(compareOpt);
     parser.addPositionalArgument(QStringLiteral("file"), QStringLiteral("Image file to open"));
     parser.process(app);
 
@@ -281,6 +286,38 @@ int main(int argc, char *argv[])
         if (out.open(QIODevice::WriteOnly | QIODevice::Text))
             out.write(lines.join(QLatin1Char('\n')).toUtf8() + '\n');
         return failed == 0 ? 0 : 1;
+    }
+
+    // #16 首版：双图并排对比。独立窗口、不建主窗口，也不参与单实例转发。
+    if (parser.isSet(compareOpt)) {
+        const QStringList files = parser.positionalArguments();
+        if (files.size() < 2) {
+            qCritical("--compare requires two image paths");
+            return 2;
+        }
+        CompareWindow window;
+        window.resize(1280, 820);
+        window.show();
+        window.loadImages(files.at(0), files.at(1));
+
+        // 离屏验收：PROBE 写尺寸/倍率/中心，SHOT 存窗口截图，然后退出。
+        const QString probe = qEnvironmentVariable("SOLEVIEW_COMPARE_PROBE");
+        const QString shot = qEnvironmentVariable("SOLEVIEW_COMPARE_SHOT");
+        if (!probe.isEmpty() || !shot.isEmpty()) {
+            QTimer::singleShot(1500, &window, [&window, probe, shot]() {
+                if (!shot.isEmpty())
+                    window.grab().save(shot);
+                if (!probe.isEmpty()) {
+                    QFile out(probe);
+                    if (out.open(QIODevice::WriteOnly | QIODevice::Text)) {
+                        out.write(window.smokeReport().toUtf8());
+                        out.write(window.syncSelfCheck().toUtf8());
+                    }
+                }
+                QCoreApplication::quit();
+            });
+        }
+        return app.exec();
     }
 
     // —— 单实例 ——
