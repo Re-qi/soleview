@@ -304,6 +304,18 @@ else
     exit 1
 fi
 
+# 组件随包本地源：staging 里带一份 zip + sha，安装版与便携 zip 都能离线装。
+# 只放压缩包，不放 exe；exe 仍只在勾选组件时由安装器从 _pano-payload/_live-payload 落盘。
+if [ -f "$OUT_DIR/soleview-pano-${VERSION}.zip" ] || [ -f "$OUT_DIR/soleview-live-${VERSION}.zip" ]; then
+    mkdir -p "$STAGE/components"
+fi
+if [ -f "$OUT_DIR/soleview-pano-${VERSION}.zip" ]; then
+    cp "$OUT_DIR/soleview-pano-${VERSION}.zip" "$OUT_DIR/soleview-pano-${VERSION}.zip.sha256" "$STAGE/components/"
+fi
+if [ -f "$OUT_DIR/soleview-live-${VERSION}.zip" ]; then
+    cp "$OUT_DIR/soleview-live-${VERSION}.zip" "$OUT_DIR/soleview-live-${VERSION}.zip.sha256" "$STAGE/components/"
+fi
+
 echo "[6/7] 生成安装清单 soleview-manifest.txt"
 # extensions/ 是可选组件载荷，不在主安装节里（soleview.nsi 用 /x 排除），
 # 清单是卸载时的删除依据，必须与「实际装了哪些文件」一致：把组件排除在外，
