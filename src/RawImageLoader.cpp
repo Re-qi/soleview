@@ -517,7 +517,14 @@ QImage loadRawImage(const QString &path, QString *errorOut, bool toneMapSdr,
     // 必须在 unpack/dcraw_process 之前设 cropbox（raw2image 阶段生效）。
     {
         const libraw_image_sizes_t &sz = raw.imgdata.sizes;
+        // LibRaw 0.21 起改成 raw_inset_crops[2]（带 aspect），0.21 之前是单个
+        // raw_inset_crop。Debian 11 / Ubuntu 22.04 这类发行版仍是 0.20，
+        // 直接按版本分支取第一个 crop。
+#if LIBRAW_VERSION >= 0x00150000
         const libraw_raw_inset_crop_t &inset = sz.raw_inset_crops[0];
+#else
+        const libraw_raw_inset_crop_t &inset = sz.raw_inset_crop;
+#endif
         unsigned cb[4] = {0, 0, 0, 0};
         if (computeRawInsetCropbox(int(sz.raw_width), int(sz.raw_height),
                                    int(sz.left_margin), int(sz.top_margin),
