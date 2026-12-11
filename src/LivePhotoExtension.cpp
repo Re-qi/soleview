@@ -1,6 +1,7 @@
 #include "LivePhotoExtension.h"
 
 #include "Config.h"
+#include "ExtensionPackage.h"
 #include "ZipArchive.h"
 
 #include <QCoreApplication>
@@ -186,11 +187,17 @@ QString LivePhotoExt::Manager::sourceUrl() const
         env = qgetenv("QUIKVIEW_LIVE_SOURCE");
     if (!env.isEmpty())
         return QString::fromUtf8(env).trimmed();
-    return Config::instance()
+    const QString configured = Config::instance()
         .settings()
         .value(QStringLiteral("config/ext/live_source"))
         .toString()
         .trimmed();
+    if (!configured.isEmpty())
+        return configured;
+    // 没配下载源：回退安装器随包放进 components\ 的本地包，离线也能装。
+    return ExtPackage::findLocalZip(QCoreApplication::applicationDirPath(),
+                                    QStringLiteral("soleview-live"),
+                                    QCoreApplication::applicationVersion());
 }
 
 bool LivePhotoExt::Manager::sourceConfigured() const

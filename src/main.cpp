@@ -26,7 +26,9 @@
 #include "LanguageRuntime.h"
 #include "BootPreloader.h"
 #include "CompareWindow.h"
+#include "LivePhotoExtension.h"
 #include "MainWindow.h"
+#include "PanoExtension.h"
 #include "PyramidEngine.h"
 #include "Theme.h"
 #include "UpdateChecker.h"
@@ -300,6 +302,18 @@ int main(int argc, char *argv[])
         if (out.open(QIODevice::WriteOnly | QIODevice::Text))
             out.write(lines.join(QLatin1Char('\n')).toUtf8() + '\n');
         return failed == 0 ? 0 : 1;
+    }
+
+    // 扩展安装源探针：打印两个组件当前解析到的源后退出（不建主窗口）。
+    if (const QString extProbe = qEnvironmentVariable("SOLEVIEW_EXT_PROBE"); !extProbe.isEmpty()) {
+        QFile out(extProbe);
+        if (out.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            out.write(QStringLiteral("pano=%1\nlive=%2\n")
+                          .arg(PanoExt::Manager::instance().sourceUrl(),
+                               LivePhotoExt::Manager::instance().sourceUrl())
+                          .toUtf8());
+        }
+        return 0;
     }
 
     // #16 首版：双图并排对比。独立窗口、不建主窗口，也不参与单实例转发。

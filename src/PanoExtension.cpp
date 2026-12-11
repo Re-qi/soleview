@@ -1,6 +1,7 @@
 #include "PanoExtension.h"
 
 #include "Config.h"
+#include "ExtensionPackage.h"
 #include "ZipArchive.h"
 
 #include <QCoreApplication>
@@ -189,11 +190,17 @@ QString PanoExt::Manager::sourceUrl() const
         env = qgetenv("QUIKVIEW_PANO_SOURCE");
     if (!env.isEmpty())
         return QString::fromUtf8(env).trimmed();
-    return Config::instance()
+    const QString configured = Config::instance()
         .settings()
         .value(QStringLiteral("config/ext/pano_source"))
         .toString()
         .trimmed();
+    if (!configured.isEmpty())
+        return configured;
+    // 没配下载源：回退安装器随包放进 components\ 的本地包，离线也能装。
+    return ExtPackage::findLocalZip(QCoreApplication::applicationDirPath(),
+                                    QStringLiteral("soleview-pano"),
+                                    QCoreApplication::applicationVersion());
 }
 
 bool PanoExt::Manager::sourceConfigured() const
