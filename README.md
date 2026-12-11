@@ -10,7 +10,7 @@ SoleView 是一款开源的 Windows 看图器，支持目录翻页、双页阅�
 > **Windows x64 下载** · 到[最新发布页](https://github.com/xdsT2/soleview/releases/latest)选择安装版或便携 ZIP。便携版解压即可运行，无需另装 Qt。
 > **官方网站**：[https://xdst2.github.io/soleview/](https://xdst2.github.io/soleview/) · **QQ 交流群**：`1134122173`
 
-> **0.8.2** 已发布：实况照片播放控制与逐帧选存（可选扩展组件）；超大图冷开提速约 3 倍（PNG 单遍流水线 + 静态 zlib-ng + 查表快 CRC32 + 多核并发读块）并新增冷开进度提示；设置页新增四档「性能预算」（低档 / 中档 / 高档 / 无限制，联动默认缓存大小，预算内 1:1 整图直出、超限无缝回落低内存流式加载）；已落盘大图瓦片内存未命中改后台异步并发读盘，消除快速平移 / 缩放卡顿；修复分块 TIFF 多核读块句柄池竞争、超大图 GPU 画布永久降级、后台建层覆盖编辑态、右键菜单关闭退出无响应与底部空黑底、Sony Lossless ARW 等 RAW 大黑边。完整清单见 [更新日志](CHANGELOG.md) 与 [v0.8.2 发布说明](https://github.com/xdsT2/soleview/releases/tag/v0.8.2)。
+> **0.9.1** 已发布：新增双图并排对比（同步缩放/平移）；菜单宽度收敛（子菜单 400→280 px）；360° 全景与实况照片组件默认安装，并随包提供本地源，设置页可离线安装；文件关联补齐到 110 种；超大图冷开继续提速（JPEG/BMP 早帧、条带 TIFF 提前装源、行带打包 v3 等）。完整清单见 [更新日志](CHANGELOG.md) 与 [v0.9.1 发布说明](https://github.com/xdsT2/soleview/releases/tag/v0.9.1)。
 
 ![SoleView 主窗口：顶部栏与底部控制胶囊浮在照片上](docs/screenshots/01-main.webp)
 

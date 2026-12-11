@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(SoleView VERSION 0.9.0.1 LANGUAGES CXX)
+project(SoleView VERSION 0.9.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -346,7 +346,6 @@ target_compile_definitions(soleview PRIVATE SOLEVIEW_VERSION="${PROJECT_VERSION}
 
 # beta 独立通道（release/0.9.0-beta）：应用名 / 配置目录 / 单实例键 / AppUserModelID
 # 与正式版隔离，允许与正式版并存。合入正式线前删除本块。
-target_compile_definitions(soleview PRIVATE SOLEVIEW_CHANNEL_BETA=1)
 
 # 数字版本（四段纯数字）只给安装包与 PE 版本资源用：VIProductVersion / FILEVERSION
 # 不接受 "0.4.0" 这种三段式，也不接受 -rc1 后缀。project(VERSION) 永远纯数字，

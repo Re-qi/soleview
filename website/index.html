@@ -6,8 +6,8 @@
 <title>SoleView · 开源 Windows 看图器</title>
 <meta name="description" content="SoleView 是一款开源的 Windows 看图器：文件夹秒开翻图、双页阅览、RAW / HEIC / AVIF / SVG 直读、EXIF 与直方图、ZIP/CBZ 压缩包浏览、批量转换与资源管理器集成。C++ 与 Qt 6 原生构建，MIT 许可证，零遥测。">
 <meta name="theme-color" content="#0b0d10">
-<link rel="icon" href="assets/img/favicon.svg?v=0.8.2-2" type="image/svg+xml">
-<link rel="stylesheet" href="assets/css/style.css?v=0.8.2-20261209">
+<link rel="icon" href="assets/img/favicon.svg?v=0.9.1-2" type="image/svg+xml">
+<link rel="stylesheet" href="assets/css/style.css?v=0.9.1-20261211">
 </head>
 <body>
 
@@ -16,11 +16,11 @@
     <div class="brand-group">
       <a class="brand" href="#top" aria-label="SoleView 首页">
         <span class="brand-mark" aria-hidden="true">
-          <img src="assets/img/favicon.svg?v=0.8.2-2" width="32" height="32" alt="">
+          <img src="assets/img/favicon.svg?v=0.9.1-2" width="32" height="32" alt="">
         </span>
         <span class="brand-text">SoleView</span>
       </a>
-      <a class="version-pill" id="header-version-pill" href="#updates" title="查看 GitHub 更新日志">v0.8.2</a>
+      <a class="version-pill" id="header-version-pill" href="#updates" title="查看 GitHub 更新日志">v0.9.1</a>
     </div>
 
     <nav class="nav" id="nav" aria-label="主导航">
@@ -58,9 +58,9 @@
       <div class="hero-copy">
         <a class="hero-badge" id="hero-release-badge" href="#updates">
           <span class="pulse-dot" aria-hidden="true"></span>
-          <span class="badge-ver" id="hero-badge-ver">v0.8.2 现已发布</span>
+          <span class="badge-ver" id="hero-badge-ver">v0.9.1 现已发布</span>
           <span class="badge-sep" aria-hidden="true">·</span>
-          <span class="badge-note" id="hero-badge-note">冷开提速 · 性能预算 · 实况照片 · 异步读盘</span>
+          <span class="badge-note" id="hero-badge-note">双图对比 · 菜单收窄 · 组件离线装 · 超大图提速</span>
           <span class="badge-arrow" aria-hidden="true">查看更新 →</span>
         </a>
 
@@ -72,7 +72,7 @@
         <div class="hero-actions">
           <a class="btn btn-primary btn-lg" id="hero-download-btn" href="#download">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0 4.5-4.5M12 15l-4.5-4.5M4 20h16"/></svg>
-            <span id="hero-download-label">下载 v0.8.2</span>
+            <span id="hero-download-label">下载 v0.9.1</span>
           </a>
           <a class="btn btn-ghost btn-lg" href="https://github.com/xdsT2/soleview" target="_blank" rel="noopener">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 0 0-3.16 19.49c.5.09.68-.22.68-.48v-1.7c-2.78.6-3.37-1.34-3.37-1.34-.45-1.16-1.11-1.47-1.11-1.47-.91-.62.07-.61.07-.61 1 .07 1.53 1.03 1.53 1.03.9 1.53 2.36 1.09 2.93.83.09-.65.35-1.09.63-1.34-2.22-.25-4.56-1.11-4.56-4.95 0-1.09.39-1.98 1.03-2.68-.1-.25-.45-1.27.1-2.64 0 0 .84-.27 2.75 1.02a9.4 9.4 0 0 1 5 0c1.91-1.29 2.75-1.02 2.75-1.02.55 1.37.2 2.39.1 2.64.64.7 1.03 1.59 1.03 2.68 0 3.85-2.34 4.7-4.57 4.95.36.31.68.92.68 1.85v2.74c0 .27.18.58.69.48A10 10 0 0 0 12 2Z"/></svg>
@@ -91,7 +91,7 @@
 
       <div class="hero-stage">
         <div class="window-frame hero-window">
-          <img id="hero-img" src="assets/img/v0.8.2/01-main.webp" width="1080" height="815" alt="SoleView v0.8.2 主窗口实机截图" fetchpriority="high">
+          <img id="hero-img" src="assets/img/v0.9.1/01-main.webp" width="1080" height="815" alt="SoleView v0.9.1 主窗口实机截图" fetchpriority="high">
           <button class="zoom-hint" id="hero-zoom-btn" type="button" aria-label="放大查看当前截图">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
             <span>放大细节</span>
@@ -134,7 +134,7 @@
             </div>
           </div>
           <div class="bento-visual">
-            <img src="assets/img/v0.8.2/12-overview.webp" width="1350" height="1019" alt="SoleView 图片总览网格" loading="lazy">
+            <img src="assets/img/v0.9.1/12-overview.webp" width="1350" height="1019" alt="SoleView 图片总览网格" loading="lazy">
           </div>
         </article>
 
@@ -217,14 +217,14 @@
               <li>Windows 原生「打开」对话框支持同框选文件或文件夹</li>
             </ul>
             <div class="spot-switchers" role="tablist" aria-label="切换视角 1">
-              <button class="spot-btn active" type="button" data-spotlight="spot-1" data-src="assets/img/v0.8.2/07-context-menu.webp" data-title="右键菜单" data-caption="Fluent 统一样式，图标与快捷键右省略对齐">右键菜单</button>
-              <button class="spot-btn" type="button" data-spotlight="spot-1" data-src="assets/img/v0.8.2/10-context-menu-settings.webp" data-title="查看器右键菜单配置" data-caption="大纲层级控制可见性，右侧即时预览菜单效果">大纲配置与预览</button>
-              <button class="spot-btn" type="button" data-spotlight="spot-1" data-src="assets/img/v0.8.2/17-archive.webp" data-title="压缩包直读" data-caption="ZIP / CBZ 压缩包内直接翻页，无需解压">压缩包直读</button>
+              <button class="spot-btn active" type="button" data-spotlight="spot-1" data-src="assets/img/v0.9.1/07-context-menu.webp" data-title="右键菜单" data-caption="Fluent 统一样式，图标与快捷键右省略对齐">右键菜单</button>
+              <button class="spot-btn" type="button" data-spotlight="spot-1" data-src="assets/img/v0.9.1/10-context-menu-settings.webp" data-title="查看器右键菜单配置" data-caption="大纲层级控制可见性，右侧即时预览菜单效果">大纲配置与预览</button>
+              <button class="spot-btn" type="button" data-spotlight="spot-1" data-src="assets/img/v0.9.1/17-archive.webp" data-title="压缩包直读" data-caption="ZIP / CBZ 压缩包内直接翻页，无需解压">压缩包直读</button>
             </div>
           </div>
           <div class="spotlight-media">
             <div class="window-frame spotlight-frame" id="spot-1">
-              <img src="assets/img/v0.8.2/07-context-menu.webp" width="1080" height="815" alt="SoleView 右键菜单实机截图" loading="lazy">
+              <img src="assets/img/v0.9.1/07-context-menu.webp" width="1080" height="815" alt="SoleView 右键菜单实机截图" loading="lazy">
             </div>
             <p class="spot-caption" id="spot-1-cap">Fluent 统一样式，图标与快捷键右省略对齐</p>
           </div>
@@ -242,16 +242,16 @@
               <li>双页模式自动并排相邻页面，兼容左/右翻向</li>
             </ul>
             <div class="spot-switchers" role="tablist" aria-label="切换视角 2">
-              <button class="spot-btn active" type="button" data-spotlight="spot-2" data-src="assets/img/v0.8.2/03-info.webp" data-title="图片信息与直方图" data-caption="EXIF 元数据与亮度直方图，按 Tab 快速呼出">图片信息</button>
-              <button class="spot-btn" type="button" data-spotlight="spot-2" data-src="assets/img/v0.8.2/05-zoom.webp" data-title="1:1 看像素" data-caption="滚轮平滑缩放与拖拽平移，保留原图清晰细节">1:1 看像素</button>
-              <button class="spot-btn" type="button" data-spotlight="spot-2" data-src="assets/img/v0.8.2/04-spread.webp" data-title="双页阅览" data-caption="相邻两页并排显示，适合画册与漫画">双页阅览</button>
-              <button class="spot-btn" type="button" data-spotlight="spot-2" data-src="assets/img/v0.8.2/16-print-preview.webp" data-title="打印预览" data-caption="纸张方向、打印模式与页边距实时预览">打印预览</button>
-              <button class="spot-btn" type="button" data-spotlight="spot-2" data-src="assets/img/v0.8.2/18-live-photo.webp" data-title="实况照片" data-caption="自动识别动图照片，一键播放原始片段">实况照片</button>
+              <button class="spot-btn active" type="button" data-spotlight="spot-2" data-src="assets/img/v0.9.1/03-info.webp" data-title="图片信息与直方图" data-caption="EXIF 元数据与亮度直方图，按 Tab 快速呼出">图片信息</button>
+              <button class="spot-btn" type="button" data-spotlight="spot-2" data-src="assets/img/v0.9.1/05-zoom.webp" data-title="1:1 看像素" data-caption="滚轮平滑缩放与拖拽平移，保留原图清晰细节">1:1 看像素</button>
+              <button class="spot-btn" type="button" data-spotlight="spot-2" data-src="assets/img/v0.9.1/04-spread.webp" data-title="双页阅览" data-caption="相邻两页并排显示，适合画册与漫画">双页阅览</button>
+              <button class="spot-btn" type="button" data-spotlight="spot-2" data-src="assets/img/v0.9.1/16-print-preview.webp" data-title="打印预览" data-caption="纸张方向、打印模式与页边距实时预览">打印预览</button>
+              <button class="spot-btn" type="button" data-spotlight="spot-2" data-src="assets/img/v0.9.1/18-live-photo.webp" data-title="实况照片" data-caption="自动识别动图照片，一键播放原始片段">实况照片</button>
             </div>
           </div>
           <div class="spotlight-media">
             <div class="window-frame spotlight-frame" id="spot-2">
-              <img src="assets/img/v0.8.2/03-info.webp" width="1080" height="815" alt="SoleView 图片信息与直方图截图" loading="lazy">
+              <img src="assets/img/v0.9.1/03-info.webp" width="1080" height="815" alt="SoleView 图片信息与直方图截图" loading="lazy">
             </div>
             <p class="spot-caption" id="spot-2-cap">EXIF 元数据与亮度直方图，按 Tab 快速呼出</p>
           </div>
@@ -269,15 +269,15 @@
               <li>可选安装 360° 全景查看组件，按需取用不臃肿</li>
             </ul>
             <div class="spot-switchers" role="tablist" aria-label="切换视角 3">
-              <button class="spot-btn active" type="button" data-spotlight="spot-3" data-src="assets/img/v0.8.2/09-settings.webp" data-title="Fluent 设置" data-caption="十大分类导航与统一 Switch 开关，支持全文搜索设置项">Fluent 设置</button>
-              <button class="spot-btn" type="button" data-spotlight="spot-3" data-src="assets/img/v0.8.2/08-convert.webp" data-title="批量格式转换" data-caption="支持 PNG / JPEG / BMP / WebP / TIFF 转换、裁剪与缩放">批量转换</button>
-              <button class="spot-btn" type="button" data-spotlight="spot-3" data-src="assets/img/v0.8.2/14-about.webp" data-title="关于 SoleView" data-caption="清晰展示版本号、MIT 开源协议与官方联系渠道">关于页</button>
-              <button class="spot-btn" type="button" data-spotlight="spot-3" data-src="assets/img/v0.8.2/19-perf-budget.webp" data-title="性能预算" data-caption="按设备选择解码预算与缓存，冷开速度更快">性能预算</button>
+              <button class="spot-btn active" type="button" data-spotlight="spot-3" data-src="assets/img/v0.9.1/09-settings.webp" data-title="Fluent 设置" data-caption="十大分类导航与统一 Switch 开关，支持全文搜索设置项">Fluent 设置</button>
+              <button class="spot-btn" type="button" data-spotlight="spot-3" data-src="assets/img/v0.9.1/08-convert.webp" data-title="批量格式转换" data-caption="支持 PNG / JPEG / BMP / WebP / TIFF 转换、裁剪与缩放">批量转换</button>
+              <button class="spot-btn" type="button" data-spotlight="spot-3" data-src="assets/img/v0.9.1/14-about.webp" data-title="关于 SoleView" data-caption="清晰展示版本号、MIT 开源协议与官方联系渠道">关于页</button>
+              <button class="spot-btn" type="button" data-spotlight="spot-3" data-src="assets/img/v0.9.1/19-perf-budget.webp" data-title="性能预算" data-caption="按设备选择解码预算与缓存，冷开速度更快">性能预算</button>
             </div>
           </div>
           <div class="spotlight-media">
             <div class="window-frame spotlight-frame" id="spot-3">
-              <img src="assets/img/v0.8.2/09-settings.webp" width="1068" height="784" alt="SoleView 设置窗口截图" loading="lazy">
+              <img src="assets/img/v0.9.1/09-settings.webp" width="1068" height="784" alt="SoleView 设置窗口截图" loading="lazy">
             </div>
             <p class="spot-caption" id="spot-3-cap">十大分类导航与统一 Switch 开关，支持全文搜索设置项</p>
           </div>
@@ -306,7 +306,7 @@
 
       <div class="gallery">
         <div class="gallery-stage">
-          <img id="gallery-img" src="assets/img/v0.8.2/02-thumbnails.webp" width="1080" height="815" alt="缩略图浏览">
+          <img id="gallery-img" src="assets/img/v0.9.1/02-thumbnails.webp" width="1080" height="815" alt="缩略图浏览">
           <button class="stage-btn prev" id="gallery-prev" type="button" aria-label="上一张">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>
           </button>
@@ -383,7 +383,7 @@
       <header class="section-head">
         <span class="eyebrow">获取安装包</span>
         <h2>下载 SoleView</h2>
-        <p class="section-sub" id="download-meta">v0.8.2 · 2026-12-09 · Windows 10 / 11 x64</p>
+        <p class="section-sub" id="download-meta">v0.9.1 · 2026-12-11 · Windows 10 / 11 x64</p>
       </header>
 
       <div class="download-grid">
@@ -392,12 +392,12 @@
             <h3>安装版</h3>
             <span class="dl-badge">推荐</span>
           </div>
-          <p>注册资源管理器缩略图与 SoleView 右键菜单，可选 360° 全景组件；安装与卸载均无需重启。</p>
+          <p>注册资源管理器缩略图与 SoleView 右键菜单；360° 全景与实况照片组件默认安装，可取消；安装与卸载均无需重启。</p>
           <div class="dl-meta-row">
-            <span class="file-name" id="dl-setup-name">SoleView-0.8.2-setup.exe</span>
-            <span class="file-size" id="dl-setup-size">31.9 MB</span>
+            <span class="file-name" id="dl-setup-name">SoleView-0.9.1-setup.exe</span>
+            <span class="file-size" id="dl-setup-size">32.5 MB</span>
           </div>
-          <a class="btn btn-primary" id="dl-setup-btn" href="https://github.com/xdsT2/soleview/releases/download/v0.8.2/SoleView-0.8.2-setup.exe">
+          <a class="btn btn-primary" id="dl-setup-btn" href="https://github.com/xdsT2/soleview/releases/download/v0.9.1/SoleView-0.9.1-setup.exe">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0 4.5-4.5M12 15l-4.5-4.5M4 20h16"/></svg>
             下载安装版
           </a>
@@ -410,10 +410,10 @@
           </div>
           <p>解压后直接运行，无需另装 Qt 运行库，配置自动保存在程序目录，适合随身携带。</p>
           <div class="dl-meta-row">
-            <span class="file-name" id="dl-zip-name">soleview-0.8.2-win64.zip</span>
-            <span class="file-size" id="dl-zip-size">45.6 MB</span>
+            <span class="file-name" id="dl-zip-name">soleview-0.9.1-win64.zip</span>
+            <span class="file-size" id="dl-zip-size">46.0 MB</span>
           </div>
-          <a class="btn btn-ghost" id="dl-zip-btn" href="https://github.com/xdsT2/soleview/releases/download/v0.8.2/soleview-0.8.2-win64.zip" target="_blank" rel="noopener">
+          <a class="btn btn-ghost" id="dl-zip-btn" href="https://github.com/xdsT2/soleview/releases/download/v0.9.1/soleview-0.9.1-win64.zip" target="_blank" rel="noopener">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0 4.5-4.5M12 15l-4.5-4.5M4 20h16"/></svg>
             下载便携包
           </a>
@@ -426,10 +426,10 @@
           </div>
           <p>下载后可使用 SHA-256 清单核对文件摘要，确认安装包未经篡改或损坏。</p>
           <div class="verify-cmd">
-            <code id="verify-cmd-text">Get-FileHash SoleView-0.8.2-setup.exe -Algorithm SHA256</code>
-            <button type="button" class="copy-mini-btn" id="verify-copy-btn" data-copy="Get-FileHash SoleView-0.8.2-setup.exe -Algorithm SHA256" aria-label="复制 PowerShell 校验命令">复制</button>
+            <code id="verify-cmd-text">Get-FileHash SoleView-0.9.1-setup.exe -Algorithm SHA256</code>
+            <button type="button" class="copy-mini-btn" id="verify-copy-btn" data-copy="Get-FileHash SoleView-0.9.1-setup.exe -Algorithm SHA256" aria-label="复制 PowerShell 校验命令">复制</button>
           </div>
-          <a class="btn btn-ghost" id="dl-sha-btn" href="https://github.com/xdsT2/soleview/releases/download/v0.8.2/SHA256SUMS.txt" target="_blank" rel="noopener">
+          <a class="btn btn-ghost" id="dl-sha-btn" href="https://github.com/xdsT2/soleview/releases/download/v0.9.1/SHA256SUMS.txt" target="_blank" rel="noopener">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 12l2 2 4-4"/><path d="M12 3l8 4v5c0 5-3.5 8.5-8 10-4.5-1.5-8-5-8-10V7l8-4Z"/></svg>
             下载 SHA256SUMS.txt
           </a>
@@ -438,7 +438,7 @@
 
       <div class="dl-footer-bar">
         <div class="dl-links">
-          <a id="dl-release-link" href="https://github.com/xdsT2/soleview/releases/tag/v0.8.2" target="_blank" rel="noopener">v0.8.2 GitHub 发布页 ↗</a>
+          <a id="dl-release-link" href="https://github.com/xdsT2/soleview/releases/tag/v0.9.1" target="_blank" rel="noopener">v0.9.1 GitHub 发布页 ↗</a>
           <span aria-hidden="true">·</span>
           <a href="https://github.com/xdsT2/soleview/releases" target="_blank" rel="noopener">全部历史版本</a>
           <span aria-hidden="true">·</span>
@@ -546,7 +546,7 @@
     <div class="footer-top">
       <div class="footer-brand">
         <span class="brand-mark" aria-hidden="true">
-          <img src="assets/img/favicon.svg?v=0.8.2-2" width="32" height="32" alt="">
+          <img src="assets/img/favicon.svg?v=0.9.1-2" width="32" height="32" alt="">
         </span>
         <div>
           <p class="footer-name">SoleView</p>
@@ -594,7 +594,7 @@
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>
   </button>
   <figure class="lb-figure">
-    <img id="lb-img" src="assets/img/v0.8.2/01-main.webp" alt="">
+    <img id="lb-img" src="assets/img/v0.9.1/01-main.webp" alt="">
     <figcaption id="lb-cap"></figcaption>
   </figure>
   <button class="lb-nav next" id="lb-next" type="button" aria-label="下一张截图">
@@ -604,6 +604,6 @@
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-<script src="assets/js/app.js?v=0.8.2-20261209"></script>
+<script src="assets/js/app.js?v=0.9.1-20261211"></script>
 </body>
 </html>

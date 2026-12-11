@@ -171,7 +171,7 @@
     if (!lightbox || !lbImg || !filteredShots.length) return;
     lbMode = "gallery";
     var shot = filteredShots[currentShotIdx] || filteredShots[0];
-    lbImg.src = "assets/img/v0.8.2/" + shot.file;
+    lbImg.src = "assets/img/v0.9.1/" + shot.file;
     lbImg.alt = shot.title;
     if (lbCap) lbCap.textContent = shot.title + " — " + shot.desc;
     var multi = filteredShots.length > 1;
@@ -231,7 +231,7 @@
   var heroZoomBtn = document.getElementById("hero-zoom-btn");
   var heroTabs = document.getElementById("hero-tabs");
   var currentHeroShot = {
-    src: "assets/img/v0.8.2/01-main.webp",
+    src: "assets/img/v0.9.1/01-main.webp",
     title: "主窗口",
     desc: "精简顶栏与画布同色融合，搭配底部悬浮控制胶囊"
   };
@@ -260,7 +260,7 @@
       var title = btn.getAttribute("data-title") || "";
       var desc = btn.getAttribute("data-desc") || "";
       if (!file) return;
-      var src = "assets/img/v0.8.2/" + file;
+      var src = "assets/img/v0.9.1/" + file;
       currentHeroShot = { src: src, title: title, desc: desc };
 
       Array.prototype.forEach.call(heroTabs.querySelectorAll(".hero-tab"), function (tab) {
@@ -378,7 +378,7 @@
       btn.setAttribute("aria-selected", i === currentShotIdx ? "true" : "false");
 
       var img = document.createElement("img");
-      img.src = "assets/img/v0.8.2/" + shot.file;
+      img.src = "assets/img/v0.9.1/" + shot.file;
       img.alt = shot.title;
       img.loading = "lazy";
       img.width = 320;
@@ -399,7 +399,7 @@
     if (!filteredShots.length || !galleryStageImg) return;
     currentShotIdx = (index + filteredShots.length) % filteredShots.length;
     var shot = filteredShots[currentShotIdx];
-    var src = "assets/img/v0.8.2/" + shot.file;
+    var src = "assets/img/v0.9.1/" + shot.file;
 
     swapImage(galleryStageImg, src, shot.title);
     if (galleryTitle) galleryTitle.textContent = shot.title;
@@ -531,19 +531,19 @@
 
   var FALLBACK_RELEASES = [
     {
-      tag: "v0.8.2",
-      version: "0.8.2",
-      title: "SoleView 0.8.2",
+      tag: "v0.9.1",
+      version: "0.9.1",
+      title: "SoleView 0.9.1",
       subtitle: "冷开提速 · 性能预算 · 实况照片 · 异步读盘",
       date: "2026-12-09",
-      url: REPO_URL + "/releases/tag/v0.8.2",
+      url: REPO_URL + "/releases/tag/v0.9.1",
       prerelease: false,
       unreleased: false,
       assets: [
-        { name: "SoleView-0.8.2-setup.exe", size: 33500648, url: REPO_URL + "/releases/download/v0.8.2/SoleView-0.8.2-setup.exe" },
-        { name: "soleview-0.8.2-win64.zip", size: 47768828, url: REPO_URL + "/releases/download/v0.8.2/soleview-0.8.2-win64.zip" },
-        { name: "soleview-pano-0.8.2.zip", size: 210291, url: REPO_URL + "/releases/download/v0.8.2/soleview-pano-0.8.2.zip" },
-        { name: "SHA256SUMS.txt", size: 272, url: REPO_URL + "/releases/download/v0.8.2/SHA256SUMS.txt" }
+        { name: "SoleView-0.9.1-setup.exe", size: 33500648, url: REPO_URL + "/releases/download/v0.9.1/SoleView-0.9.1-setup.exe" },
+        { name: "soleview-0.9.1-win64.zip", size: 47768828, url: REPO_URL + "/releases/download/v0.9.1/soleview-0.9.1-win64.zip" },
+        { name: "soleview-pano-0.9.1.zip", size: 210291, url: REPO_URL + "/releases/download/v0.9.1/soleview-pano-0.9.1.zip" },
+        { name: "SHA256SUMS.txt", size: 272, url: REPO_URL + "/releases/download/v0.9.1/SHA256SUMS.txt" }
       ],
       markdown: [
         "> 本版发布基线 `b87b7b6`（`main`）。",
