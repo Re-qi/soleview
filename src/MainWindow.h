@@ -93,6 +93,8 @@ public:
     // 打开文件并按图片尺寸调窗（仅「启动带文件 / 文件→打开」两条路径用；
     // 见 fitWindowToImage()，受设置「根据图片大小调节窗口大小」控制）
     void openFileFitting(const QString &path);
+    // #16 首版：用当前图 + 另选一张打开双图对比窗口。
+    void openCompareWindow();
     // 冷开首绘策略：当前目标是否有「快速视口预览」通道（JPEG/PNG/WebP 等）。
     // true 时 main() 才在 show() 期间暂停重绘等首帧；其它格式保持原节奏。
     bool startupPaintDeferralWanted() const
